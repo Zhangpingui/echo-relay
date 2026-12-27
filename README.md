@@ -19,78 +19,13 @@
 
 ## 整体架构
 
-```mermaid
-flowchart TB
-    subgraph IM["IM 接入层"]
-        Feishu["飞书官方应用 (WSClient 长连接)"]
-        WeComLocal["企业微信本机桥 (bridges/wecom-local-bridge)"]
-        WeComApp["企业微信官方应用 (HTTP 回调 + API)"]
-        Extra["可选扩展: QQ OneBot v11 / 个人微信只读桥"]
-    end
+![EchoRelay 整体架构](./docs/assets/architecture.svg)
 
-    subgraph Server["EchoRelay Server (Node 24 · Fastify · :4100)"]
-        Ingress["去重 · 3s 连发防抖 · 群聊防插嘴分诊"]
-        Retriever["混合检索 (SQLite FTS5 + 向量 RRF + 噪音过滤)"]
-        Runtime["推理与润色层 (简单消息单步直出 / 复杂查证只读 Pi Agent 最多 4 轮)"]
-        Gate["PolicyGate 确定性风控硬闸 (L1 / L2 / L3 + 在位/静默/熔断)"]
-        Dispatch["外发网关 (原子锁 + 幂等键 + 助手代回标识)"]
-        Distiller["改稿 Diff 沉淀与规律提炼"]
-
-        Ingress --> Retriever --> Runtime --> Gate --> Dispatch
-        Dispatch --> Distiller
-    end
-
-    subgraph Storage["本地持久化 (单文件 SQLite)"]
-        DB["data/agent_relay.db (消息 / 联系人 / 记忆 / 待办 / 改稿样本 / 审计)"]
-    end
-
-    subgraph UI["人工交互端"]
-        Web["Web 工作台 (Next.js 15 · :3100 · SSE 实时推送)"]
-        Card["飞书手机交互审批卡片"]
-    end
-
-    Feishu --> Ingress
-    WeComLocal --> Ingress
-    WeComApp --> Ingress
-    Extra --> Ingress
-
-    Dispatch --> Feishu
-    Dispatch --> WeComLocal
-    Dispatch --> WeComApp
-
-    Retriever <--> DB
-    Ingress --> DB
-    Gate --> DB
-    Distiller --> DB
-
-    Gate --> Web
-    Gate --> Card
-    Web --> Dispatch
-    Card --> Dispatch
-```
+> 本地打开 [docs/architecture.html](./docs/architecture.html) 可在浏览器中交互查看每个模块对应的源码路径与安全边界。
 
 ## 消息处理与三级风控
 
-```mermaid
-flowchart LR
-    Msg["收到 IM 消息"] --> Dedup["幂等去重 + 3s 连发合并"]
-    Dedup --> Group{"群聊分诊"}
-    Group -->|"普通闲聊"| Archive["静默归档入库 (不调模型)"]
-    Group -->|"私聊 / @我 / 触发词 / 追问"| Draft["检索引证并起草回复"]
-    Draft --> Gate{"PolicyGate 代码硬闸"}
-
-    Gate -->|"资金 / 凭据 / 合同 / 注入 / 重名 / 附件"| L3["L3 红灯拦截: 强制 Web 二次确认"]
-    Gate -->|"非白名单 / 低置信 / 办公在位 / 夜间静默"| L2["L2 黄灯草稿: 进收件箱或飞书卡片审批"]
-    Gate -->|"白名单 + 高置信 + 低风险"| L1["L1 绿灯缓冲: 默认 8s 倒计时"]
-
-    L1 -->|"超时未撤回"| Send["附带代回前缀并外发"]
-    L1 -->|"编辑 / 追发 / 熔断"| L2
-    L2 -->|"润色 / 修改后确认"| Send
-    L3 -->|"人工核实并勾选确认"| Send
-    L1 -.->|"原生端已亲手回复"| Resolved["自动消单并记录风格样本"]
-    L2 -.->|"原生端已亲手回复"| Resolved
-    Send --> Feedback["写审计日志 + 剥离前缀后沉淀 Diff"]
-```
+![EchoRelay 消息处理与三级风控](./docs/assets/message-flow.svg)
 
 ## 平台支持情况
 
@@ -178,6 +113,7 @@ npm run doctor         # 本机环境、数据库与服务体检
 
 ## 相关文档
 
+- [交互式架构图谱（HTML）](./docs/architecture.html)
 - [系统架构设计](./docs/01-architecture.md)
 - [数据模型与 Bridge 协议](./docs/02-data-schema-and-bridge-protocol.md)
 - [路线图与验收说明](./docs/03-implementation-roadmap.md)

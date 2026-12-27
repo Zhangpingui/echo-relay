@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>EchoRelay · 交互式架构与风控图谱</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--background, #ffffff);
+    color: var(--foreground, #0f172a);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif);
+    font-size: 13.5px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+  .shell {
+    width: 100%;
+  }
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border, #e5e7eb);
+    margin-bottom: 14px;
+  }
+  .tabs {
+    display: inline-flex;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 9px;
+    background: var(--muted, #f4f4f5);
+  }
+  .tab {
+    border: 0;
+    background: transparent;
+    color: var(--muted-foreground, #64748b);
+    padding: 5px 12px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .15s, color .15s;
+  }
+  .tab:hover {
+    color: var(--foreground, #0f172a);
+  }
+  .tab.active {
+    background: var(--card, #ffffff);
+    color: var(--foreground, #0f172a);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  }
+  .hint {
+    font-size: 12px;
+    color: var(--muted-foreground, #64748b);
+  }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .svg-frame {
+    width: 100%;
+    overflow-x: auto;
+    border-radius: var(--radius, 12px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: #ffffff;
+    padding: 10px;
+  }
+  .svg-frame svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    min-width: 720px;
+  }
+  .node {
+    cursor: pointer;
+    transition: opacity .15s;
+  }
+  .node:hover rect.box {
+    stroke: #0f172a;
+    stroke-width: 1.8;
+  }
+  .node.selected rect.box {
+    stroke: #2563eb;
+    stroke-width: 2.2;
+  }
+  .inspector {
+    margin-top: 12px;
+    padding: 14px 16px;
+    border-radius: var(--radius, 10px);
+    border: 1px solid var(--border, #e2e8f0);
+    background: var(--card, #f8fafc);
+    color: var(--card-foreground, #0f172a);
+  }
+  .inspector-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .inspector-title {
+    font-size: 14px;
+    font-weight: 600;
+  }
+  .inspector-path {
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11.5px;
+    color: var(--muted-foreground, #64748b);
+    background: var(--muted, #eef2f6);
+    padding: 2px 8px;
+    border-radius: 5px;
+  }
+  .inspector-desc {
+    margin: 0 0 8px 0;
+    font-size: 12.5px;
+    color: var(--muted-foreground, #475569);
+  }
+  .inspector-list {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12.5px;
+  }
+  .inspector-list li {
+    margin: 2px 0;
+  }
+  .mod-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 10px;
+  }
+  .mod-card {
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: var(--radius, 10px);
+    background: var(--card, #ffffff);
+    padding: 12px 14px;
+  }
+  .mod-card h4 {
+    margin: 0 0 4px 0;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .mod-card code {
+    display: inline-block;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: 11px;
+    color: var(--muted-foreground, #64748b);
+    margin-bottom: 6px;
+  }
+  .mod-card p {
+    margin: 0;
+    font-size: 12px;
+    color: var(--muted-foreground, #475569);
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="topbar">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="arch" type="button">整体架构</button>
+      <button class="tab" data-tab="flow" type="button">消息流与三级风控</button>
+      <button class="tab" data-tab="modules" type="button">代码目录速查</button>
+    </div>
+    <span class="hint">点击图中任意模块查看对应源码路径与硬闸边界</span>
+  </div>
+
+  <!-- PANEL 1: ARCHITECTURE -->
+  <div id="panel-arch" class="panel active">
+    <div class="svg-frame">
+      <svg viewBox="0 0 1120 690" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <style>
+            .sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+            .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+            .title { font-size: 18px; font-weight: 600; fill: #0f172a; }
+            .subtitle { font-size: 11.5px; fill: #64748b; }
+            .zone-label { font-size: 12px; font-weight: 600; fill: #475569; }
+            .card-title { font-size: 13.5px; font-weight: 600; fill: #0f172a; }
+            .card-desc { font-size: 11.5px; fill: #475569; }
+            .card-path { font-size: 10.5px; fill: #64748b; }
+            .chip-text { font-size: 11px; font-weight: 500; fill: #334155; }
+            .edge-label { font-size: 10.5px; font-weight: 500; fill: #475569; }
+          </style>
+          <marker id="a-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/></marker>
+          <marker id="a-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/></marker>
+          <marker id="a-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4f46e5"/></marker>
+          <marker id="a-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/></marker>
+        </defs>
+
+        <text x="20" y="34" class="sans title">EchoRelay · 系统架构</text>
+        <text x="1100" y="33" text-anchor="end" class="mono subtitle">Node 24 · Fastify · node:sqlite · Pi Agent Core (Read-only) · Next.js 15</text>
+        <line x1="20" y1="50" x2="1100" y2="50" stroke="#f1f5f9" stroke-width="1.5"/>
+
+        <!-- Zone 1 -->
+        <rect x="20" y="68" width="242" height="444" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
+        <text x="36" y="93" class="sans zone-label">IM 接入层</text>
+
+        <g class="node" data-node="feishu">
+          <rect class="box" x="34" y="108" width="214" height="78" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <circle cx="50" cy="129" r="4" fill="#0ea5e9"/>
+          <text x="62" y="133" class="sans card-title">飞书官方应用</text>
+          <text x="46" y="153" class="sans card-desc">WSClient 长连接 · 免公网域名</text>
+          <text x="46" y="172" class="mono card-path">adapters/feishu-ws.ts</text>
+        </g>
+
+        <g class="node" data-node="wecom-local">
+          <rect class="box" x="34" y="200" width="214" height="78" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <circle cx="50" cy="221" r="4" fill="#10b981"/>
+          <text x="62" y="225" class="sans card-title">企业微信本机桥</text>
+          <text x="46" y="245" class="sans card-desc">实时轮询 + 只读归档 · 屏蔽 OA</text>
+          <text x="46" y="264" class="mono card-path">bridges/wecom-local-bridge</text>
+        </g>
+
+        <g class="node" data-node="wecom-app">
+          <rect class="box" x="34" y="292" width="214" height="78" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <circle cx="50" cy="313" r="4" fill="#10b981"/>
+          <text x="62" y="317" class="sans card-title">企业微信官方应用</text>
+          <text x="46" y="337" class="sans card-desc">自建应用回调 + API 外发</text>
+          <text x="46" y="356" class="mono card-path">adapters/wecom-app.ts</text>
+        </g>
+
+        <g class="node" data-node="extra">
+          <rect class="box" x="34" y="384" width="214" height="110" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="4 3"/>
+          <text x="46" y="408" class="sans card-title" fill="#475569">可选扩展（默认折叠）</text>
+          <text x="46" y="430" class="sans card-desc">• QQ OneBot v11 正/反向 WS</text>
+          <text x="46" y="450" class="sans card-desc">• 个人微信只读桥（物理禁发）</text>
+          <text x="46" y="474" class="mono card-path">onebot-v11 · wechat-bridge</text>
+        </g>
+
+        <!-- Zone 2 -->
+        <rect x="310" y="68" width="476" height="444" rx="12" fill="#fafafa" stroke="#cbd5e1" stroke-width="1.2"/>
+        <text x="328" y="93" class="sans zone-label">EchoRelay Server (Node 24 · Fastify · :4100)</text>
+
+        <g class="node" data-node="ingress">
+          <rect class="box" x="328" y="108" width="440" height="58" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="344" y="130" class="sans card-title">01 · 入站聚合与分诊</text>
+          <text x="344" y="150" class="sans card-desc">幂等去重 · 3s 连发防抖合并 · 群聊防插嘴（闲聊静默归档不调模型）</text>
+        </g>
+
+        <g class="node" data-node="retriever">
+          <rect class="box" x="328" y="180" width="440" height="58" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="344" y="202" class="sans card-title">02 · 混合记忆检索</text>
+          <text x="344" y="222" class="sans card-desc">SQLite FTS5 + 向量 RRF · 过滤低信息噪音 · 展开 ±15 分钟上下文</text>
+        </g>
+
+        <g class="node" data-node="runtime">
+          <rect class="box" x="328" y="252" width="440" height="64" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <rect x="328" y="252" width="4" height="64" rx="2" fill="#d97706"/>
+          <text x="344" y="275" class="sans card-title">03 · 受控推理与多风格润色</text>
+          <text x="344" y="295" class="sans card-desc">简单消息单步直出 · 复杂查证升级 Pi Agent 只读循环（≤4 轮 · 仅 5 只读工具）</text>
+        </g>
+
+        <g class="node selected" data-node="gate">
+          <rect class="box" x="328" y="330" width="440" height="68" rx="9" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2"/>
+          <rect x="328" y="330" width="4" height="68" rx="2" fill="#e11d48"/>
+          <text x="344" y="354" class="sans card-title" fill="#881337">04 · PolicyGate 确定性风控硬闸</text>
+          <text x="344" y="374" class="sans card-desc" fill="#9f1239">L1 缓冲 | L2 草稿 | L3 资金/密码/合同/注入/重名/附件强拦截 · 在位/静默/熔断</text>
+        </g>
+
+        <g class="node" data-node="dispatch">
+          <rect class="box" x="328" y="414" width="238" height="80" rx="9" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+          <rect x="328" y="414" width="4" height="80" rx="2" fill="#059669"/>
+          <text x="344" y="438" class="sans card-title" fill="#064e3b">05 · 统一外发网关</text>
+          <text x="344" y="458" class="sans card-desc" fill="#065f46">SQLite 原子锁防并发双发</text>
+          <text x="344" y="476" class="sans card-desc" fill="#065f46">自动附带代回前缀 · 幂等回执</text>
+        </g>
+
+        <g class="node" data-node="distiller">
+          <rect class="box" x="584" y="414" width="184" height="80" rx="9" fill="#ffffff" stroke="#cbd5e1"/>
+          <text x="600" y="438" class="sans card-title">改稿学习与回放</text>
+          <text x="600" y="458" class="sans card-desc">剥离前缀写 Diff 样本</text>
+          <text x="600" y="476" class="sans card-desc">提炼偏好 + 离线阈值标定</text>
+        </g>
+
+        <line x1="548" y1="166" x2="548" y2="178" stroke="#64748b" stroke-width="1.4" marker-end="url(#a-slate)"/>
+        <line x1="548" y1="238" x2="548" y2="250" stroke="#64748b" stroke-width="1.4" marker-end="url(#a-slate)"/>
+        <line x1="548" y1="316" x2="548" y2="328" stroke="#64748b" stroke-width="1.4" marker-end="url(#a-slate)"/>
+        <line x1="447" y1="398" x2="447" y2="412" stroke="#059669" stroke-width="1.4" marker-end="url(#a-green)"/>
+        <line x1="566" y1="454" x2="582" y2="454" stroke="#64748b" stroke-width="1.4" marker-end="url(#a-slate)"/>
+
+        <!-- Zone 3 -->
+        <rect x="836" y="68" width="264" height="444" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
+        <text x="852" y="93" class="sans zone-label">人工交互与模型路由</text>
+
+        <g class="node" data-node="llm">
+          <rect class="box" x="850" y="108" width="236" height="106" rx="9" fill="#ffffff" stroke="#fde68a" stroke-width="1.2"/>
+          <circle cx="866" cy="129" r="4" fill="#d97706"/>
+          <text x="878" y="133" class="sans card-title">模型路由 (BYOK / 本地)</text>
+          <text x="862" y="154" class="sans card-desc">DeepSeek / 百炼 / OpenAI / Ollama</text>
+          <text x="862" y="173" class="sans card-desc">• 按工作 / 个人隐私域隔离绑定</text>
+          <text x="862" y="192" class="sans card-desc">• 内置 Mock，零 Key 可先体验</text>
+        </g>
+
+        <g class="node" data-node="web">
+          <rect class="box" x="850" y="230" width="236" height="122" rx="9" fill="#ffffff" stroke="#c7d2fe" stroke-width="1.2"/>
+          <circle cx="866" cy="251" r="4" fill="#4f46e5"/>
+          <text x="878" y="255" class="sans card-title">Web 审批工作台 (:3100)</text>
+          <text x="862" y="276" class="sans card-desc">Next.js 15 + SSE 实时推流</text>
+          <text x="862" y="296" class="sans card-desc">• 收件箱润色 / 撤销 / 一键熔断</text>
+          <text x="862" y="315" class="sans card-desc">• 联系人按应用分组 · 记忆与审计</text>
+          <text x="862" y="336" class="mono card-path">apps/web</text>
+        </g>
+
+        <g class="node" data-node="card">
+          <rect class="box" x="850" y="368" width="236" height="126" rx="9" fill="#ffffff" stroke="#bae6fd" stroke-width="1.2"/>
+          <circle cx="866" cy="389" r="4" fill="#0ea5e9"/>
+          <text x="878" y="393" class="sans card-title">飞书手机交互审批卡片</text>
+          <text x="862" y="414" class="sans card-desc">L2 待办自动推送到机主私聊</text>
+          <text x="862" y="433" class="sans card-desc">• 确认发送 / 委婉重拟 / 忽略</text>
+          <text x="862" y="452" class="sans card-desc">• L3 禁用卡片一键发，强制回 Web</text>
+          <text x="862" y="474" class="mono card-path">card.action.trigger</text>
+        </g>
+
+        <!-- Zone 4 -->
+        <g class="node" data-node="db">
+          <rect class="box" x="20" y="550" width="1080" height="114" rx="12" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+          <text x="40" y="578" class="sans card-title">单文件本地持久化 · data/agent_relay.db</text>
+          <text x="1080" y="578" text-anchor="end" class="mono subtitle">Node 24 原生 node:sqlite · WAL · FTS5 · 零外部数据库</text>
+          <rect x="40" y="596" width="170" height="40" rx="7" fill="#ffffff" stroke="#e2e8f0"/><text x="125" y="620" text-anchor="middle" class="mono chip-text">messages + FTS5 + 向量</text>
+          <rect x="222" y="596" width="158" height="40" rx="7" fill="#ffffff" stroke="#e2e8f0"/><text x="301" y="620" text-anchor="middle" class="mono chip-text">contacts (分应用)</text>
+          <rect x="392" y="596" width="158" height="40" rx="7" fill="#ffffff" stroke="#e2e8f0"/><text x="471" y="620" text-anchor="middle" class="mono chip-text">memories + FTS5</text>
+          <rect x="562" y="596" width="148" height="40" rx="7" fill="#ffffff" stroke="#e2e8f0"/><text x="636" y="620" text-anchor="middle" class="mono chip-text">pending_actions</text>
+          <rect x="722" y="596" width="180" height="40" rx="7" fill="#ffffff" stroke="#e2e8f0"/><text x="812" y="620" text-anchor="middle" class="mono chip-text">style_feedback + 建议</text>
+          <rect x="914" y="596" width="166" height="40" rx="7" fill="#ffffff" stroke="#e2e8f0"/><text x="997" y="620" text-anchor="middle" class="mono chip-text">audit_logs + settings</text>
+        </g>
+
+        <!-- Arrows -->
+        <path d="M 262 137 L 326 137" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#a-slate)"/>
+        <text x="294" y="129" text-anchor="middle" class="sans edge-label">入站</text>
+        <path d="M 328 454 L 286 454 L 286 240 L 264 240" fill="none" stroke="#059669" stroke-width="1.6" marker-end="url(#a-green)"/>
+        <rect x="269" y="336" width="34" height="18" rx="4" fill="#ecfdf5"/><text x="286" y="349" text-anchor="middle" class="sans edge-label" fill="#047857">外发</text>
+        <path d="M 770 280 L 810 280 L 810 162 L 848 162" fill="none" stroke="#d97706" stroke-width="1.6" marker-start="url(#a-amber)" marker-end="url(#a-amber)"/>
+        <rect x="793" y="212" width="34" height="18" rx="4" fill="#fffbeb"/><text x="810" y="225" text-anchor="middle" class="sans edge-label" fill="#b45309">推理</text>
+        <path d="M 770 352 L 810 352 L 810 302 L 848 302" fill="none" stroke="#4f46e5" stroke-width="1.5" marker-start="url(#a-indigo)" marker-end="url(#a-indigo)"/>
+        <rect x="793" y="318" width="34" height="18" rx="4" fill="#eef2ff"/><text x="810" y="331" text-anchor="middle" class="sans edge-label" fill="#4338ca">SSE</text>
+        <path d="M 770 384 L 810 384 L 810 430 L 848 430" fill="none" stroke="#0284c7" stroke-width="1.5" marker-start="url(#a-slate)" marker-end="url(#a-slate)"/>
+        <rect x="793" y="398" width="34" height="18" rx="4" fill="#f0f9ff"/><text x="810" y="411" text-anchor="middle" class="sans edge-label" fill="#0369a1">审批</text>
+        <line x1="447" y1="512" x2="447" y2="548" stroke="#64748b" stroke-width="1.5" marker-start="url(#a-slate)" marker-end="url(#a-slate)"/>
+        <line x1="676" y1="512" x2="676" y2="548" stroke="#64748b" stroke-width="1.5" marker-start="url(#a-slate)" marker-end="url(#a-slate)"/>
+        <text x="562" y="535" text-anchor="middle" class="sans edge-label">读写事务 · 检索索引 · 审计落盘</text>
+      </svg>
+    </div>
+
+    <div id="inspector" class="inspector">
+      <div class="inspector-head">
+        <span id="ins-title" class="inspector-title">04 · PolicyGate 确定性风控硬闸</span>
+        <span id="ins-path" class="inspector-path">apps/server/src/pipeline/policy-gate.ts</span>
+      </div>
+      <p id="ins-desc" class="inspector-desc">所有自动发送权限都在代码层硬判定，不依赖模型自觉。模型置信度再高，只要命中任意高危条件，强制降级为人工审批。</p>
+      <ul id="ins-list" class="inspector-list">
+        <li>L3 强拦截：转账付款、密码与验证码、合同与报价、Prompt 注入、同通道重名冲突、未解析图片/语音/文件</li>
+        <li>L2 人工审批：非白名单联系人、低于阈值、办公在位模式、夜间静默时段或开启全局熔断</li>
+        <li>L1 绿灯缓冲：仅白名单 + 高置信 + 低风险放行，默认保留 8 秒撤回倒计时</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- PANEL 2: MESSAGE FLOW -->
+  <div id="panel-flow" class="panel">
+    <div class="svg-frame">
+      <svg viewBox="0 0 1120 448" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <style>
+            .sans { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif; }
+            .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+            .title { font-size: 18px; font-weight: 600; fill: #0f172a; }
+            .subtitle { font-size: 11.5px; fill: #64748b; }
+            .card-title { font-size: 13px; font-weight: 600; fill: #0f172a; }
+            .card-desc { font-size: 11px; fill: #475569; }
+            .badge { font-size: 10.5px; font-weight: 600; }
+            .edge-label { font-size: 10.5px; font-weight: 500; fill: #475569; }
+          </style>
+          <marker id="m-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/></marker>
+          <marker id="m-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#059669"/></marker>
+          <marker id="m-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d97706"/></marker>
+          <marker id="m-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e11d48"/></marker>
+        </defs>
+        <text x="20" y="34" class="sans title">EchoRelay · 消息处理与三级风控流转</text>
+        <text x="1100" y="33" text-anchor="end" class="mono subtitle">Debounce → Triage → Grounded Draft → PolicyGate (L1 / L2 / L3) → Audited Dispatch</text>
+        <line x1="20" y1="50" x2="1100" y2="50" stroke="#f1f5f9" stroke-width="1.5"/>
+
+        <rect x="206" y="70" width="180" height="58" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-dasharray="4 3"/>
+        <text x="296" y="94" text-anchor="middle" class="sans card-title" fill="#475569">普通群闲聊 · 静默归档</text>
+        <text x="296" y="113" text-anchor="middle" class="sans card-desc">仅入历史检索库 · 不调 LLM</text>
+
+        <rect x="20" y="170" width="150" height="94" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+        <text x="36" y="196" class="mono subtitle">STEP 1</text>
+        <text x="36" y="218" class="sans card-title">收到 IM 消息</text>
+        <text x="36" y="238" class="sans card-desc">幂等去重</text>
+        <text x="36" y="254" class="sans card-desc">3s 连发合并为 1 批</text>
+
+        <rect x="206" y="170" width="180" height="94" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+        <text x="222" y="196" class="mono subtitle">STEP 2</text>
+        <text x="222" y="218" class="sans card-title">群聊防插嘴分诊</text>
+        <text x="222" y="238" class="sans card-desc">私聊直接放行；群聊按</text>
+        <text x="222" y="254" class="sans card-desc">@我 / 关键词 / 近期追问判定</text>
+
+        <rect x="420" y="170" width="168" height="94" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
+        <text x="436" y="196" class="mono subtitle">STEP 3</text>
+        <text x="436" y="218" class="sans card-title">检索查证与起草</text>
+        <text x="436" y="238" class="sans card-desc">FTS5 + RRF 记忆召回</text>
+        <text x="436" y="254" class="sans card-desc">单步直出 / Pi 只读 ≤4 轮</text>
+
+        <rect x="622" y="164" width="144" height="106" rx="10" fill="#0f172a"/>
+        <text x="694" y="192" text-anchor="middle" class="mono" font-size="10.5" fill="#94a3b8">STEP 4 · HARD GATE</text>
+        <text x="694" y="216" text-anchor="middle" class="sans" font-size="14" font-weight="600" fill="#ffffff">PolicyGate</text>
+        <text x="694" y="237" text-anchor="middle" class="sans" font-size="11" fill="#cbd5e1">确定性代码硬闸</text>
+        <text x="694" y="254" text-anchor="middle" class="sans" font-size="10.5" fill="#94a3b8">规则 · 在位 · 静默 · 熔断</text>
+
+        <rect x="808" y="70" width="292" height="86" rx="10" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2"/>
+        <rect x="808" y="70" width="5" height="86" rx="2.5" fill="#059669"/>
+        <text x="826" y="94" class="sans badge" fill="#047857">L1 绿灯 · 白名单倒计时缓冲</text>
+        <text x="826" y="114" class="sans card-desc" fill="#065f46">高置信 + 低风险 → 默认 8s 后自动发出</text>
+        <text x="826" y="132" class="sans card-desc" fill="#065f46">点编辑、对方追发或开启熔断即刻撤回转 L2</text>
+
+        <rect x="808" y="174" width="292" height="86" rx="10" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2"/>
+        <rect x="808" y="174" width="5" height="86" rx="2.5" fill="#d97706"/>
+        <text x="826" y="198" class="sans badge" fill="#b45309">L2 黄灯 · 人工草稿审批</text>
+        <text x="826" y="218" class="sans card-desc" fill="#92400e">非白名单 / 置信不足 / 办公在位 / 夜间静默</text>
+        <text x="826" y="236" class="sans card-desc" fill="#92400e">进 Web 收件箱或飞书卡片，润色修改后发出</text>
+
+        <rect x="808" y="278" width="292" height="86" rx="10" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2"/>
+        <rect x="808" y="278" width="5" height="86" rx="2.5" fill="#e11d48"/>
+        <text x="826" y="302" class="sans badge" fill="#be123c">L3 红灯 · 高危代码强拦截</text>
+        <text x="826" y="322" class="sans card-desc" fill="#9f1239">资金 · 密码 · 合同 · 注入 · 重名 · 附件</text>
+        <text x="826" y="340" class="sans card-desc" fill="#9f1239">禁用自动发与卡片盲点，必须 Web 勾选二次确认</text>
+
+        <rect x="20" y="382" width="686" height="46" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+        <text x="38" y="409" class="sans card-desc"><tspan font-weight="600" fill="#0f172a">外发后闭环：</tspan>附带可配置代回前缀 → 原子锁防双发 → 写审计日志 → 剥离前缀后沉淀改稿 Diff 学习样本</text>
+
+        <rect x="722" y="382" width="378" height="46" rx="9" fill="#f0fdf4" stroke="#bbf7d0" stroke-dasharray="4 3"/>
+        <text x="740" y="409" class="sans card-desc" fill="#166534"><tspan font-weight="600">原生端已手回：</tspan>自动取消 L1/L2 待办并沉淀真实回复风格</text>
+
+        <line x1="170" y1="217" x2="204" y2="217" stroke="#64748b" stroke-width="1.6" marker-end="url(#m-slate)"/>
+        <line x1="296" y1="170" x2="296" y2="130" stroke="#64748b" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#m-slate)"/>
+        <text x="308" y="154" class="sans edge-label">闲聊</text>
+        <line x1="386" y1="217" x2="418" y2="217" stroke="#64748b" stroke-width="1.6" marker-end="url(#m-slate)"/>
+        <line x1="588" y1="217" x2="620" y2="217" stroke="#64748b" stroke-width="1.6" marker-end="url(#m-slate)"/>
+        <path d="M 766 190 L 786 190 L 786 113 L 806 113" fill="none" stroke="#059669" stroke-width="1.7" marker-end="url(#m-green)"/>
+        <line x1="766" y1="217" x2="806" y2="217" stroke="#d97706" stroke-width="1.7" marker-end="url(#m-amber)"/>
+        <path d="M 766 244 L 786 244 L 786 321 L 806 321" fill="none" stroke="#e11d48" stroke-width="1.7" marker-end="url(#m-rose)"/>
+      </svg>
+    </div>
+  </div>
+
+  <!-- PANEL 3: MODULES -->
+  <div id="panel-modules" class="panel">
+    <div class="mod-grid">
+      <div class="mod-card">
+        <h4>共享协议与校验</h4>
+        <code>packages/shared/src/index.ts</code>
+        <p>Zod 领域 Schema、Bridge WS v1 帧格式、企业微信 OA/广播过滤规则、助手代回前缀拼接与剥离。</p>
+      </div>
+      <div class="mod-card">
+        <h4>受控只读 Pi 运行时</h4>
+        <code>packages/agent-runtime/src/</code>
+        <p>外部消息 XML 围栏、5 个只读工具白名单（硬限 4 轮）、OpenAI 兼容 / Ollama / Mock 路由与多风格润色。</p>
+      </div>
+      <div class="mod-card">
+        <h4>服务端核心流水线</h4>
+        <code>apps/server/src/pipeline/</code>
+        <p>连发防抖、群聊防插嘴分诊、PolicyGate 硬闸、并发原子外发锁、改稿 Diff 提炼与离线回放标定。</p>
+      </div>
+      <div class="mod-card">
+        <h4>单文件 SQLite 存储</h4>
+        <code>apps/server/src/db/</code>
+        <p>Node 24 原生 node:sqlite（WAL + FTS5 + 向量 RRF），含噪音过滤、±15 分钟上下文展开与崩溃恢复。</p>
+      </div>
+      <div class="mod-card">
+        <h4>Web 审批工作台</h4>
+        <code>apps/web/src/components/</code>
+        <p>Next.js 15 前端：收件箱 SSE 实时流、按应用分组联系人、记忆库与改稿 Diff、4 标签设置中心。</p>
+      </div>
+      <div class="mod-card">
+        <h4>本机外挂桥接器</h4>
+        <code>bridges/wecom-local-bridge/</code>
+        <p>非侵入接入 macOS 企业微信：自动屏蔽 OA/广播号、防双前缀、秒级未读轮询；另含个人微信物理只读隔离桥。</p>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var DETAILS = {
+    feishu: {
+      title: "飞书官方应用 (WSClient 长连接)",
+      path: "apps/server/src/adapters/feishu-ws.ts",
+      desc: "基于 @larksuiteoapi/node-sdk 建立出站 WebSocket 长连接，不需要公网域名或内网穿透即可收发单聊/群聊消息。",
+      bullets: [
+        "自动过滤机器人自身回声，剥离 @ 占位符并识别群内 @机器人",
+        "图片、语音、文件等非文本附件保持正文为空，交由 PolicyGate 强制转 L3",
+        "填入机主 Open ID 后自动向手机飞书推送交互审批卡片"
+      ]
+    },
+    "wecom-local": {
+      title: "企业微信本机桥 (macOS 桌面端)",
+      path: "bridges/wecom-local-bridge/src/index.ts",
+      desc: "独立进程通过本地 WebSocket 接入服务端，读取本机只读归档并轮询未读消息，不修改企业微信客户端二进制。",
+      bullets: [
+        "内置 OA / 考勤推送 / 广播号过滤，只放行真实同事和群聊",
+        "自动检测本地 CLI 的 auto_reply_prefix，防止出现双代回前缀",
+        "默认 dry-run 安全干跑，授权 macOS 辅助功能后通过 start-wecom-live.sh 实发"
+      ]
+    },
+    "wecom-app": {
+      title: "企业微信官方自建应用",
+      path: "apps/server/src/adapters/wecom-app.ts",
+      desc: "面向已有企业自建应用与公网回调地址的团队场景，支持 XML 回调接收与 access_token 自动缓存刷新。",
+      bullets: [
+        "统一经过 PolicyGate 硬闸与助手代回前缀检查",
+        "凭据在返回给前端前自动掩码，仅在服务端内存与本地 SQLite 持有"
+      ]
+    },
+    extra: {
+      title: "可选扩展通道（QQ OneBot v11 / 个人微信只读桥）",
+      path: "apps/server/src/adapters/onebot-v11.ts · bridges/wechat-isolated-bridge",
+      desc: "保留标准协议扩展能力，但在界面默认折叠，避免干扰企业微信与飞书主流程。",
+      bullets: [
+        "QQ OneBot v11 同时支持正向与反向 WS，内置拟人延迟与每分钟频控上限",
+        "个人微信隔离桥在代码层物理拒绝所有自动外发（返回 ISOLATED_READONLY_CHANNEL）"
+      ]
+    },
+    ingress: {
+      title: "01 · 入站聚合与群聊防插嘴分诊",
+      path: "apps/server/src/pipeline/orchestrator.ts · debounce.ts",
+      desc: "解决真实聊天中对方连续发多条短消息以及群聊消息过载的问题。",
+      bullets: [
+        "按 (channel_id, external_msg_id) 严格幂等去重",
+        "同一会话 3 秒内连发气泡合并为 1 个推理批次，避免重复回复",
+        "普通群聊闲聊静默入库（group_chatter_archived），不调模型、不打扰收件箱"
+      ]
+    },
+    retriever: {
+      title: "02 · 混合记忆检索与噪音过滤",
+      path: "apps/server/src/db/repository.ts · pipeline/embeddings.ts",
+      desc: "在单文件 SQLite 中融合关键词与语义检索，并严格遵守 work / personal 隐私域边界。",
+      bullets: [
+        "FTS5 trigram 全文检索 + 向量余弦相似度 RRF 融合排序",
+        "自动过滤“好的 / 收到 / 嗯嗯 / OK”等低信息气泡，展开 ±15 分钟真实问答上下文",
+        "工作域与个人域记忆物理隔离，跨域不可检索"
+      ]
+    },
+    runtime: {
+      title: "03 · 受控推理与多风格润色",
+      path: "packages/agent-runtime/src/drafter.ts · tools.ts · fencing.ts",
+      desc: "90% 常规问询单步快速起草，复杂查证升级到受控只读 Pi Agent 循环。",
+      bullets: [
+        "三重白名单只开放 5 个只读检索工具，彻底隔离 bash / write / send",
+        "硬上限 maxTurns <= 4，超步数自动降级为 L2 人工确认草稿",
+        "所有外部来信与历史记录包裹在不可信数据围栏中，抵御 Prompt 注入"
+      ]
+    },
+    gate: {
+      title: "04 · PolicyGate 确定性风控硬闸",
+      path: "apps/server/src/pipeline/policy-gate.ts",
+      desc: "所有自动发送权限都在代码层硬判定，不依赖模型自觉。模型置信度再高，只要命中任意高危条件，强制降级为人工审批。",
+      bullets: [
+        "L3 强拦截：转账付款、密码与验证码、合同与报价、Prompt 注入、同通道重名冲突、未解析图片/语音/文件",
+        "L2 人工审批：非白名单联系人、低于阈值、办公在位模式、夜间静默时段或开启全局熔断",
+        "L1 绿灯缓冲：仅白名单 + 高置信 + 低风险放行，默认保留 8 秒撤回倒计时"
+      ]
+    },
+    dispatch: {
+      title: "05 · 统一外发网关",
+      path: "apps/server/src/pipeline/orchestrator.ts · packages/shared/src/index.ts",
+      desc: "全系统唯一允许真正对外发消息的出口，保证不重发、不漏标、可追溯。",
+      bullets: [
+        "SQLite 原子状态机锁定 sending，杜绝并发点击或倒计时重叠双发",
+        "发送前再次复检重名歧义与全局熔断状态",
+        "确定性附加可配置的助手代回前缀/后缀（支持防重复拼接）"
+      ]
+    },
+    distiller: {
+      title: "改稿学习与离线阈值回放",
+      path: "apps/server/src/pipeline/distiller.ts · eval/replay.ts",
+      desc: "把你每一次人工改稿或原生端亲手回复变成可复用的个人风格资产。",
+      bullets: [
+        "写入 style_feedback 前先剥离代回前缀，不污染语气学习",
+        "扫描高频改稿规律生成语气/规则建议，经你确认后写入记忆库",
+        "npm run eval:replay 在临时 SQLite 回放样本，网格扫描最优 L1 阈值"
+      ]
+    },
+    web: {
+      title: "Web 审批工作台 (:3100)",
+      path: "apps/web/src/components/",
+      desc: "Next.js 15 单页工作台，通过 SSE 接收实时待办、倒计时和通道状态更新。",
+      bullets: [
+        "收件箱支持候选切换、一键委婉/简短/正式/婉拒、口语指令改写与撤销栈",
+        "联系人按企业微信 / 飞书分应用归类，支持一键「拟草稿」与逐人策略配置",
+        "设置中心拆分为模型与密钥、消息通道、回复规则、校准与日志 4 个标签页"
+      ]
+    },
+    llm: {
+      title: "模型路由 (BYOK / 本地私有)",
+      path: "packages/agent-runtime/src/model-router.ts",
+      desc: "统一通过 OpenAI 兼容协议接入主流云端 API 与本地 Ollama，并内置零 Key Mock。",
+      bullets: [
+        "内置 DeepSeek、阿里云百炼、硅基流动、OpenAI、本地 Ollama 快捷预设",
+        "支持页面密码框直填（掩码保存）或 .env 环境变量注入，带真实延迟探活",
+        "支持按隐私域约束模型路由，防止工作/个人数据发往未授权端点"
+      ]
+    },
+    card: {
+      title: "飞书手机交互审批卡片",
+      path: "apps/server/src/adapters/feishu-ws.ts",
+      desc: "离开电脑时直接把待确认草稿推送到你的飞书私聊卡片，手机上点一下就能处理。",
+      bullets: [
+        "卡片展示对方来信、引用依据、置信度与推荐草稿",
+        "L2 支持确认发送、更委婉重拟、忽略；回调严格使用服务端草稿防篡改",
+        "L3 高危卡片禁用一键发送按钮，防止手机误触放行"
+      ]
+    },
+    db: {
+      title: "单文件 SQLite 持久化",
+      path: "apps/server/src/db/database.ts · repository.ts",
+      desc: "全部运行数据落在本地 data/agent_relay.db，备份和迁移只需拷贝一个文件。",
+      bullets: [
+        "直接调用 Node 24 原生 node:sqlite，零 C++ 原生编译依赖",
+        "开启 WAL 模式与外键约束，启动自动执行中断任务崩溃恢复",
+        "data/ 与 .env 默认加入 .gitignore，不进入 Git 仓库"
+      ]
+    }
+  };
+
+  var tabs = document.querySelectorAll(".tab");
+  tabs.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      var target = btn.getAttribute("data-tab");
+      tabs.forEach(function (t) { t.classList.toggle("active", t === btn); });
+      document.querySelectorAll(".panel").forEach(function (p) {
+        p.classList.toggle("active", p.id === "panel-" + target);
+      });
+    });
+  });
+
+  var nodes = document.querySelectorAll(".node");
+  var insTitle = document.getElementById("ins-title");
+  var insPath = document.getElementById("ins-path");
+  var insDesc = document.getElementById("ins-desc");
+  var insList = document.getElementById("ins-list");
+
+  nodes.forEach(function (g) {
+    g.addEventListener("click", function () {
+      var key = g.getAttribute("data-node");
+      var item = DETAILS[key];
+      if (!item) return;
+      nodes.forEach(function (n) { n.classList.toggle("selected", n === g); });
+      insTitle.textContent = item.title;
+      insPath.textContent = item.path;
+      insDesc.textContent = item.desc;
+      insList.innerHTML = "";
+      item.bullets.forEach(function (b) {
+        var li = document.createElement("li");
+        li.textContent = b;
+        insList.appendChild(li);
+      });
+    });
+  });
+})();
+</script>
+</body>
+</html>
