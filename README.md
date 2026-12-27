@@ -19,23 +19,23 @@
 
 ## 整体架构
 
-![EchoRelay 整体架构](./docs/assets/architecture.svg)
+![EchoRelay 整体架构](./docs/assets/architecture.png)
 
-> 本地打开 [docs/architecture.html](./docs/architecture.html) 可在浏览器中交互查看每个模块对应的源码路径与安全边界。
+> 仓库内保留矢量源图（[architecture.svg](./docs/assets/architecture.svg)、[message-flow.svg](./docs/assets/message-flow.svg)）和交互式图谱 [docs/architecture.html](./docs/architecture.html)（克隆到本地后用浏览器打开，GitHub 页面直接点击会显示源码）。
 
 ## 消息处理与三级风控
 
-![EchoRelay 消息处理与三级风控](./docs/assets/message-flow.svg)
+![EchoRelay 消息处理与三级风控](./docs/assets/message-flow.png)
 
 ## 平台支持情况
 
 | 平台 | 接入方式 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 企业微信（本机桌面端） | `bridges/wecom-local-bridge`（内置开源 Swift `wecom-ax`） | 可用（macOS） | 零外部私有依赖，通过 macOS 官方辅助功能 (`AXUIElement`) 静默读写企业微信 5.x，自动屏蔽 OA/推送/广播号、防同名误发，授权辅助功能权限即可实发 |
+| 企业微信（本机桥） | `bridges/wecom-local-bridge`（Swift `wecom-ax`） | 可用（macOS） | 零外部私有依赖，通过 macOS 官方辅助功能 (`AXUIElement`) 静默读写企业微信 5.x，自动屏蔽 OA/推送/广播号、防同名误发，授权辅助功能权限即可实发 |
 | 飞书 | `@larksuiteoapi/node-sdk` 长连接 | 可用 | 官方 WebSocket 长连接，无需公网域名或内网穿透；填 `ownerOpenId` 后支持手机端交互审批卡片 |
-| 企业微信（官方应用） | 自建应用回调 + 发送 API | 可用 | 适合已有公网回调地址的企业自建应用 |
+| 企业微信（官方应用） | 自建应用回调 + API | 可用 | 适合已有公网回调地址的企业自建应用 |
 | QQ（可选） | OneBot v11 正向/反向 WS | 可选扩展 | 兼容 NapCat / LLOneBot，默认仅草稿并带延迟与频控，在设置页折叠收纳 |
-| 个人微信（可选） | `bridges/wechat-isolated-bridge` | 物理只读隔离 | 代码层硬拒绝一切自动外发，仅保留消息同步与草稿辅助 |
+| 个人微信（可选） | `bridges/wechat-isolated-bridge` | 只读隔离 | 代码层硬拒绝一切自动外发，仅保留消息同步与草稿辅助 |
 
 ## 快速开始
 
