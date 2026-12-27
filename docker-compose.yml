@@ -16,8 +16,10 @@ services:
     environment:
       - HOST=0.0.0.0
       - PORT=4100
+      - WEB_HOST=0.0.0.0
+      - WEB_PORT=3100
       - ECHORELAY_DB_PATH=/app/data/agent_relay.db
-      - ECHORELAY_SEED_DEMO=${ECHORELAY_SEED_DEMO:-true}
+      - ECHORELAY_SEED_DEMO=${ECHORELAY_SEED_DEMO:-false}
       - ECHORELAY_BRIDGE_TOKEN=${ECHORELAY_BRIDGE_TOKEN:-dev-bridge-token}
       - ECHORELAY_ALLOWED_ORIGINS=${ECHORELAY_ALLOWED_ORIGINS:-http://localhost:3100,http://127.0.0.1:3100}
     volumes:

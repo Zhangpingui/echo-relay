@@ -2,9 +2,9 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import WebSocket from "ws";
 import {
@@ -1062,7 +1062,28 @@ export class WeComLocalBridge {
   }
 }
 
+function loadLocalDotEnvIfPresent(): void {
+  const currentDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = resolve(currentDir, "../../..");
+  const candidates = [resolve(repoRoot, ".env"), resolve(process.cwd(), ".env")];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (!existsSync(candidate)) continue;
+    try {
+      if (typeof process.loadEnvFile === "function") {
+        process.loadEnvFile(candidate);
+      }
+      break;
+    } catch {
+      // Ignore optional malformed .env
+    }
+  }
+}
+
 async function runCli(): Promise<void> {
+  loadLocalDotEnvIfPresent();
   const dryRun = process.env.WECOM_BRIDGE_DRY_RUN !== "false";
   const enableLivePoll = !dryRun || process.env.WECOM_LIVE_POLL === "true";
   const pollIntervalMs = Number(process.env.WECOM_POLL_INTERVAL_MS ?? 3000);

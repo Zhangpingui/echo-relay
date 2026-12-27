@@ -9,7 +9,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "eval:replay": "tsx src/eval/replay.ts",
-    "test": "tsx --test test/*.test.ts",
+    "test": "tsx --test \"test/*.test.ts\"",
     "test:security": "tsx --test test/security.test.ts"
   },
   "dependencies": {

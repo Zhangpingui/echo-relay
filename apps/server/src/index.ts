@@ -1,17 +1,22 @@
 import { existsSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildServer } from "./app.js";
+
+const currentDir = dirname(fileURLToPath(import.meta.url));
+const candidateRepoRoot = resolve(currentDir, "../../..");
+const repoRoot = existsSync(resolve(candidateRepoRoot, "package.json"))
+  ? candidateRepoRoot
+  : process.cwd();
 
 /**
  * Automatically loads local `.env` (repo root or cwd) using Node 24's built-in
  * `process.loadEnvFile` without overwriting already-exported shell variables.
  */
 function loadLocalDotEnvIfPresent(): void {
-  const currentDir = dirname(fileURLToPath(import.meta.url));
   const candidates = [
+    resolve(repoRoot, ".env"),
     resolve(process.cwd(), ".env"),
-    resolve(currentDir, "../../../.env"),
   ];
   const seen = new Set<string>();
   for (const candidate of candidates) {
@@ -33,11 +38,15 @@ loadLocalDotEnvIfPresent();
 
 const port = Number(process.env.PORT ?? 4100);
 const host = process.env.HOST ?? "127.0.0.1";
-const dbPath =
+const rawDbPath =
   process.env.ECHORELAY_DB_PATH ??
   process.env.DATABASE_PATH ??
-  resolve(process.cwd(), "data/agent_relay.db");
-const seedDemoData = process.env.ECHORELAY_SEED_DEMO !== "false";
+  "data/agent_relay.db";
+const dbPath =
+  rawDbPath === ":memory:" || isAbsolute(rawDbPath)
+    ? rawDbPath
+    : resolve(repoRoot, rawDbPath);
+const seedDemoData = process.env.ECHORELAY_SEED_DEMO === "true";
 const bridgeToken =
   process.env.ECHORELAY_BRIDGE_TOKEN ?? process.env.BRIDGE_TOKEN ?? "dev-bridge-token";
 

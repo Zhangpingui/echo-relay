@@ -27,6 +27,8 @@ WORKDIR /app
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=4100
+ENV WEB_HOST=0.0.0.0
+ENV WEB_PORT=3100
 ENV ECHORELAY_DB_PATH=/app/data/agent_relay.db
 
 COPY --from=builder /app/package.json ./package.json
@@ -35,6 +37,7 @@ COPY --from=builder /app/packages ./packages
 COPY --from=builder /app/apps/server/package.json ./apps/server/package.json
 COPY --from=builder /app/apps/server/dist ./apps/server/dist
 COPY --from=builder /app/apps/web/package.json ./apps/web/package.json
+COPY --from=builder /app/apps/web/scripts ./apps/web/scripts
 COPY --from=builder /app/apps/web/.next ./apps/web/.next
 COPY --from=builder /app/apps/web/next.config.mjs ./apps/web/next.config.mjs
 COPY --from=builder /app/bridges ./bridges

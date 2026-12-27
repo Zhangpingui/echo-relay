@@ -8,7 +8,7 @@
     "build:native": "node scripts/build-native.mjs",
     "build": "tsc -p tsconfig.json && npm run build:native",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test \"test/*.test.ts\""
   },
   "dependencies": {
     "@echo-relay/shared": "*",

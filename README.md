@@ -31,9 +31,9 @@
 
 | 平台 | 接入方式 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 企业微信（本机桥） | `bridges/wecom-local-bridge`（Swift `wecom-ax`） | 可用（macOS） | 零外部私有依赖，通过 macOS 官方辅助功能 (`AXUIElement`) 静默读写企业微信 5.x，自动屏蔽 OA/推送/广播号、防同名误发，授权辅助功能权限即可实发 |
-| 飞书 | `@larksuiteoapi/node-sdk` 长连接 | 可用 | 官方 WebSocket 长连接，无需公网域名或内网穿透；填 `ownerOpenId` 后支持手机端交互审批卡片 |
-| 企业微信（官方应用） | 自建应用回调 + API | 可用 | 适合已有公网回调地址的企业自建应用 |
+| 企业微信（本机桥） | `bridges/wecom-local-bridge`（Swift `wecom-ax`） | 可用（macOS） | 零外部私有依赖，通过 macOS 官方辅助功能 (`AXUIElement`) 静默读写企业微信 5.x，自动屏蔽 OA/推送/广播号、防同名误发；Windows 同构 UIA 适配见下方路线说明 |
+| 飞书 | `@larksuiteoapi/node-sdk` 长连接 | 全平台可用 | 官方 WebSocket 长连接（macOS / Windows / Linux 均原生支持），无需公网域名或内网穿透；填 `ownerOpenId` 后支持手机端交互审批卡片 |
+| 企业微信（官方应用） | 自建应用回调 + API | 全平台可用 | 适合已有公网回调地址的企业自建应用（macOS / Windows / Linux 通用） |
 | QQ（可选） | OneBot v11 正向/反向 WS | 可选扩展 | 兼容 NapCat / LLOneBot，默认仅草稿并带延迟与频控，在设置页折叠收纳 |
 | 个人微信（可选） | `bridges/wechat-isolated-bridge` | 只读隔离 | 代码层硬拒绝一切自动外发，仅保留消息同步与草稿辅助 |
 
@@ -41,30 +41,47 @@
 
 ### 环境要求
 
-- Node.js `>= 24`（直接使用内置 `node:sqlite`，无需 C++ 编译环境）
-- 可选：Docker（用于容器启动）
+- Node.js `>= 24`（macOS / Windows / Linux 通用，直接使用内置 `node:sqlite`，无需 Python 或 C++ 编译环境）
+- 可选：Docker（用于容器一键启动）
+- 可选（仅 macOS 企业微信本机桥需要）：Xcode 命令行工具（`xcode-select --install`）；如果只用飞书或企业微信官方应用，无需安装
 
-### 本地启动
+### 本地启动（macOS / Linux / Windows）
 
 ```bash
 git clone https://github.com/Zhangpingui/echo-relay.git
 cd echo-relay
 npm install
-cp .env.example .env
 
-# 开发模式（同时启动后端 :4100 与前端 :3100）
+# macOS / Linux
+cp .env.example .env
+# Windows PowerShell
+# Copy-Item .env.example .env
+
+# 开发模式（首次启动自动编译内部依赖包，同时拉起后端 :4100 与前端 :3100）
 npm run dev
 
-# 或编译后以生产模式运行
+# 或全量编译后以生产模式运行
 npm run build
 npm start
 ```
 
+> 默认以**干净空库**起步（`ECHORELAY_SEED_DEMO=false`），不会混入模拟联系人；如果你想在零 API Key 状态下直接看示例对话与记忆库效果，把 `.env` 里的 `ECHORELAY_SEED_DEMO` 改为 `true` 再首次启动即可。
+
 打开浏览器访问 `http://127.0.0.1:3100`：
 
 - **接入模型**：进入「设置 → 模型与密钥」，顶部可直接选 DeepSeek、阿里云百炼、硅基流动、OpenAI 或自定义 OpenAI 兼容接口（也支持本地 Ollama），粘贴 API Key 后点「测试并启用」。密钥只保存在本机 SQLite 并掩码展示，不配置也能先用内置 Mock 跑通界面流程。
-- **接入飞书（免公网）**：进入「设置 → 消息通道 → 飞书官方应用」，在飞书开放平台创建企业自建应用、开启机器人并配置长连接订阅 `im.message.receive_v1` 后，填入 `App ID` 和 `App Secret` 即可连上。
+- **接入飞书（免公网，全平台推荐）**：进入「设置 → 消息通道 → 飞书官方应用」，在飞书开放平台创建企业自建应用、开启机器人并配置长连接订阅 `im.message.receive_v1` 后，填入 `App ID` 和 `App Secret` 即可连上。
 - **接入企业微信本机桥（macOS，零外部依赖）**：仓库自带纯开源 Swift 辅助功能引擎 `bridges/wecom-local-bridge/native/wecom-ax.swift`（MIT，随 `npm run build` 自动编译，不修改企微客户端、不破库）。打开企业微信桌面端后直接运行 `./scripts/start-wecom-live.sh`，按提示在 macOS「系统设置 → 隐私与安全性 → 辅助功能」勾选终端即可实时收发与秒级监听未读。也可先用 `WECOM_BRIDGE_DRY_RUN=true ./scripts/start-wecom-live.sh` 安全干跑观察。
+
+### Windows 用户说明
+
+- **开箱即用的功能**：EchoRelay 后端、Web 工作台、模型路由、**飞书官方长连接**、**企业微信官方自建应用**及 Docker 部署在 Windows 上均已原生支持（CI 已纳入 `windows-latest` 自动验证）。
+- **关于 Windows 企业微信本机桌面桥**：为避免封号风险，EchoRelay **不采用** DLL 注入或内存 Hook，而是沿用与 macOS `wecom-ax` 同构的官方无障碍路线——Windows **UI Automation (UIA)**，上层 TypeScript 协议、OA 过滤、指纹去重与三级风控完全复用。由于不同版本 Windows 企业微信的 UIA 控件树存在差异，仓库目前先提供了零依赖只读探测脚本（只输出控件类型与长度，不导出聊天正文），欢迎 Windows 企微用户运行以帮助校准选择器：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\bridges\wecom-local-bridge\native\wecom-uia-inspect.ps1 -Mode status
+powershell -ExecutionPolicy Bypass -File .\bridges\wecom-local-bridge\native\wecom-uia-inspect.ps1 -Mode inspect -Depth 4
+```
 
 ### Docker Compose 启动
 

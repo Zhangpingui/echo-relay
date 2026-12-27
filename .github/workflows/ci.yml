@@ -7,7 +7,11 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -35,3 +39,6 @@ jobs:
 
       - name: Run offline replay threshold calibration
         run: npm run eval:replay
+
+      - name: Run preflight doctor
+        run: npm run doctor

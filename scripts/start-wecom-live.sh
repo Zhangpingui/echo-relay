@@ -8,9 +8,29 @@ for runtime_bin in "$HOME/.local/"*/runtime/bin "$HOME/.local/node-current/bin" 
   fi
 done
 
-TRANSPORT="${WECOM_TRANSPORT:-native_ax}"
-
 cd "$ROOT_DIR"
+
+# Load root .env without overwriting already-exported shell variables
+if [[ -f "$ROOT_DIR/.env" ]]; then
+  while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
+    line="${raw_line#"${raw_line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+    if [[ "$val" == \"*\" && "$val" == *\" ]] || [[ "$val" == \'*\' && "$val" == *\' ]]; then
+      val="${val:1:${#val}-2}"
+    fi
+    if [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [[ -z "${!key+x}" ]]; then
+      export "$key=$val"
+    fi
+  done < "$ROOT_DIR/.env"
+fi
+
+TRANSPORT="${WECOM_TRANSPORT:-native_ax}"
 
 if [[ "$TRANSPORT" == "external_cli" ]]; then
   WECOM_BIN="${WECOM_BIN:-$HOME/.local/bin/wecom}"
@@ -30,11 +50,14 @@ if [[ "$TRANSPORT" == "external_cli" ]]; then
 else
   if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "❌ 企业微信本机桌面桥目前仅支持 macOS（依赖 macOS 辅助功能 AXUIElement）。"
+    echo "💡 Windows / Linux 用户请使用飞书官方长连接或企业微信官方自建应用；Windows 桌面端 UIA 探测脚本见 bridges/wecom-local-bridge/native/wecom-uia-inspect.ps1"
     exit 1
   fi
 
-  echo "📦 检查并编译 EchoRelay 内置开源 macOS 辅助功能引擎 (wecom-ax)..."
+  echo "📦 检查并编译共享模块与 EchoRelay 内置开源 macOS 辅助功能引擎 (wecom-ax)..."
+  npm --workspace=@echo-relay/shared run build >/dev/null
   npm --workspace=@echo-relay/wecom-local-bridge run build >/dev/null
+  node bridges/wecom-local-bridge/scripts/build-native.mjs --require-native
 
   AX_BIN="$ROOT_DIR/bridges/wecom-local-bridge/dist/wecom-ax"
   echo "🔍 正在检测企业微信桌面端与 macOS 辅助功能 (AX) 权限..."

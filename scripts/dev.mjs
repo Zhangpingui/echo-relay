@@ -1,7 +1,21 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const major = Number(process.versions.node.split(".")[0]);
+if (Number.isNaN(major) || major < 24) {
+  console.error(
+    `[EchoRelay] Requires Node.js >= 24 (uses built-in node:sqlite). Current version: v${process.versions.node}.\n` +
+      `请先升级到 Node.js 24 或更高版本后重试 (https://nodejs.org/)。`,
+  );
+  process.exit(1);
+}
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const isWin = process.platform === "win32";
+const npmCmd = isWin ? "npm.cmd" : "npm";
 
 function loadDotEnvIfExists(filePath) {
   if (!existsSync(filePath)) return {};
@@ -24,26 +38,58 @@ function loadDotEnvIfExists(filePath) {
   return loaded;
 }
 
-const env = { ...loadDotEnvIfExists(resolve(process.cwd(), ".env")), ...process.env };
+const env = { ...loadDotEnvIfExists(resolve(repoRoot, ".env")), ...process.env };
+
+// Ensure internal workspace packages are built before starting dev mode on a fresh clone
+const requiredInternalBuilds = [
+  { pkg: "@echo-relay/shared", artifact: resolve(repoRoot, "packages/shared/dist/index.js") },
+  {
+    pkg: "@echo-relay/agent-runtime",
+    artifact: resolve(repoRoot, "packages/agent-runtime/dist/index.js"),
+  },
+];
+
+for (const item of requiredInternalBuilds) {
+  if (!existsSync(item.artifact)) {
+    console.log(`[EchoRelay] First-run setup: building ${item.pkg}...`);
+    const res = spawnSync(npmCmd, ["--workspace", item.pkg, "run", "build"], {
+      cwd: repoRoot,
+      stdio: "inherit",
+      env,
+      shell: isWin,
+    });
+    if (res.status !== 0) {
+      console.error(`[EchoRelay] Failed to build prerequisite workspace ${item.pkg}.`);
+      process.exit(res.status ?? 1);
+    }
+  }
+}
+
 const withWeComBridge =
   process.argv.includes("--with-wecom-bridge") ||
   env.ECHORELAY_START_WECOM_BRIDGE === "true";
 
+const spawnNpm = (args) =>
+  spawn(npmCmd, args, {
+    cwd: repoRoot,
+    stdio: "inherit",
+    env,
+    shell: isWin,
+  });
+
 const children = [
-  spawn("npm", ["--workspace=@echo-relay/server", "run", "dev"], { stdio: "inherit", env }),
-  spawn("npm", ["--workspace=@echo-relay/web", "run", "dev"], { stdio: "inherit", env }),
+  spawnNpm(["--workspace=@echo-relay/server", "run", "dev"]),
+  spawnNpm(["--workspace=@echo-relay/web", "run", "dev"]),
 ];
 
 if (withWeComBridge) {
-  children.push(
-    spawn("npm", ["--workspace=@echo-relay/wecom-local-bridge", "run", "dev"], {
-      stdio: "inherit",
-      env,
-    }),
-  );
+  children.push(spawnNpm(["--workspace=@echo-relay/wecom-local-bridge", "run", "dev"]));
 }
 
+let shuttingDown = false;
 function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   for (const child of children) {
     if (!child.killed) child.kill(signal);
   }
