@@ -19,6 +19,18 @@ import {
   type ServerMessageSendFrame,
   type ServerOutboundFrame,
 } from "@echo-relay/shared";
+import { NativeAxWeComTransport } from "./native-ax-transport.js";
+
+export {
+  NativeAxWeComTransport,
+  computeNativeMessageFingerprint,
+  defaultWeComAxBinPath,
+  type AxCommandRunner,
+  type NativeAxWeComTransportOptions,
+  type WeComAxChatItem,
+  type WeComAxMessageItem,
+  type WeComAxStatusResult,
+} from "./native-ax-transport.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -183,6 +195,48 @@ export function prepareWeComAutoSendText(
     return stripped || trimmed;
   }
   return trimmed;
+}
+
+/**
+ * Resolves accurate chronological timestamps for WeCom archive rows.
+ * WeCom groups bubbles under coarse HH:MM headers (e.g. `01:00`), so a live message
+ * captured at `01:07:26` still carries `msg_epoch = 01:00:00`. When `captured_at` falls
+ * within 0..15 minutes after `msg_epoch`, prefer `captured_at` so live bubbles stay in
+ * true chronological order alongside EchoRelay's own sent messages; for historical
+ * backfills captured hours/days later, preserve `msg_epoch`.
+ */
+export function resolveWeComMessageTimestamp(
+  rawEpochInput: unknown,
+  capturedAtInput: unknown,
+  fallbackNowIso: string = new Date().toISOString(),
+): string {
+  const rawEpoch = Number(rawEpochInput);
+  const epochMs =
+    Number.isFinite(rawEpoch) && rawEpoch > 0
+      ? rawEpoch < 1e11
+        ? rawEpoch * 1000
+        : rawEpoch
+      : Number.NaN;
+
+  const capturedStr = typeof capturedAtInput === "string" ? capturedAtInput.trim() : "";
+  const capturedMs = capturedStr ? Date.parse(capturedStr) : Number.NaN;
+
+  if (Number.isFinite(epochMs)) {
+    if (
+      Number.isFinite(capturedMs) &&
+      capturedMs >= epochMs &&
+      capturedMs - epochMs <= 15 * 60_000
+    ) {
+      return new Date(capturedMs).toISOString();
+    }
+    return new Date(epochMs).toISOString();
+  }
+
+  if (Number.isFinite(capturedMs)) {
+    return new Date(capturedMs).toISOString();
+  }
+
+  return fallbackNowIso;
 }
 
 function mapArchiveMsgType(rawType: unknown): MsgType {
@@ -545,11 +599,7 @@ export class LocalCliWeComTransport implements WeComTransport {
             : String(row.id);
         const msgType = mapArchiveMsgType(row.msg_type);
 
-        const rawEpoch = Number(row.msg_epoch);
-        const timestamp =
-          Number.isFinite(rawEpoch) && rawEpoch > 0
-            ? new Date(rawEpoch < 1e11 ? rawEpoch * 1000 : rawEpoch).toISOString()
-            : String(row.captured_at ?? new Date().toISOString());
+        const timestamp = resolveWeComMessageTimestamp(row.msg_epoch, row.captured_at);
 
         frames.push({
           type: "message.received" as const,
@@ -589,6 +639,7 @@ export interface WeComBridgeOptions {
   bridgeName?: string;
   heartbeatIntervalMs?: number;
   pollIntervalMs?: number;
+  autoReconnectOnDrop?: boolean;
   transport?: WeComTransport;
 }
 
@@ -600,6 +651,7 @@ export class WeComLocalBridge {
   private readonly bridgeName: string;
   private readonly heartbeatIntervalMs: number;
   private readonly pollIntervalMs: number;
+  private readonly autoReconnectOnDrop: boolean;
   private readonly transport: WeComTransport;
 
   private ws: WebSocket | null = null;
@@ -608,6 +660,7 @@ export class WeComLocalBridge {
   private pollInFlight = false;
   private lastPolledCursor: string = new Date().toISOString();
   private reconnectStopped = false;
+  private reconnectInProgress = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private ackWaiters = new Map<string, () => void>();
 
@@ -624,6 +677,7 @@ export class WeComLocalBridge {
     this.bridgeName = options.bridgeName ?? "wecom-local-ax-bridge";
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
     this.pollIntervalMs = options.pollIntervalMs ?? 3_000;
+    this.autoReconnectOnDrop = options.autoReconnectOnDrop ?? false;
     this.transport = options.transport ?? new DryRunWeComTransport();
   }
 
@@ -757,6 +811,23 @@ export class WeComLocalBridge {
         if (!handshakeResolved) {
           handshakeResolved = true;
           reject(new Error(`Bridge WS closed before handshake (${code}: ${reason.toString()})`));
+          return;
+        }
+        if (this.autoReconnectOnDrop && !this.reconnectStopped && !this.reconnectInProgress) {
+          this.reconnectInProgress = true;
+          console.warn(
+            `[WeComLocalBridge] Disconnected from server (${code}); auto-reconnecting...`,
+          );
+          void this.connectWithReconnect({ initialDelayMs: 1_500, maxDelayMs: 15_000 })
+            .then(() => {
+              console.log("[WeComLocalBridge] Reconnected to server.");
+            })
+            .catch(() => {
+              // connectWithReconnect only rejects when explicitly stopped
+            })
+            .finally(() => {
+              this.reconnectInProgress = false;
+            });
         }
       };
 
@@ -996,17 +1067,33 @@ async function runCli(): Promise<void> {
   const enableLivePoll = !dryRun || process.env.WECOM_LIVE_POLL === "true";
   const pollIntervalMs = Number(process.env.WECOM_POLL_INTERVAL_MS ?? 3000);
   const pollWatermark = new Date().toISOString();
-  const transport = new LocalCliWeComTransport({ dryRun, enableLivePoll });
-  const bridge = new WeComLocalBridge({ transport, pollIntervalMs });
+  const transportMode = (process.env.WECOM_TRANSPORT ?? "native_ax").trim().toLowerCase();
+
+  const transport: WeComTransport =
+    transportMode === "external_cli"
+      ? new LocalCliWeComTransport({ dryRun, enableLivePoll })
+      : new NativeAxWeComTransport({
+          dryRun,
+          emitUnreadOnFirstPoll: process.env.WECOM_EMIT_UNREAD_ON_START === "true",
+        });
+
+  const bridge = new WeComLocalBridge({
+    transport,
+    pollIntervalMs,
+    autoReconnectOnDrop: true,
+  });
 
   await bridge.connectWithReconnect();
   bridge.startPolling(pollIntervalMs, pollWatermark);
   console.log(
-    `[WeComLocalBridge] Connected to server (dryRun=${dryRun}, livePoll=${enableLivePoll}, pollIntervalMs=${pollIntervalMs}, pollWatermark=${pollWatermark})`,
+    `[WeComLocalBridge] Connected to server (transport=${transportMode}, dryRun=${dryRun}, livePoll=${enableLivePoll}, pollIntervalMs=${pollIntervalMs}, pollWatermark=${pollWatermark})`,
   );
 
   const shutdown = async () => {
     await bridge.disconnect();
+    if (transport instanceof NativeAxWeComTransport) {
+      transport.close();
+    }
     process.exit(0);
   };
   process.once("SIGINT", () => {

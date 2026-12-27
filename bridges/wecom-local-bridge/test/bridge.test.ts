@@ -15,6 +15,7 @@ import {
   WeComLocalBridge,
   extractLivePollCandidateNames,
   prepareWeComAutoSendText,
+  resolveWeComMessageTimestamp,
   type WeComTransport,
 } from "../src/index.js";
 
@@ -446,5 +447,16 @@ describe("WeComLocalBridge (FR-11, TC-107, P0-1, P0-2, P2-5)", () => {
       5,
     );
     assert.deepEqual(picked, ["张敏", "林工"]);
+  });
+
+  it("resolveWeComMessageTimestamp uses captured_at for live messages under coarse HH:MM headers and preserves msg_epoch for old history", () => {
+    assert.equal(
+      resolveWeComMessageTimestamp(1798362000, "2026-12-27T09:07:26.558Z"),
+      "2026-12-27T09:07:26.558Z",
+    );
+    assert.equal(
+      resolveWeComMessageTimestamp(1797777240, "2026-12-21T07:55:11.166Z"),
+      new Date(1797777240 * 1000).toISOString(),
+    );
   });
 });

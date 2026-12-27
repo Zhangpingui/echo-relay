@@ -141,12 +141,21 @@ addCheck(
     : "Zero-key Mock mode active (add your API key in Settings -> LLM 模型路由 or .env)",
 );
 
-// 5. Optional Local WeCom Bridge (macOS)
+// 5. Built-in Open-Source macOS WeCom Bridge
+const builtinWeComAx = join(root, "bridges/wecom-local-bridge/dist/wecom-ax");
 const wecomArchive = join(homedir(), ".local/share/wecom-bridge/archive/archive.db");
 const wecomCli = join(homedir(), ".local/bin/wecom");
-if (existsSync(wecomArchive) || existsSync(wecomCli)) {
-  let axNote = "CLI not checked";
-  if (existsSync(wecomCli)) {
+if (process.platform === "darwin" || existsSync(builtinWeComAx) || existsSync(wecomCli)) {
+  let axNote = "未编译内置 wecom-ax（运行 npm run build 自动编译）";
+  if (existsSync(builtinWeComAx)) {
+    try {
+      const out = execFileSync(builtinWeComAx, ["status"], { timeout: 3500, encoding: "utf8" });
+      const parsed = JSON.parse(out.trim());
+      axNote = parsed.status_summary || (parsed.ax_trusted ? "AX 已授权" : "AX 未授权");
+    } catch {
+      axNote = "wecom-ax status check failed";
+    }
+  } else if (existsSync(wecomCli)) {
     try {
       const out = execFileSync(wecomCli, ["status"], { timeout: 3500, encoding: "utf8" });
       axNote = out.includes("AX权限: 已授权")
@@ -161,7 +170,7 @@ if (existsSync(wecomArchive) || existsSync(wecomCli)) {
   addCheck(
     "Local WeCom Bridge",
     axNote.includes("已授权") ? "PASS" : "INFO",
-    `archive=${existsSync(wecomArchive) ? "found" : "missing"} · ${axNote}`,
+    `native-ax=${existsSync(builtinWeComAx) ? "ready" : "not-built"}${existsSync(wecomArchive) ? " · external-archive=found" : ""} · ${axNote}`,
   );
 }
 

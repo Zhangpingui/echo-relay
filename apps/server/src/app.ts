@@ -991,7 +991,11 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     const archivePath =
       options.wecomArchiveDbPath ??
       join(homedir(), ".local/share/wecom-bridge/archive/archive.db");
-    const wecomBinPath = options.wecomBinPath ?? join(homedir(), ".local/bin/wecom");
+    const builtinAxBin = join(process.cwd(), "bridges/wecom-local-bridge/dist/wecom-ax");
+    const wecomBinPath =
+      options.wecomBinPath ??
+      (existsSync(builtinAxBin) ? builtinAxBin : join(homedir(), ".local/bin/wecom"));
+    const isBuiltinAxBin = wecomBinPath.endsWith("wecom-ax");
     const extraIgnoreChats = (process.env.WECOM_IGNORE_CHATS ?? "")
       .split(/[,，\n]/)
       .map((s) => s.trim())
@@ -1049,14 +1053,25 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           timeout: 4_000,
         });
         const combined = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
-        statusSummary = combined.split("\n")[0]?.slice(0, 160) ?? "";
-        wecomRunning = combined.includes("运行中") || /running/i.test(combined);
-        axAuthorized =
-          combined.includes("AX权限: 已授权") ||
-          (combined.includes("已授权") && !combined.includes("未授权"));
-        const prefixMatch = combined.match(/自动代回前缀:\s*"([^"]+)"/);
-        if (prefixMatch) {
-          autoPrefix = prefixMatch[1];
+        if (isBuiltinAxBin) {
+          const parsed = JSON.parse(stdout.trim()) as {
+            running?: boolean;
+            ax_trusted?: boolean;
+            status_summary?: string;
+          };
+          wecomRunning = Boolean(parsed.running);
+          axAuthorized = Boolean(parsed.ax_trusted);
+          statusSummary = String(parsed.status_summary ?? "").slice(0, 160);
+        } else {
+          statusSummary = combined.split("\n")[0]?.slice(0, 160) ?? "";
+          wecomRunning = combined.includes("运行中") || /running/i.test(combined);
+          axAuthorized =
+            combined.includes("AX权限: 已授权") ||
+            (combined.includes("已授权") && !combined.includes("未授权"));
+          const prefixMatch = combined.match(/自动代回前缀:\s*"([^"]+)"/);
+          if (prefixMatch) {
+            autoPrefix = prefixMatch[1];
+          }
         }
       } catch (err) {
         const out =

@@ -452,6 +452,69 @@ export class EchoRelayOrchestrator {
       disambiguationHint: input.disambiguationHint,
     });
 
+    // Deduplicate echoes of EchoRelay's own dispatched outbound messages when local bridges
+    // (e.g. wecom-local-bridge archive.db) re-read the sent bubble under a different external_msg_id
+    // or coarse HH:MM timestamp.
+    const settings = this.repo.getSettings();
+    const normalizeOutboundText = (s: string): string =>
+      s.replace(/\r\n/g, "\n").replace(/\s+/g, " ").trim();
+    const incomingRawNorm = normalizeOutboundText(input.content);
+    const incomingStrippedNorm = normalizeOutboundText(
+      stripReplyDisclosureTag(input.content, settings.replyDisclosureTag),
+    );
+    const nowMs = this.nowProvider().getTime();
+    const ECHO_DEDUP_WINDOW_MS = 15 * 60_000;
+    const recentOutbounds = this.repo.listRecentOutboundMessages(channel.id, contact.id, 20);
+
+    for (const prev of recentOutbounds) {
+      if (prev.rawMeta?.syncedNativeMsgId === externalMsgId) {
+        return {
+          deduplicated: true,
+          message: prev,
+          contact,
+          resolvedActionIds: [],
+          resolvedCount: 0,
+        };
+      }
+
+      const hasActionId =
+        typeof prev.rawMeta?.actionId === "string" && prev.rawMeta.actionId.length > 0;
+      const alreadyMatched =
+        typeof prev.rawMeta?.syncedNativeMsgId === "string" &&
+        prev.rawMeta.syncedNativeMsgId.length > 0;
+      if (!hasActionId || alreadyMatched) {
+        continue;
+      }
+
+      const prevIngestedMs = Date.parse(prev.ingestedAt);
+      if (
+        Number.isFinite(prevIngestedMs) &&
+        Math.abs(nowMs - prevIngestedMs) > ECHO_DEDUP_WINDOW_MS
+      ) {
+        continue;
+      }
+
+      const prevRawNorm = normalizeOutboundText(prev.content);
+      const prevStrippedNorm = normalizeOutboundText(
+        stripReplyDisclosureTag(prev.content, settings.replyDisclosureTag),
+      );
+      const textMatched =
+        (incomingRawNorm.length > 0 && prevRawNorm === incomingRawNorm) ||
+        (incomingStrippedNorm.length > 0 && prevStrippedNorm === incomingStrippedNorm);
+
+      if (textMatched) {
+        const linked =
+          this.repo.mergeMessageRawMeta(prev.id, { syncedNativeMsgId: externalMsgId }) ?? prev;
+        return {
+          deduplicated: true,
+          message: linked,
+          contact,
+          resolvedActionIds: [],
+          resolvedCount: 0,
+        };
+      }
+    }
+
     const message = this.repo.createMessage({
       channelId: channel.id,
       contactId: contact.id,
@@ -470,7 +533,6 @@ export class EchoRelayOrchestrator {
     const nextEpoch = (this.contactInboundEpoch.get(contact.id) ?? 0) + 1;
     this.contactInboundEpoch.set(contact.id, nextEpoch);
 
-    const settings = this.repo.getSettings();
     const cleanHumanFinalText = stripReplyDisclosureTag(input.content, settings.replyDisclosureTag);
     const openActions = this.repo.listOpenActionsForContact(contact.id);
     const resolvedActionIds: string[] = [];

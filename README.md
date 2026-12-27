@@ -31,7 +31,7 @@
 
 | 平台 | 接入方式 | 状态 | 说明 |
 | :--- | :--- | :--- | :--- |
-| 企业微信（本机桌面端） | `bridges/wecom-local-bridge` | 可用（macOS） | 通过本机桥接与只读归档接入，自动屏蔽 OA/推送/广播号，默认 `dry-run`，授权辅助功能权限后支持真实收发 |
+| 企业微信（本机桌面端） | `bridges/wecom-local-bridge`（内置开源 Swift `wecom-ax`） | 可用（macOS） | 零外部私有依赖，通过 macOS 官方辅助功能 (`AXUIElement`) 静默读写企业微信 5.x，自动屏蔽 OA/推送/广播号、防同名误发，授权辅助功能权限即可实发 |
 | 飞书 | `@larksuiteoapi/node-sdk` 长连接 | 可用 | 官方 WebSocket 长连接，无需公网域名或内网穿透；填 `ownerOpenId` 后支持手机端交互审批卡片 |
 | 企业微信（官方应用） | 自建应用回调 + 发送 API | 可用 | 适合已有公网回调地址的企业自建应用 |
 | QQ（可选） | OneBot v11 正向/反向 WS | 可选扩展 | 兼容 NapCat / LLOneBot，默认仅草稿并带延迟与频控，在设置页折叠收纳 |
@@ -64,7 +64,7 @@ npm start
 
 - **接入模型**：进入「设置 → 模型与密钥」，顶部可直接选 DeepSeek、阿里云百炼、硅基流动、OpenAI 或自定义 OpenAI 兼容接口（也支持本地 Ollama），粘贴 API Key 后点「测试并启用」。密钥只保存在本机 SQLite 并掩码展示，不配置也能先用内置 Mock 跑通界面流程。
 - **接入飞书（免公网）**：进入「设置 → 消息通道 → 飞书官方应用」，在飞书开放平台创建企业自建应用、开启机器人并配置长连接订阅 `im.message.receive_v1` 后，填入 `App ID` 和 `App Secret` 即可连上。
-- **接入企业微信本机桥（macOS）**：可先运行 `npm run bridge:wecom` 以只读干跑模式观察，确认本机辅助功能权限后执行 `./scripts/start-wecom-live.sh` 开启真实收发与秒级未读轮询。
+- **接入企业微信本机桥（macOS，零外部依赖）**：仓库自带纯开源 Swift 辅助功能引擎 `bridges/wecom-local-bridge/native/wecom-ax.swift`（MIT，随 `npm run build` 自动编译，不修改企微客户端、不破库）。打开企业微信桌面端后直接运行 `./scripts/start-wecom-live.sh`，按提示在 macOS「系统设置 → 隐私与安全性 → 辅助功能」勾选终端即可实时收发与秒级监听未读。也可先用 `WECOM_BRIDGE_DRY_RUN=true ./scripts/start-wecom-live.sh` 安全干跑观察。
 
 ### Docker Compose 启动
 
@@ -107,7 +107,7 @@ npm run doctor         # 本机环境、数据库与服务体检
 │   ├── server/                        # Fastify API、SSE、WS 网关、SQLite 存储、检索与风控硬闸
 │   └── web/                           # Next.js 15 工作台（收件箱、分应用联系人、记忆库、设置中心）
 └── bridges/
-    ├── wecom-local-bridge/            # 企业微信本机桌面桥（OA 过滤、防双前缀、幂等发送与未读轮询）
+    ├── wecom-local-bridge/            # 开源 macOS 企业微信原生桥（内置 Swift AXUIElement 引擎 + SQLite 指纹库 + OA 过滤）
     └── wechat-isolated-bridge/        # 个人微信只读物理隔离桥（禁止自动外发）
 ```
 

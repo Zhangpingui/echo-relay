@@ -959,4 +959,81 @@ describe("Phase 4 · Daily-Driver Hardening (TC-401 ~ TC-409)", () => {
       await new Promise<void>((resolve) => mockOpenAiServer.close(() => resolve()));
     }
   });
+
+  it("deduplicates EchoRelay's own dispatched outbound echo arriving back via native outbound sync under a different externalMsgId", async () => {
+    const srv = await buildServer({
+      seedDemoData: false,
+      debounceMs: 0,
+    });
+    try {
+      // 1. Inbound message creates pending action
+      const inbound = await srv.orchestrator.ingestMessage({
+        channelId: "sim-work",
+        externalMsgId: "echo-in-1",
+        chatType: "direct",
+        contactExternalId: "ct_echo_test",
+        contactName: "张敏",
+        senderName: "张敏",
+        content: "明天下午两点评审可以吗？",
+      });
+      assert.ok(inbound.action);
+
+      // 2. Owner approves in Web UI -> EchoRelay sends with disclosure tag & creates 1 outbound message
+      const approved = await srv.orchestrator.approveAction(inbound.action.id, {
+        finalText: "可以的，明天下午两点准时参加。",
+      });
+      assert.equal(approved.ok, true);
+      assert.ok(approved.outboundMessage);
+      const sentContent = approved.outboundMessage.content;
+
+      // 3. A second inbound arrives while bridge echoes back the FIRST sent bubble under a different archive msg_fp & coarse timestamp
+      const inbound2 = await srv.orchestrator.ingestMessage({
+        channelId: "sim-work",
+        externalMsgId: "echo-in-2",
+        chatType: "direct",
+        contactExternalId: "ct_echo_test",
+        contactName: "张敏",
+        senderName: "张敏",
+        content: "顺便发一下会议链接",
+      });
+      assert.ok(inbound2.action);
+
+      const coarseEarlierIso = new Date(Date.now() - 8 * 60_000).toISOString();
+      const echoSync = await srv.orchestrator.handleNativeOutbound({
+        channelId: "sim-work",
+        externalMsgId: "archive_fp_different_id_001",
+        chatType: "direct",
+        contactExternalId: "ct_echo_test",
+        contactName: "张敏",
+        content: sentContent,
+        timestamp: coarseEarlierIso,
+      });
+
+      assert.equal(echoSync.deduplicated, true);
+      assert.equal(echoSync.resolvedCount, 0);
+      assert.equal(echoSync.message.id, approved.outboundMessage.id);
+
+      // Only 1 outbound message exists (NO duplicate bubble!), and inbound2's pending action stays open
+      const outbounds = srv.repo.listRecentOutboundMessages("sim-work", inbound.contact.id, 10);
+      assert.equal(outbounds.length, 1);
+      assert.equal(srv.repo.getPendingActionById(inbound2.action.id)?.status, "pending");
+
+      // 4. Genuine manual reply on native IM still inserts and resolves inbound2
+      const manualReply = await srv.orchestrator.handleNativeOutbound({
+        channelId: "sim-work",
+        externalMsgId: "archive_fp_real_manual_002",
+        chatType: "direct",
+        contactExternalId: "ct_echo_test",
+        contactName: "张敏",
+        content: "好，链接稍后发你",
+        timestamp: new Date().toISOString(),
+      });
+      assert.equal(manualReply.deduplicated, false);
+      assert.equal(manualReply.resolvedCount, 1);
+      assert.equal(srv.repo.getPendingActionById(inbound2.action.id)?.status, "resolved_by_owner");
+      assert.equal(srv.repo.listRecentOutboundMessages("sim-work", inbound.contact.id, 10).length, 2);
+    } finally {
+      await srv.close();
+    }
+  });
 });

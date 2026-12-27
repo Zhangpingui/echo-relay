@@ -1571,6 +1571,34 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     return row ? mapMessageRow(row) : null;
   }
 
+  listRecentOutboundMessages(channelId: string, contactId: string, limit: number = 20): Message[] {
+    const safeLimit = Math.max(1, Math.min(limit, 50));
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM messages
+        WHERE channel_id = ? AND contact_id = ? AND direction = 'outbound'
+        ORDER BY ingested_at DESC, rowid DESC
+        LIMIT ?
+      `,
+      )
+      .all(channelId, contactId, safeLimit) as Record<string, unknown>[];
+    return rows.map(mapMessageRow);
+  }
+
+  mergeMessageRawMeta(messageId: string, patch: Record<string, unknown>): Message | null {
+    const row = this.db
+      .prepare("SELECT * FROM messages WHERE id = ?")
+      .get(messageId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const existing = mapMessageRow(row);
+    const merged = { ...existing.rawMeta, ...patch };
+    this.db
+      .prepare("UPDATE messages SET raw_meta_json = ? WHERE id = ?")
+      .run(JSON.stringify(merged), messageId);
+    return { ...existing, rawMeta: merged };
+  }
+
   createMessage(input: CreateMessageInput): Message {
     const id = input.id ?? `msg_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
