@@ -1,0 +1,29 @@
+{
+  "name": "echo-relay",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Self-hosted open-source multi-IM Agent auto-reply and human-in-the-loop approval workbench built on Pi Agent Core",
+  "workspaces": [
+    "packages/*",
+    "apps/*",
+    "bridges/*"
+  ],
+  "scripts": {
+    "dev:server": "npm --workspace=@echo-relay/server run dev",
+    "dev:web": "npm --workspace=@echo-relay/web run dev",
+    "dev": "node scripts/dev.mjs",
+    "start": "node scripts/start-prod.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "bridge:wecom": "npm --workspace=@echo-relay/wecom-local-bridge run dev",
+    "bridge:wechat": "npm --workspace=@echo-relay/wechat-isolated-bridge run dev",
+    "eval:replay": "npm --workspace=@echo-relay/server run eval:replay",
+    "build": "npm --workspace=@echo-relay/shared run build && npm --workspace=@echo-relay/agent-runtime run build && npm --workspace=@echo-relay/server run build && npm --workspace=@echo-relay/wecom-local-bridge run build && npm --workspace=@echo-relay/wechat-isolated-bridge run build && npm --workspace=@echo-relay/web run build",
+    "typecheck": "npm --workspace=@echo-relay/shared run typecheck && npm --workspace=@echo-relay/agent-runtime run typecheck && npm --workspace=@echo-relay/server run typecheck && npm --workspace=@echo-relay/wecom-local-bridge run typecheck && npm --workspace=@echo-relay/wechat-isolated-bridge run typecheck && npm --workspace=@echo-relay/web run typecheck",
+    "test": "npm --workspace=@echo-relay/agent-runtime run test && npm --workspace=@echo-relay/server run test && npm --workspace=@echo-relay/wecom-local-bridge run test && npm --workspace=@echo-relay/wechat-isolated-bridge run test",
+    "test:security": "npm --workspace=@echo-relay/server run test:security"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

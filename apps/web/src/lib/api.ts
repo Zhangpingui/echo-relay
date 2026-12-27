@@ -1,0 +1,689 @@
+import type {
+  ApproveActionRequest,
+  AuditLog,
+  Channel,
+  Contact,
+  CreateMemoryRequest,
+  FeishuConnectRequest,
+  KillSwitchRequest,
+  LearningSuggestion,
+  Memory,
+  Message,
+  OneBotConnectRequest,
+  OutboundSyncRequest,
+  PendingAction,
+  PolishRequest,
+  RejectActionRequest,
+  ReplayEvaluationReport,
+  ServerSseEvent,
+  SimulatorInjectRequest,
+  StyleFeedback,
+  SystemSettings,
+  TestLlmProfileRequest,
+  UpdateChannelRequest,
+  UpdateContactRequest,
+  UpdateMemoryRequest,
+  UpdateSettingsRequest,
+  WeComAppConnectRequest,
+} from "@echo-relay/shared";
+
+export const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:4100"
+).replace(/\/+$/, "");
+
+export function getBridgeWsExampleUrl(channelId: string): string {
+  const wsBase = API_BASE_URL.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+  return `${wsBase}/ws/bridge/${channelId}`;
+}
+
+export function getOneBotWsExampleUrl(channelId: string): string {
+  const wsBase = API_BASE_URL.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+  return `${wsBase}/ws/onebot/${channelId}`;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly details: unknown;
+
+  constructor(status: number, message: string, details?: unknown) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.details = details;
+  }
+}
+
+async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (init?.body !== undefined && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      headers,
+      cache: "no-store",
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "网络连接失败";
+    throw new ApiError(0, `无法连接到后端服务 (${API_BASE_URL})：${msg}`);
+  }
+
+  const rawText = await response.text();
+  let parsed: unknown = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = rawText;
+    }
+  }
+
+  if (!response.ok) {
+    let errorMessage = `请求失败 (HTTP ${response.status})`;
+    if (parsed && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      if (typeof record.error === "string" && record.error.trim()) {
+        errorMessage = record.error;
+      } else if (typeof record.message === "string" && record.message.trim()) {
+        errorMessage = record.message;
+      }
+    } else if (typeof parsed === "string" && parsed.trim()) {
+      errorMessage = parsed;
+    }
+    throw new ApiError(response.status, errorMessage, parsed);
+  }
+
+  return parsed as T;
+}
+
+// ── Health & System ────────────────────────────────────────────────────────────
+
+export interface HealthResponse {
+  ok?: boolean;
+  status?: string;
+  uptimeMs?: number;
+  version?: string;
+  [key: string]: unknown;
+}
+
+export function getHealth(): Promise<HealthResponse> {
+  return apiFetch<HealthResponse>("/api/v1/health");
+}
+
+export function getSettings(): Promise<{ settings: SystemSettings }> {
+  return apiFetch<{ settings: SystemSettings }>("/api/v1/settings");
+}
+
+export function updateSettings(
+  body: UpdateSettingsRequest,
+): Promise<{ settings: SystemSettings }> {
+  return apiFetch<{ settings: SystemSettings }>("/api/v1/settings", {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export interface TestLlmProfileResponse {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latencyMs: number;
+  replyPreview?: string;
+  error?: string;
+}
+
+export function testLlmProfile(
+  body: TestLlmProfileRequest,
+): Promise<TestLlmProfileResponse> {
+  return apiFetch<TestLlmProfileResponse>("/api/v1/settings/test-llm", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function setKillSwitch(
+  body: KillSwitchRequest,
+): Promise<{ enabled: boolean; cancelledBufferingCount: number }> {
+  return apiFetch<{ enabled: boolean; cancelledBufferingCount: number }>(
+    "/api/v1/system/kill-switch",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+// ── Actions & Approval Queue ───────────────────────────────────────────────────
+
+export function getActions(status?: string): Promise<{ actions: PendingAction[] }> {
+  const normalized = status?.trim();
+  const qs =
+    normalized && normalized !== "all"
+      ? `?status=${encodeURIComponent(normalized)}`
+      : "";
+  return apiFetch<{ actions: PendingAction[] }>(`/api/v1/actions${qs}`);
+}
+
+export function getAction(id: string): Promise<{ action: PendingAction }> {
+  return apiFetch<{ action: PendingAction }>(`/api/v1/actions/${encodeURIComponent(id)}`);
+}
+
+export interface PolishActionResponse {
+  polishedText: string;
+  presetUsed: string;
+  note?: string;
+  action?: PendingAction;
+}
+
+export function polishAction(
+  id: string,
+  body: PolishRequest,
+): Promise<PolishActionResponse> {
+  return apiFetch<PolishActionResponse>(
+    `/api/v1/actions/${encodeURIComponent(id)}/polish`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export interface ApproveActionResponse {
+  ok: boolean;
+  action: PendingAction;
+  outboundMessage?: Message;
+  feedback?: StyleFeedback;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export function approveAction(
+  id: string,
+  body: ApproveActionRequest,
+): Promise<ApproveActionResponse> {
+  return apiFetch<ApproveActionResponse>(
+    `/api/v1/actions/${encodeURIComponent(id)}/approve`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function cancelBufferAction(id: string): Promise<{ action: PendingAction }> {
+  return apiFetch<{ action: PendingAction }>(
+    `/api/v1/actions/${encodeURIComponent(id)}/cancel-buffer`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+export function rejectAction(
+  id: string,
+  body: RejectActionRequest = {},
+): Promise<{ action: PendingAction }> {
+  return apiFetch<{ action: PendingAction }>(
+    `/api/v1/actions/${encodeURIComponent(id)}/reject`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+// ── Contacts ───────────────────────────────────────────────────────────────────
+
+export function getContacts(): Promise<{ contacts: Contact[] }> {
+  return apiFetch<{ contacts: Contact[] }>("/api/v1/contacts");
+}
+
+export function updateContact(
+  id: string,
+  body: UpdateContactRequest,
+): Promise<{ contact: Contact }> {
+  return apiFetch<{ contact: Contact }>(`/api/v1/contacts/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export function draftLatestForContact(
+  id: string,
+): Promise<{ ok: boolean; action: PendingAction }> {
+  return apiFetch<{ ok: boolean; action: PendingAction }>(
+    `/api/v1/contacts/${encodeURIComponent(id)}/draft-latest`,
+    { method: "POST" },
+  );
+}
+
+export function clearSimulatorDemoActions(): Promise<{
+  ok: boolean;
+  clearedCount: number;
+  clearedIds: string[];
+}> {
+  return apiFetch<{ ok: boolean; clearedCount: number; clearedIds: string[] }>(
+    "/api/v1/simulator/clear-demo",
+    { method: "POST" },
+  );
+}
+
+// ── Memories & Style Feedback ──────────────────────────────────────────────────
+
+export function getMemories(): Promise<{ memories: Memory[] }> {
+  return apiFetch<{ memories: Memory[] }>("/api/v1/memories");
+}
+
+export function createMemory(body: CreateMemoryRequest): Promise<{ memory: Memory }> {
+  return apiFetch<{ memory: Memory }>("/api/v1/memories", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateMemory(
+  id: string,
+  body: UpdateMemoryRequest,
+): Promise<{ memory: Memory }> {
+  return apiFetch<{ memory: Memory }>(`/api/v1/memories/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+export function deleteMemory(id: string): Promise<{ ok?: boolean; deleted?: boolean }> {
+  return apiFetch<{ ok?: boolean; deleted?: boolean }>(
+    `/api/v1/memories/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export function getFeedback(): Promise<{ feedback: StyleFeedback[] }> {
+  return apiFetch<{ feedback: StyleFeedback[] }>("/api/v1/feedback");
+}
+
+// ── Phase 2: Learning Suggestions & Offline Replay Calibration ─────────────────
+
+export function getLearningSuggestions(): Promise<{
+  suggestions: LearningSuggestion[];
+}> {
+  return apiFetch<{ suggestions: LearningSuggestion[] }>(
+    "/api/v1/learning/suggestions",
+  );
+}
+
+export async function analyzeLearningSuggestions(): Promise<{
+  createdCount: number;
+  suggestions: LearningSuggestion[];
+}> {
+  const raw = await apiFetch<{
+    createdCount?: number;
+    created?: LearningSuggestion[];
+    suggestions: LearningSuggestion[];
+  }>("/api/v1/learning/suggestions/analyze", {
+    method: "POST",
+  });
+  return {
+    createdCount:
+      typeof raw.createdCount === "number"
+        ? raw.createdCount
+        : Array.isArray(raw.created)
+          ? raw.created.length
+          : 0,
+    suggestions: Array.isArray(raw.suggestions) ? raw.suggestions : [],
+  };
+}
+
+export async function acceptLearningSuggestion(id: string): Promise<{
+  suggestion: LearningSuggestion;
+  memory?: Memory;
+  contact?: Contact;
+}> {
+  const raw = await apiFetch<{
+    suggestion: LearningSuggestion;
+    memory?: Memory;
+    appliedMemory?: Memory;
+    contact?: Contact;
+    updatedContact?: Contact;
+  }>(`/api/v1/learning/suggestions/${encodeURIComponent(id)}/accept`, {
+    method: "POST",
+  });
+  return {
+    suggestion: raw.suggestion,
+    memory: raw.memory ?? raw.appliedMemory,
+    contact: raw.contact ?? raw.updatedContact,
+  };
+}
+
+export function dismissLearningSuggestion(id: string): Promise<{
+  suggestion: LearningSuggestion;
+}> {
+  return apiFetch<{ suggestion: LearningSuggestion }>(
+    `/api/v1/learning/suggestions/${encodeURIComponent(id)}/dismiss`,
+    {
+      method: "POST",
+    },
+  );
+}
+
+export async function runReplayEvaluation(): Promise<{
+  report: ReplayEvaluationReport;
+}> {
+  const raw = await apiFetch<
+    ReplayEvaluationReport | { report: ReplayEvaluationReport }
+  >("/api/v1/eval/replay", {
+    method: "POST",
+  });
+  return {
+    report: "report" in raw ? raw.report : raw,
+  };
+}
+
+// ── Channels, Audit Logs & Simulator ───────────────────────────────────────────
+
+export function getChannels(): Promise<{ channels: Channel[] }> {
+  return apiFetch<{ channels: Channel[] }>("/api/v1/channels");
+}
+
+export function updateChannel(
+  id: string,
+  body: UpdateChannelRequest,
+): Promise<{ channel: Channel }> {
+  return apiFetch<{ channel: Channel }>(
+    `/api/v1/channels/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export interface ChannelConnectionResponse {
+  ok: boolean;
+  channel: Channel;
+}
+
+export function connectFeishu(
+  body: FeishuConnectRequest,
+): Promise<ChannelConnectionResponse> {
+  return apiFetch<ChannelConnectionResponse>(
+    "/api/v1/channels/feishu/connect",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function disconnectFeishu(): Promise<ChannelConnectionResponse> {
+  return apiFetch<ChannelConnectionResponse>(
+    "/api/v1/channels/feishu/disconnect",
+    {
+      method: "POST",
+    },
+  );
+}
+
+export function connectOneBot(
+  body: OneBotConnectRequest,
+): Promise<ChannelConnectionResponse> {
+  return apiFetch<ChannelConnectionResponse>(
+    "/api/v1/channels/onebot/connect",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function disconnectOneBot(): Promise<ChannelConnectionResponse> {
+  return apiFetch<ChannelConnectionResponse>(
+    "/api/v1/channels/onebot/disconnect",
+    {
+      method: "POST",
+    },
+  );
+}
+
+export function connectWeComApp(
+  body: WeComAppConnectRequest,
+): Promise<ChannelConnectionResponse> {
+  return apiFetch<ChannelConnectionResponse>(
+    "/api/v1/channels/wecom-app/connect",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function disconnectWeComApp(): Promise<ChannelConnectionResponse> {
+  return apiFetch<ChannelConnectionResponse>(
+    "/api/v1/channels/wecom-app/disconnect",
+    {
+      method: "POST",
+    },
+  );
+}
+
+export interface WeComLocalDiagnosticsResponse {
+  archiveExists: boolean;
+  archivePath: string;
+  totalChats: number;
+  humanChats: number;
+  filteredSystemChats: number;
+  totalMessages: number;
+  cliExists: boolean;
+  wecomRunning: boolean;
+  axAuthorized: boolean;
+  autoPrefix: string | null;
+  statusSummary: string;
+  bridgeOnline: boolean;
+  bridgeDryRun: boolean;
+  liveSendCommand: string;
+  axSettingsCommand: string;
+}
+
+export function getWeComLocalDiagnostics(): Promise<WeComLocalDiagnosticsResponse> {
+  return apiFetch<WeComLocalDiagnosticsResponse>(
+    "/api/v1/channels/wecom-local/diagnostics",
+  );
+}
+
+export interface WeComArchiveImportResponse {
+  ok: boolean;
+  importedContacts: number;
+  importedMessages: number;
+  skippedDuplicates: number;
+  skippedSystemChats?: number;
+  archivePath: string;
+}
+
+export function importWeComArchiveHistory(
+  body: { limit?: number } = {},
+): Promise<WeComArchiveImportResponse> {
+  return apiFetch<WeComArchiveImportResponse>(
+    "/api/v1/channels/wecom-local/import-history",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function getAuditLogs(): Promise<{ logs: AuditLog[] }> {
+  return apiFetch<{ logs: AuditLog[] }>("/api/v1/audit-logs");
+}
+
+export interface SimulatorInjectResponse {
+  message: Message;
+  contact: Contact;
+  deduplicated: boolean;
+  action?: PendingAction | null;
+  queued?: boolean;
+  skippedReason?: string;
+}
+
+export function injectSimulatorMessage(
+  body: SimulatorInjectRequest,
+): Promise<SimulatorInjectResponse> {
+  return apiFetch<SimulatorInjectResponse>("/api/v1/simulator/inject", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export interface OutboundSyncResponse {
+  message: Message;
+  contact: Contact;
+  resolvedActionIds: string[];
+  resolvedCount: number;
+}
+
+export function syncNativeOutbound(
+  body: OutboundSyncRequest,
+): Promise<OutboundSyncResponse> {
+  return apiFetch<OutboundSyncResponse>("/api/v1/messages/outbound-sync", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+// ── Live SSE Subscription with Auto-Reconnect ──────────────────────────────────
+
+export type SseConnectionStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
+
+const KNOWN_SSE_EVENT_TYPES: ReadonlyArray<ServerSseEvent["type"]> = [
+  "action.created",
+  "action.updated",
+  "message.created",
+  "channel.updated",
+  "kill_switch.updated",
+  "heartbeat",
+];
+
+function isKnownEventType(value: unknown): value is ServerSseEvent["type"] {
+  return (
+    typeof value === "string" &&
+    (KNOWN_SSE_EVENT_TYPES as ReadonlyArray<string>).includes(value)
+  );
+}
+
+function parseSseData(
+  rawData: string,
+  fallbackType?: ServerSseEvent["type"],
+): ServerSseEvent | null {
+  try {
+    const parsed: unknown = JSON.parse(rawData);
+    if (parsed && typeof parsed === "object") {
+      const rec = parsed as Record<string, unknown>;
+      if (isKnownEventType(rec.type) && "payload" in rec) {
+        return {
+          type: rec.type,
+          payload: rec.payload,
+        } as ServerSseEvent;
+      }
+    }
+    if (fallbackType) {
+      return {
+        type: fallbackType,
+        payload: parsed,
+      } as ServerSseEvent;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface SubscribeEventsOptions {
+  onEvent: (event: ServerSseEvent) => void;
+  onStatusChange?: (status: SseConnectionStatus) => void;
+}
+
+export function subscribeEvents({
+  onEvent,
+  onStatusChange,
+}: SubscribeEventsOptions): () => void {
+  if (typeof window === "undefined" || typeof EventSource === "undefined") {
+    return () => {};
+  }
+
+  let closed = false;
+  let source: EventSource | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
+
+  const setStatus = (next: SseConnectionStatus) => {
+    if (!closed) {
+      onStatusChange?.(next);
+    }
+  };
+
+  const cleanupSource = () => {
+    if (source) {
+      source.close();
+      source = null;
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    cleanupSource();
+    setStatus(attempt === 0 ? "connecting" : "reconnecting");
+
+    const es = new EventSource(`${API_BASE_URL}/api/v1/events/stream`);
+    source = es;
+
+    es.onopen = () => {
+      attempt = 0;
+      setStatus("connected");
+    };
+
+    es.onmessage = (ev: MessageEvent<string>) => {
+      const parsed = parseSseData(ev.data);
+      if (parsed) {
+        onEvent(parsed);
+      }
+    };
+
+    for (const eventType of KNOWN_SSE_EVENT_TYPES) {
+      es.addEventListener(eventType, (ev: Event) => {
+        const messageEvent = ev as MessageEvent<string>;
+        if (typeof messageEvent.data !== "string") return;
+        const parsed = parseSseData(messageEvent.data, eventType);
+        if (parsed) {
+          onEvent(parsed);
+        }
+      });
+    }
+
+    es.onerror = () => {
+      if (closed) return;
+      cleanupSource();
+      attempt += 1;
+      setStatus("reconnecting");
+      const delayMs = Math.min(1000 * Math.pow(1.8, Math.min(attempt - 1, 5)), 10000);
+      reconnectTimer = setTimeout(() => {
+        connect();
+      }, delayMs);
+    };
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    cleanupSource();
+    onStatusChange?.("disconnected");
+  };
+}

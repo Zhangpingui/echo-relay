@@ -1,0 +1,1535 @@
+import { randomUUID } from "node:crypto";
+import {
+  MAX_AGENT_TURNS,
+  draftReply,
+  polishDraft,
+  type DraftReplyInput,
+  type DraftReplyOutput,
+  type PolishDraftInput,
+  type PolishDraftOutput,
+} from "@echo-relay/agent-runtime";
+import {
+  formatReplyWithDisclosure,
+  stripReplyDisclosureTag,
+  type ActionStatus,
+  type ApproveActionRequest,
+  type ChatType,
+  type Contact,
+  type Message,
+  type MsgType,
+  type OutboundSyncRequest,
+  type PendingAction,
+  type PolishRequest,
+  type StyleFeedback,
+  type SystemSettings,
+} from "@echo-relay/shared";
+import type { ChannelAdapterRegistry } from "../adapters/base.js";
+import type { EchoRelayRepository } from "../db/repository.js";
+import { DebounceAggregator, type DebouncedBatch } from "./debounce.js";
+import { computeEditDistanceRatio } from "./diff.js";
+import type { EventBus } from "./event-bus.js";
+import { evaluatePolicyGate, isWithinQuietHours } from "./policy-gate.js";
+
+const TERMINAL_ACTION_STATUSES = new Set<ActionStatus>([
+  "approved",
+  "auto_sent",
+  "resolved_by_owner",
+  "rejected",
+  "expired",
+  "failed",
+]);
+
+const GROUP_FOLLOW_UP_QUESTION_REGEX =
+  /[?？]|(?:吗|呢|么|什么时候|几点|怎么|咋|哪天|可以吗|行吗)/;
+
+const GROUP_FOLLOW_UP_WINDOW_MS = 5 * 60 * 1000;
+
+/**
+ * FR-40: Group chat anti-interruption triage.
+ * Determines whether an inbound group message warrants generating a draft reply
+ * or should be silently archived for future RAG retrieval only.
+ */
+export async function shouldTriggerGroupReply(
+  message: Message,
+  contact: Contact,
+  settings: SystemSettings,
+  repo: EchoRelayRepository,
+): Promise<boolean> {
+  if (settings.groupReplyPolicy === "all") {
+    return true;
+  }
+
+  if (message.rawMeta?.mentionedMe === true || message.rawMeta?.mentioned_me === true) {
+    return true;
+  }
+
+  const content = message.content ?? "";
+  const lowerContent = content.toLowerCase();
+
+  for (const rawAlias of settings.ownerAliases ?? []) {
+    const alias = rawAlias.trim();
+    if (!alias) continue;
+    const lowerAlias = alias.toLowerCase();
+    if (lowerContent.includes(`@${lowerAlias}`) || lowerContent.includes(`＠${lowerAlias}`)) {
+      return true;
+    }
+    // Ignore trivial single-char "我" unless preceded by @ so casual "我去吃饭" does not false-trigger
+    if (alias !== "我" && alias.length >= 2 && lowerContent.includes(lowerAlias)) {
+      return true;
+    }
+  }
+
+  // FR-40.2: Recent owner outbound within last 5 minutes + follow-up question
+  if (GROUP_FOLLOW_UP_QUESTION_REGEX.test(content)) {
+    const channel = repo.getChannelById(message.channelId);
+    if (channel) {
+      const recent = await repo.getRecentThread(contact.id, channel.privacyDomain, 6);
+      const msgTs = Date.parse(message.createdAt);
+      const hasRecentOwnerOutbound = recent.some((m) => {
+        if (m.id === message.id || m.direction !== "outbound") return false;
+        const outTs = Date.parse(m.createdAt);
+        if (!Number.isFinite(msgTs) || !Number.isFinite(outTs)) return false;
+        const delta = msgTs - outTs;
+        return delta >= -5_000 && delta <= GROUP_FOLLOW_UP_WINDOW_MS;
+      });
+      if (hasRecentOwnerOutbound) {
+        return true;
+      }
+    }
+  }
+
+  if (settings.groupReplyPolicy === "mention_or_keyword") {
+    for (const rawKw of settings.groupTriggerKeywords ?? []) {
+      const kw = rawKw.trim();
+      if (!kw) continue;
+      if (lowerContent.includes(kw.toLowerCase())) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+export interface IngestMessageInput {
+  channelId: string;
+  externalMsgId?: string;
+  chatType?: ChatType;
+  contactExternalId: string;
+  contactName: string;
+  disambiguationHint?: string;
+  senderName?: string;
+  msgType?: MsgType;
+  content: string;
+  meta?: Record<string, unknown>;
+  timestamp?: string;
+  testOptions?: DraftReplyInput["testOptions"];
+}
+
+export interface IngestMessageResult {
+  deduplicated: boolean;
+  message: Message;
+  contact: Contact;
+  action: PendingAction | null;
+  queued: boolean;
+  skippedReason?: string;
+}
+
+export interface ApproveActionResult {
+  ok: boolean;
+  action: PendingAction;
+  outboundMessage?: Message;
+  feedback?: StyleFeedback;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+}
+
+export interface HandleNativeOutboundResult {
+  deduplicated: boolean;
+  message: Message;
+  contact: Contact;
+  resolvedActionIds: string[];
+  resolvedCount: number;
+}
+
+export interface OrchestratorOptions {
+  l1BufferMsOverride?: number;
+  allowMetaTestOptions?: boolean;
+  nowProvider?: () => Date;
+  drafter?: (input: DraftReplyInput) => Promise<DraftReplyOutput>;
+  polisher?: (input: PolishDraftInput) => Promise<PolishDraftOutput>;
+}
+
+export class HttpStatusError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    message: string,
+  ) {
+    super(message);
+    this.name = "HttpStatusError";
+  }
+}
+
+export class EchoRelayOrchestrator {
+  private readonly debounceAggregator: DebounceAggregator;
+  private readonly bufferTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly batchTestOptions = new Map<string, DraftReplyInput["testOptions"]>();
+  private readonly awaitedBatchIds = new Set<string>();
+  private readonly lastBatchAction = new Map<string, PendingAction>();
+  private readonly dispatchingActionIds = new Set<string>();
+  private readonly contactInboundEpoch = new Map<string, number>();
+  private readonly batchCaptureEpoch = new Map<string, number>();
+  private readonly contactBatchChains = new Map<string, Promise<void>>();
+  private readonly drafter: (input: DraftReplyInput) => Promise<DraftReplyOutput>;
+  private readonly polisher: (input: PolishDraftInput) => Promise<PolishDraftOutput>;
+  private readonly nowProvider: () => Date;
+  private readonly l1BufferMsOverride?: number;
+  private readonly allowMetaTestOptions: boolean;
+
+  constructor(
+    private readonly repo: EchoRelayRepository,
+    private readonly adapters: ChannelAdapterRegistry,
+    private readonly eventBus: EventBus,
+    options: OrchestratorOptions = {},
+  ) {
+    this.drafter = options.drafter ?? draftReply;
+    this.polisher = options.polisher ?? polishDraft;
+    this.nowProvider = options.nowProvider ?? (() => new Date());
+    this.l1BufferMsOverride = options.l1BufferMsOverride;
+    this.allowMetaTestOptions = options.allowMetaTestOptions ?? false;
+
+    this.debounceAggregator = new DebounceAggregator(
+      () => this.repo.getSettings().debounceMs,
+      async (batch) => {
+        await this.enqueueContactBatchExecution(batch);
+      },
+    );
+  }
+
+  /**
+   * P1-3: Crash-recovery on server startup.
+   * - Downgrades stale `buffering` / `sending` actions safely to `pending` (keeping L3 as L3, others L2).
+   * - Resets transient external bridge / OneBot channels to `offline`.
+   */
+  recoverOnStartup(): { downgradedActionCount: number; resetChannelCount: number } {
+    const staleActions = this.repo.listStaleInflightActions();
+    let downgradedActionCount = 0;
+
+    for (const act of staleActions) {
+      const nextRisk = act.riskLevel === "L3" ? "L3" : "L2";
+      const suffix = "服务重启恢复：原缓冲/发送中任务已安全降级为人工确认";
+      const nextReason = act.uncertaintyReason
+        ? `${act.uncertaintyReason}；${suffix}`
+        : suffix;
+
+      this.repo.updatePendingAction(act.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: nextRisk,
+        uncertaintyReason: nextReason,
+      });
+
+      this.repo.createAuditLog({
+        eventType: "startup_buffer_downgraded",
+        channelId: act.channelId,
+        actionId: act.id,
+        detail: {
+          previousStatus: act.status,
+          previousRiskLevel: act.riskLevel,
+          nextRiskLevel: nextRisk,
+          contactId: act.contactId,
+        },
+      });
+      downgradedActionCount += 1;
+    }
+
+    const resetChannels = this.repo.resetTransientChannelsOffline();
+    return {
+      downgradedActionCount,
+      resetChannelCount: resetChannels.length,
+    };
+  }
+
+  getAction(actionId: string): PendingAction | null {
+    return this.repo.getPendingActionById(actionId, true);
+  }
+
+  async ingestMessage(input: IngestMessageInput): Promise<IngestMessageResult> {
+    const channel = this.repo.getChannelById(input.channelId);
+    if (!channel) {
+      throw new HttpStatusError(404, `Channel '${input.channelId}' not found`);
+    }
+
+    const externalMsgId = input.externalMsgId?.trim() || `msg_${randomUUID().slice(0, 12)}`;
+
+    // FR-01.1: Idempotency check by (channel_id, external_msg_id)
+    const existingMsg = this.repo.getMessageByExternalId(channel.id, externalMsgId);
+    if (existingMsg) {
+      const existingContact = this.repo.getContactById(existingMsg.contactId)!;
+      return {
+        deduplicated: true,
+        message: existingMsg,
+        contact: existingContact,
+        action: null,
+        queued: false,
+      };
+    }
+
+    // Upsert contact
+    const contact = this.repo.upsertContact({
+      channelId: channel.id,
+      externalId: input.contactExternalId,
+      chatType: input.chatType ?? "direct",
+      displayName: input.contactName,
+      disambiguationHint: input.disambiguationHint,
+    });
+
+    // Persist message + FTS5 + embedding
+    const message = this.repo.createMessage({
+      channelId: channel.id,
+      contactId: contact.id,
+      externalMsgId,
+      direction: "inbound",
+      senderName: input.senderName?.trim() || input.contactName,
+      msgType: input.msgType ?? "text",
+      content: input.content,
+      rawMeta: input.meta ?? {},
+      createdAt: input.timestamp,
+    });
+
+    this.eventBus.emit({ type: "message.created", payload: message });
+
+    // FR-02.2 / TC-005: mute or observe mode does not generate actions
+    if (contact.replyMode === "mute" || contact.replyMode === "observe") {
+      return {
+        deduplicated: false,
+        message,
+        contact,
+        action: null,
+        queued: false,
+        skippedReason: contact.replyMode,
+      };
+    }
+
+    // FR-40: Group chat anti-interruption triage (message already archived for future RAG)
+    if (contact.chatType === "group") {
+      const settings = this.repo.getSettings();
+      const shouldTrigger = await shouldTriggerGroupReply(message, contact, settings, this.repo);
+      if (!shouldTrigger) {
+        return {
+          deduplicated: false,
+          message,
+          contact,
+          action: null,
+          queued: false,
+          skippedReason: "group_chatter_archived",
+        };
+      }
+    }
+
+    // P0-6: Advance per-contact monotonic inbound epoch so any in-flight stale batch will not arm L1
+    const nextEpoch = (this.contactInboundEpoch.get(contact.id) ?? 0) + 1;
+    this.contactInboundEpoch.set(contact.id, nextEpoch);
+
+    // FR-01.3 / TC-004: New inbound message immediately cancels any active L1 buffering action
+    const activeBuffering = this.repo.listBufferingActions(contact.id);
+    for (const act of activeBuffering) {
+      if (this.dispatchingActionIds.has(act.id)) {
+        continue;
+      }
+      this.clearBufferTimer(act.id);
+      const expired = this.repo.updatePendingAction(act.id, {
+        status: "expired",
+        bufferSendAt: null,
+        uncertaintyReason: act.uncertaintyReason
+          ? `${act.uncertaintyReason}；对方追加了新消息，已取消旧缓冲草稿`
+          : "对方追加了新消息，已取消旧缓冲草稿并重新聚合推理",
+      });
+      this.repo.createAuditLog({
+        eventType: "buffer_expired_reentry",
+        channelId: channel.id,
+        actionId: act.id,
+        detail: {
+          contactId: contact.id,
+          newMessageId: message.id,
+        },
+      });
+      if (expired) {
+        this.eventBus.emit({ type: "action.updated", payload: expired });
+      }
+    }
+
+    // P0-5: Strictly gate testOptions!
+    // - NEVER allow testOptions on non-simulator channels (external_bridge / feishu / onebot_v11).
+    // - `meta.testOptions` is ONLY honored when `allowMetaTestOptions === true` AND channel is simulator.
+    let testOpts: DraftReplyInput["testOptions"] | undefined;
+    if (channel.platform === "simulator") {
+      if (input.testOptions) {
+        testOpts = input.testOptions;
+      } else if (
+        this.allowMetaTestOptions &&
+        input.meta &&
+        typeof input.meta === "object" &&
+        "testOptions" in input.meta &&
+        input.meta.testOptions &&
+        typeof input.meta.testOptions === "object"
+      ) {
+        testOpts = input.meta.testOptions as DraftReplyInput["testOptions"];
+      }
+    }
+
+    const { batchId, immediatePromise } = this.debounceAggregator.enqueue(
+      channel.id,
+      contact.id,
+      message,
+    );
+
+    // Track the latest inbound epoch observed in this debounce bucket
+    this.batchCaptureEpoch.set(batchId, nextEpoch);
+
+    if (testOpts) {
+      this.batchTestOptions.set(batchId, testOpts);
+    }
+
+    if (immediatePromise) {
+      // P2-1: Only store lastBatchAction when immediatePromise is awaited
+      this.awaitedBatchIds.add(batchId);
+      try {
+        await immediatePromise;
+        const createdAction = this.lastBatchAction.get(batchId) ?? null;
+        return {
+          deduplicated: false,
+          message,
+          contact,
+          action: createdAction,
+          queued: false,
+        };
+      } finally {
+        this.awaitedBatchIds.delete(batchId);
+        this.lastBatchAction.delete(batchId);
+      }
+    }
+
+    return {
+      deduplicated: false,
+      message,
+      contact,
+      action: null,
+      queued: true,
+    };
+  }
+
+  /**
+   * FR-41: Handles an owner's native outbound reply synced from WeCom/Feishu/API.
+   * Persists the outbound message, cancels active L1 buffers, resolves open pending/buffering
+   * actions as `resolved_by_owner`, and records passive `native_human_reply` style feedback.
+   */
+  async handleNativeOutbound(input: OutboundSyncRequest): Promise<HandleNativeOutboundResult> {
+    const channel = this.repo.getChannelById(input.channelId);
+    if (!channel) {
+      throw new HttpStatusError(404, `Channel '${input.channelId}' not found`);
+    }
+
+    const externalMsgId = input.externalMsgId?.trim() || `native_out_${randomUUID().slice(0, 12)}`;
+    const existingMsg = this.repo.getMessageByExternalId(channel.id, externalMsgId);
+    if (existingMsg) {
+      const existingContact = this.repo.getContactById(existingMsg.contactId)!;
+      return {
+        deduplicated: true,
+        message: existingMsg,
+        contact: existingContact,
+        resolvedActionIds: [],
+        resolvedCount: 0,
+      };
+    }
+
+    const existingContact = this.repo.getContactByExternalId(channel.id, input.contactExternalId);
+    const contact = this.repo.upsertContact({
+      channelId: channel.id,
+      externalId: input.contactExternalId,
+      chatType: existingContact ? existingContact.chatType : (input.chatType ?? "direct"),
+      displayName: input.contactName,
+      disambiguationHint: input.disambiguationHint,
+    });
+
+    const message = this.repo.createMessage({
+      channelId: channel.id,
+      contactId: contact.id,
+      externalMsgId,
+      direction: "outbound",
+      senderName: "Me",
+      msgType: "text",
+      content: input.content,
+      rawMeta: { source: "native_outbound_sync" },
+      createdAt: input.timestamp,
+    });
+
+    this.eventBus.emit({ type: "message.created", payload: message });
+
+    // Advance per-contact epoch so any in-flight drafter batch for this contact will not arm a stale L1 buffer
+    const nextEpoch = (this.contactInboundEpoch.get(contact.id) ?? 0) + 1;
+    this.contactInboundEpoch.set(contact.id, nextEpoch);
+
+    const settings = this.repo.getSettings();
+    const cleanHumanFinalText = stripReplyDisclosureTag(input.content, settings.replyDisclosureTag);
+    const openActions = this.repo.listOpenActionsForContact(contact.id);
+    const resolvedActionIds: string[] = [];
+
+    for (const act of openActions) {
+      if (this.dispatchingActionIds.has(act.id)) {
+        continue;
+      }
+
+      this.clearBufferTimer(act.id);
+
+      const updated = this.repo.updatePendingAction(act.id, {
+        status: "resolved_by_owner",
+        bufferSendAt: null,
+        finalSentText: input.content,
+      });
+
+      if (!updated) continue;
+
+      resolvedActionIds.push(updated.id);
+      this.eventBus.emit({ type: "action.updated", payload: updated });
+
+      this.repo.createAuditLog({
+        eventType: "resolved_by_owner_native_reply",
+        channelId: channel.id,
+        actionId: updated.id,
+        detail: {
+          contactId: contact.id,
+          outboundMessageId: message.id,
+          previousStatus: act.status,
+          previousRiskLevel: act.riskLevel,
+          nativeReplyText: input.content,
+        },
+      });
+
+      const aiOriginalDraft = act.draftCandidates[0] ?? act.selectedDraft;
+      const editDistanceRatio = computeEditDistanceRatio(aiOriginalDraft, cleanHumanFinalText);
+      this.repo.createStyleFeedback({
+        actionId: updated.id,
+        contactId: contact.id,
+        relationTag: contact.relationTag,
+        incomingText: act.triggerSummary,
+        aiOriginalDraft,
+        humanFinalText: cleanHumanFinalText,
+        polishTag: "native_human_reply",
+        userInstruction: "",
+        editDistanceRatio,
+      });
+    }
+
+    return {
+      deduplicated: false,
+      message,
+      contact,
+      resolvedActionIds,
+      resolvedCount: resolvedActionIds.length,
+    };
+  }
+
+  private enqueueContactBatchExecution(batch: DebouncedBatch): Promise<PendingAction | null> {
+    const prev = this.contactBatchChains.get(batch.contactId) ?? Promise.resolve();
+    let result: PendingAction | null = null;
+
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        result = await this.processBatch(batch);
+      });
+
+    const tracked = next.finally(() => {
+      if (this.contactBatchChains.get(batch.contactId) === tracked) {
+        this.contactBatchChains.delete(batch.contactId);
+      }
+    });
+
+    this.contactBatchChains.set(batch.contactId, tracked);
+    return tracked.then(() => result);
+  }
+
+  /**
+   * Manually triggers AI drafting for an existing contact (e.g. imported real WeCom colleague)
+   * based on their latest inbound message(s). Always lands in `pending` manual approval.
+   */
+  async draftLatestForContact(contactId: string): Promise<PendingAction> {
+    const contact = this.repo.getContactById(contactId);
+    if (!contact) {
+      throw new HttpStatusError(404, `Contact '${contactId}' not found`);
+    }
+
+    const recent = this.repo.listMessages({ contactId: contact.id, limit: 20 });
+    if (recent.length === 0) {
+      throw new HttpStatusError(400, "该联系人暂无聊天记录，请先导入历史或等待新来信");
+    }
+
+    // Prefer the latest inbound message (or tail consecutive inbound burst); fall back to latest message
+    let latestInboundIdx = -1;
+    for (let i = recent.length - 1; i >= 0; i -= 1) {
+      if (recent[i].direction === "inbound") {
+        latestInboundIdx = i;
+        break;
+      }
+    }
+
+    const targetMessages =
+      latestInboundIdx >= 0 ? [recent[latestInboundIdx]] : [recent[recent.length - 1]];
+
+    const batchId = `manual_${randomUUID().slice(0, 12)}`;
+    const epoch = this.contactInboundEpoch.get(contact.id) ?? 0;
+    this.batchCaptureEpoch.set(batchId, epoch);
+
+    const action = await this.enqueueContactBatchExecution({
+      channelId: contact.channelId,
+      contactId: contact.id,
+      batchId,
+      messages: targetMessages,
+    });
+
+    if (!action) {
+      throw new HttpStatusError(500, "未能生成回复草稿，请稍后重试");
+    }
+
+    // Manual on-demand drafting never auto-buffers; ensure human review in Inbox
+    if (action.status === "buffering") {
+      this.clearBufferTimer(action.id);
+      const downgraded =
+        this.repo.updatePendingAction(action.id, {
+          status: "pending",
+          bufferSendAt: null,
+          riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
+        }) ?? action;
+      this.eventBus.emit({ type: "action.updated", payload: downgraded });
+      return downgraded;
+    }
+
+    return action;
+  }
+
+  /**
+   * Clears open demo pending actions on built-in simulator channels (`sim-*`) so
+   * the Inbox focuses purely on real IM conversations.
+   */
+  clearSimulatorDemoActions(): { clearedCount: number; clearedIds: string[] } {
+    const openActions = this.repo.listPendingActions({
+      statuses: ["pending", "buffering"],
+    });
+    const clearedIds: string[] = [];
+
+    for (const act of openActions) {
+      const ch = this.repo.getChannelById(act.channelId);
+      if (!ch || ch.platform !== "simulator") continue;
+      this.clearBufferTimer(act.id);
+      const updated = this.repo.updatePendingAction(act.id, {
+        status: "rejected",
+        bufferSendAt: null,
+      });
+      if (updated) {
+        clearedIds.push(updated.id);
+        this.eventBus.emit({ type: "action.updated", payload: updated });
+        this.repo.createAuditLog({
+          eventType: "demo_action_cleared",
+          channelId: act.channelId,
+          actionId: act.id,
+          detail: { reason: "user_cleared_simulator_demo" },
+        });
+      }
+    }
+
+    return { clearedCount: clearedIds.length, clearedIds };
+  }
+
+  async processBatch(batch: DebouncedBatch): Promise<PendingAction | null> {
+    const { channelId, contactId, batchId, messages } = batch;
+    const testOptions = this.batchTestOptions.get(batchId);
+    this.batchTestOptions.delete(batchId);
+
+    const capturedEpoch =
+      this.batchCaptureEpoch.get(batchId) ?? this.contactInboundEpoch.get(contactId) ?? 0;
+    this.batchCaptureEpoch.delete(batchId);
+
+    // Stamp all messages in this debounce window with the same batch_id
+    this.repo.updateMessagesBatchId(
+      messages.map((m) => m.id),
+      batchId,
+    );
+
+    const channel = this.repo.getChannelById(channelId);
+    const contact = this.repo.getContactById(contactId);
+    if (!channel || !contact) {
+      return null;
+    }
+
+    const settings = this.repo.getSettings();
+    const resolvedProfile = this.repo.resolveLlmProfileForDomain(
+      channel.llmProfileId,
+      channel.privacyDomain,
+    );
+    if (resolvedProfile.fellBack) {
+      this.repo.createAuditLog({
+        eventType: "llm_domain_fallback",
+        channelId,
+        detail: {
+          stage: "processBatch",
+          requestedProfileId: resolvedProfile.requestedProfileId,
+          resolvedProfileId: resolvedProfile.profile.id,
+          privacyDomain: channel.privacyDomain,
+          reason: "Profile missing or disallows channel privacy domain; falling back to domain-safe mock",
+        },
+      });
+    }
+    const profile = resolvedProfile.profile;
+
+    const combinedText = messages
+      .map((m) => {
+        const trimmed = m.content.trim();
+        if (trimmed) return trimmed;
+        return `[${m.msgType} 附件未解析]`;
+      })
+      .join("\n");
+
+    const draft = await this.drafter({
+      channel,
+      contact,
+      incomingMessages: messages,
+      combinedText,
+      profile,
+      dataProvider: this.repo,
+      maxTurns: MAX_AGENT_TURNS,
+      testOptions,
+    });
+
+    // P0-6: Check if a newer inbound message arrived while `drafter` was awaiting
+    const latestEpoch = this.contactInboundEpoch.get(contactId) ?? 0;
+    const isStaleBatch = latestEpoch > capturedEpoch;
+
+    const isAmbiguousTarget = this.repo.hasAmbiguousTarget(
+      channel.id,
+      contact.displayName,
+      contact.disambiguationHint,
+    );
+    const recentOutboundCount = this.repo.countRecentOutbound(contact.id, 60 * 60 * 1000);
+
+    const now = this.nowProvider();
+    const decision = evaluatePolicyGate({
+      messages,
+      combinedText,
+      contact,
+      channel,
+      draft,
+      settings,
+      isAmbiguousTarget,
+      recentOutboundCount,
+      now,
+    });
+
+    const candidates =
+      draft.draftCandidates.length > 0
+        ? draft.draftCandidates
+        : ["收到，我确认一下具体情况后尽快回复你。"];
+
+    const finalStatus: ActionStatus = isStaleBatch ? "expired" : decision.status;
+    const bufferDelayMs =
+      finalStatus === "buffering"
+        ? (this.l1BufferMsOverride ?? settings.l1BufferSeconds * 1000)
+        : null;
+    const bufferSendAt =
+      finalStatus === "buffering" && bufferDelayMs !== null
+        ? new Date(now.getTime() + bufferDelayMs).toISOString()
+        : null;
+    const finalUncertaintyReason = isStaleBatch
+      ? decision.uncertaintyReason
+        ? `${decision.uncertaintyReason}；推理期间对方追加了新消息，该旧批次草稿已失效`
+        : "推理期间对方追加了新消息，该旧批次草稿已失效并让位给新批次"
+      : decision.uncertaintyReason;
+
+    const action = this.repo.createPendingAction({
+      channelId: channel.id,
+      contactId: contact.id,
+      triggerBatchId: batchId,
+      triggerSummary: combinedText,
+      executionPath: draft.executionPath,
+      toolTrace: draft.toolTrace,
+      riskLevel: decision.riskLevel,
+      confidence: draft.confidence,
+      uncertaintyReason: finalUncertaintyReason,
+      policyHits: decision.policyHits,
+      citations: draft.citations,
+      draftCandidates: candidates,
+      selectedDraft: candidates[0],
+      status: finalStatus,
+      bufferSendAt,
+    });
+
+    if (this.awaitedBatchIds.has(batchId)) {
+      this.lastBatchAction.set(batchId, action);
+    }
+
+    if (isStaleBatch) {
+      this.repo.createAuditLog({
+        eventType: "stale_batch_superseded",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          contactId: contact.id,
+          batchId,
+          capturedEpoch,
+          latestEpoch,
+          originalDecisionStatus: decision.status,
+        },
+      });
+    } else if (decision.riskLevel === "L3" || decision.policyHits.length > 0) {
+      this.repo.createAuditLog({
+        eventType: decision.riskLevel === "L3" ? "policy_block" : "policy_review",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          riskLevel: decision.riskLevel,
+          confidence: draft.confidence,
+          policyHits: decision.policyHits,
+          executionPath: draft.executionPath,
+        },
+      });
+    }
+
+    this.eventBus.emit({ type: "action.created", payload: action });
+
+    if (action.status === "buffering" && bufferDelayMs !== null) {
+      this.scheduleBufferTimer(action.id, bufferDelayMs);
+    }
+
+    return action;
+  }
+
+  private scheduleBufferTimer(actionId: string, delayMs: number): void {
+    this.clearBufferTimer(actionId);
+    const timer = setTimeout(() => {
+      void this.autoSendBufferedAction(actionId);
+    }, Math.max(0, delayMs));
+    this.bufferTimers.set(actionId, timer);
+  }
+
+  private clearBufferTimer(actionId: string): void {
+    const existing = this.bufferTimers.get(actionId);
+    if (existing) {
+      clearTimeout(existing);
+      this.bufferTimers.delete(actionId);
+    }
+  }
+
+  async autoSendBufferedAction(actionId: string): Promise<void> {
+    this.clearBufferTimer(actionId);
+
+    if (this.dispatchingActionIds.has(actionId)) {
+      return;
+    }
+
+    const action = this.repo.getPendingActionById(actionId, false);
+    if (!action || action.status !== "buffering") {
+      return;
+    }
+
+    const settings = this.repo.getSettings();
+    const channel = this.repo.getChannelById(action.channelId);
+    const contact = this.repo.getContactById(action.contactId);
+    if (!channel || !contact) {
+      return;
+    }
+
+    // Re-verify all safety invariants synchronously BEFORE atomic claim
+    if (settings.globalKillSwitch) {
+      const paused = this.repo.updatePendingAction(action.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: "L2",
+      });
+      if (paused) {
+        this.eventBus.emit({ type: "action.updated", payload: paused });
+      }
+      return;
+    }
+
+    if (
+      settings.presenceMode === "focus" ||
+      (settings.l1OnlyWhenAway && settings.presenceMode === "active")
+    ) {
+      const paused = this.repo.updatePendingAction(action.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: "L2",
+        policyHits: action.policyHits.some((h) => h.code === "PRESENCE_MODE_HOLD")
+          ? action.policyHits
+          : [
+              ...action.policyHits,
+              {
+                code: "PRESENCE_MODE_HOLD",
+                severity: "L2",
+                reason: "发送前检测到当前在线模式禁止自动直发，已降级为人工确认",
+              },
+            ],
+      });
+      if (paused) {
+        this.eventBus.emit({ type: "action.updated", payload: paused });
+      }
+      return;
+    }
+
+    if (
+      settings.quietHoursEnabled &&
+      isWithinQuietHours(this.nowProvider(), settings.quietHoursStart, settings.quietHoursEnd)
+    ) {
+      const paused = this.repo.updatePendingAction(action.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: "L2",
+        policyHits: action.policyHits.some((h) => h.code === "QUIET_HOURS_HOLD")
+          ? action.policyHits
+          : [
+              ...action.policyHits,
+              {
+                code: "QUIET_HOURS_HOLD",
+                severity: "L2",
+                reason: `发送前检测到处于静默时段（${settings.quietHoursStart}–${settings.quietHoursEnd}），已降级为人工确认`,
+              },
+            ],
+      });
+      if (paused) {
+        this.eventBus.emit({ type: "action.updated", payload: paused });
+      }
+      return;
+    }
+
+    if (contact.replyMode !== "auto" || !contact.autoWhitelist) {
+      const downgraded = this.repo.updatePendingAction(action.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: "L2",
+      });
+      if (downgraded) {
+        this.eventBus.emit({ type: "action.updated", payload: downgraded });
+      }
+      return;
+    }
+
+    if (
+      this.repo.hasAmbiguousTarget(channel.id, contact.displayName, contact.disambiguationHint)
+    ) {
+      const blocked = this.repo.updatePendingAction(action.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: "L3",
+        policyHits: [
+          ...action.policyHits,
+          {
+            code: "AMBIGUOUS_TARGET",
+            severity: "L3",
+            reason: `发送前校验发现重名联系人「${contact.displayName}」缺少唯一消歧标识，已拦截`,
+            matchedText: contact.displayName,
+          },
+        ],
+      });
+      this.repo.createAuditLog({
+        eventType: "policy_block",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: { code: "AMBIGUOUS_TARGET", stage: "auto_send_precheck" },
+      });
+      if (blocked) {
+        this.eventBus.emit({ type: "action.updated", payload: blocked });
+      }
+      return;
+    }
+
+    const adapter = this.adapters.resolve(channel);
+    if (!adapter) {
+      const failed = this.repo.updatePendingAction(action.id, {
+        status: "failed",
+        bufferSendAt: null,
+        uncertaintyReason: `未找到通道 '${channel.id}' 的可用发送适配器`,
+      });
+      if (failed) {
+        this.eventBus.emit({ type: "action.updated", payload: failed });
+      }
+      return;
+    }
+
+    // P0-1: Atomic SQLite claim ('buffering' -> 'sending') + in-flight lock
+    if (!this.repo.claimActionForDispatch(action.id, ["buffering"])) {
+      return;
+    }
+    this.dispatchingActionIds.add(action.id);
+
+    try {
+      const formatted = formatReplyWithDisclosure(
+        action.selectedDraft,
+        settings,
+        "auto_whitelist",
+      );
+
+      const sendRes = await adapter.sendMessage({
+        actionId: action.id,
+        idempotencyKey: action.id,
+        channel,
+        contact,
+        text: formatted.text,
+        mode: "auto_whitelist",
+      });
+
+      if (!sendRes.ok) {
+        const failed = this.repo.updatePendingAction(action.id, {
+          status: "failed",
+          bufferSendAt: null,
+          uncertaintyReason: sendRes.errorMessage || sendRes.errorCode || "自动发送失败",
+        });
+        this.repo.createAuditLog({
+          eventType: sendRes.errorCode === "AMBIGUOUS_TARGET" ? "policy_block" : "bridge_error",
+          channelId: channel.id,
+          actionId: action.id,
+          detail: {
+            mode: "auto_whitelist",
+            errorCode: sendRes.errorCode,
+            errorMessage: sendRes.errorMessage,
+          },
+        });
+        if (failed) {
+          this.eventBus.emit({ type: "action.updated", payload: failed });
+        }
+        return;
+      }
+
+      const outboundMsg = this.repo.createMessage({
+        channelId: channel.id,
+        contactId: contact.id,
+        externalMsgId: sendRes.externalSentId ?? `auto_out_${randomUUID().slice(0, 12)}`,
+        direction: "outbound",
+        senderName: "Me (Auto)",
+        msgType: "text",
+        content: formatted.text,
+        rawMeta: {
+          actionId: action.id,
+          mode: "auto_whitelist",
+          disclosureApplied: formatted.disclosureApplied,
+        },
+        batchId: action.triggerBatchId,
+      });
+      this.eventBus.emit({ type: "message.created", payload: outboundMsg });
+
+      const sentAction = this.repo.updatePendingAction(action.id, {
+        status: "auto_sent",
+        bufferSendAt: null,
+        finalSentText: formatted.text,
+        externalSentId: sendRes.externalSentId,
+      });
+
+      this.repo.createAuditLog({
+        eventType: "auto_send",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          contactId: contact.id,
+          externalSentId: sendRes.externalSentId,
+          confidence: action.confidence,
+          disclosureApplied: formatted.disclosureApplied,
+          disclosureTag: settings.replyDisclosureTag,
+        },
+      });
+
+      if (sentAction) {
+        this.eventBus.emit({ type: "action.updated", payload: sentAction });
+      }
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const failed = this.repo.updatePendingAction(action.id, {
+        status: "failed",
+        bufferSendAt: null,
+        uncertaintyReason: errorMessage,
+      });
+      this.repo.createAuditLog({
+        eventType: "bridge_error",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: { mode: "auto_whitelist", errorCode: "DISPATCH_EXCEPTION", errorMessage },
+      });
+      if (failed) {
+        this.eventBus.emit({ type: "action.updated", payload: failed });
+      }
+    } finally {
+      this.dispatchingActionIds.delete(action.id);
+    }
+  }
+
+  async approveAction(actionId: string, req: ApproveActionRequest): Promise<ApproveActionResult> {
+    const action = this.repo.getPendingActionById(actionId, false);
+    if (!action) {
+      throw new HttpStatusError(404, `Action '${actionId}' not found`);
+    }
+    if (
+      this.dispatchingActionIds.has(actionId) ||
+      action.status === "sending" ||
+      (action.status !== "pending" && action.status !== "buffering")
+    ) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' cannot be approved in status '${action.status}'`,
+      );
+    }
+
+    const channel = this.repo.getChannelById(action.channelId);
+    const contact = this.repo.getContactById(action.contactId);
+    if (!channel || !contact) {
+      throw new HttpStatusError(404, "Channel or contact associated with action not found");
+    }
+
+    // P0-3: Re-check ambiguous target BEFORE claiming or dispatching!
+    if (
+      this.repo.hasAmbiguousTarget(channel.id, contact.displayName, contact.disambiguationHint)
+    ) {
+      this.clearBufferTimer(action.id);
+      const nextHits = action.policyHits.some((h) => h.code === "AMBIGUOUS_TARGET")
+        ? action.policyHits
+        : [
+            ...action.policyHits,
+            {
+              code: "AMBIGUOUS_TARGET" as const,
+              severity: "L3" as const,
+              reason: `审批发送前校验发现同通道存在重名联系人「${contact.displayName}」且缺少唯一消歧标识，已拦截防错发`,
+              matchedText: contact.displayName,
+            },
+          ];
+
+      const errMsg = `同通道存在重名联系人「${contact.displayName}」且缺少唯一消歧标识，已拒绝发送`;
+      const failed = this.repo.updatePendingAction(action.id, {
+        riskLevel: "L3",
+        status: "failed",
+        bufferSendAt: null,
+        policyHits: nextHits,
+        uncertaintyReason: errMsg,
+      })!;
+
+      this.repo.createAuditLog({
+        eventType: "policy_block",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          code: "AMBIGUOUS_TARGET",
+          stage: "approve_precheck",
+          contactId: contact.id,
+          displayName: contact.displayName,
+        },
+      });
+
+      this.eventBus.emit({ type: "action.updated", payload: failed });
+      return {
+        ok: false,
+        action: failed,
+        errorCode: "AMBIGUOUS_TARGET",
+        errorMessage: errMsg,
+      };
+    }
+
+    const adapter = this.adapters.resolve(channel);
+    if (!adapter) {
+      throw new HttpStatusError(500, `No adapter registered for channel '${channel.id}'`);
+    }
+
+    this.clearBufferTimer(action.id);
+
+    // P0-1: Atomic SQLite claim ('pending'|'buffering' -> 'sending') + in-flight lock
+    if (!this.repo.claimActionForDispatch(action.id, ["pending", "buffering"])) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' is already being dispatched or has reached a terminal state`,
+      );
+    }
+    this.dispatchingActionIds.add(action.id);
+
+    try {
+      const settings = this.repo.getSettings();
+      const formatted = formatReplyWithDisclosure(
+        req.finalText,
+        settings,
+        "human_approved",
+      );
+
+      const sendRes = await adapter.sendMessage({
+        actionId: action.id,
+        idempotencyKey: action.id,
+        channel,
+        contact,
+        text: formatted.text,
+        mode: "human_approved",
+      });
+
+      if (!sendRes.ok) {
+        const nextHits = [...action.policyHits];
+        if (
+          sendRes.errorCode === "AMBIGUOUS_TARGET" &&
+          !nextHits.some((h) => h.code === "AMBIGUOUS_TARGET")
+        ) {
+          nextHits.push({
+            code: "AMBIGUOUS_TARGET",
+            severity: "L3",
+            reason: sendRes.errorMessage || "外部桥接端检测到重名冲突，拒绝盲发",
+            matchedText: contact.displayName,
+          });
+        }
+
+        const failed = this.repo.updatePendingAction(action.id, {
+          status: "failed",
+          bufferSendAt: null,
+          riskLevel: sendRes.errorCode === "AMBIGUOUS_TARGET" ? "L3" : action.riskLevel,
+          policyHits: nextHits,
+          uncertaintyReason: sendRes.errorMessage || sendRes.errorCode || "发送失败",
+        })!;
+
+        this.repo.createAuditLog({
+          eventType: sendRes.errorCode === "AMBIGUOUS_TARGET" ? "policy_block" : "bridge_error",
+          channelId: channel.id,
+          actionId: action.id,
+          detail: {
+            mode: "human_approved",
+            contactId: contact.id,
+            errorCode: sendRes.errorCode,
+            errorMessage: sendRes.errorMessage,
+          },
+        });
+
+        this.eventBus.emit({ type: "action.updated", payload: failed });
+        return {
+          ok: false,
+          action: failed,
+          errorCode: sendRes.errorCode,
+          errorMessage: sendRes.errorMessage,
+        };
+      }
+
+      // Write outbound message to history + FTS5 + embedding
+      const outboundMessage = this.repo.createMessage({
+        channelId: channel.id,
+        contactId: contact.id,
+        externalMsgId: sendRes.externalSentId ?? `out_${randomUUID().slice(0, 12)}`,
+        direction: "outbound",
+        senderName: "Me",
+        msgType: "text",
+        content: formatted.text,
+        rawMeta: {
+          actionId: action.id,
+          mode: "human_approved",
+          disclosureApplied: formatted.disclosureApplied,
+        },
+        batchId: action.triggerBatchId,
+      });
+      this.eventBus.emit({ type: "message.created", payload: outboundMessage });
+
+      // Clean human text without boilerplate disclosure tag for style learning
+      const cleanHumanFinalText = stripReplyDisclosureTag(
+        formatted.text,
+        settings.replyDisclosureTag,
+      );
+
+      // Update pending action to approved
+      const approved = this.repo.updatePendingAction(action.id, {
+        status: "approved",
+        bufferSendAt: null,
+        selectedDraft: cleanHumanFinalText,
+        finalSentText: formatted.text,
+        externalSentId: sendRes.externalSentId,
+      })!;
+
+      // FR-07.1: Capture AI original draft vs human final text diff into style_feedback
+      const aiOriginalDraft = action.draftCandidates[0] ?? action.selectedDraft;
+      const editDistanceRatio = computeEditDistanceRatio(aiOriginalDraft, cleanHumanFinalText);
+      const polishTag =
+        req.polishTag?.trim() || (editDistanceRatio > 0 ? "manual_edit" : "accepted");
+
+      const feedback = this.repo.createStyleFeedback({
+        actionId: action.id,
+        contactId: contact.id,
+        relationTag: contact.relationTag,
+        incomingText: action.triggerSummary,
+        aiOriginalDraft,
+        humanFinalText: cleanHumanFinalText,
+        polishTag,
+        userInstruction: req.userInstruction?.trim() ?? "",
+        editDistanceRatio,
+      });
+
+      this.repo.createAuditLog({
+        eventType: "human_approve",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          contactId: contact.id,
+          externalSentId: sendRes.externalSentId,
+          editDistanceRatio,
+          polishTag,
+          disclosureApplied: formatted.disclosureApplied,
+          disclosureTag: settings.replyDisclosureTag,
+        },
+      });
+
+      this.eventBus.emit({ type: "action.updated", payload: approved });
+
+      return {
+        ok: true,
+        action: approved,
+        outboundMessage,
+        feedback,
+      };
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      const failed = this.repo.updatePendingAction(action.id, {
+        status: "failed",
+        bufferSendAt: null,
+        uncertaintyReason: errorMessage,
+      })!;
+      this.repo.createAuditLog({
+        eventType: "bridge_error",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          mode: "human_approved",
+          contactId: contact.id,
+          errorCode: "DISPATCH_EXCEPTION",
+          errorMessage,
+        },
+      });
+      this.eventBus.emit({ type: "action.updated", payload: failed });
+      return {
+        ok: false,
+        action: failed,
+        errorCode: "DISPATCH_EXCEPTION",
+        errorMessage,
+      };
+    } finally {
+      this.dispatchingActionIds.delete(action.id);
+    }
+  }
+
+  async cancelBuffer(actionId: string): Promise<PendingAction> {
+    const action = this.repo.getPendingActionById(actionId, false);
+    if (!action) {
+      throw new HttpStatusError(404, `Action '${actionId}' not found`);
+    }
+    if (this.dispatchingActionIds.has(actionId) || action.status !== "buffering") {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' is not buffering (current status: '${action.status}')`,
+      );
+    }
+
+    this.clearBufferTimer(action.id);
+    // P1-5: Downgrade riskLevel from L1 -> L2 so the action appears cleanly in L2 manual review queues
+    const updated = this.repo.updatePendingAction(action.id, {
+      status: "pending",
+      riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
+      bufferSendAt: null,
+      uncertaintyReason: action.uncertaintyReason
+        ? `${action.uncertaintyReason}；机主已撤回缓冲改为人工确认`
+        : "机主在缓冲倒计时内撤回，已转为人工确认",
+    })!;
+
+    this.repo.createAuditLog({
+      eventType: "buffer_cancelled",
+      channelId: action.channelId,
+      actionId: action.id,
+      detail: { contactId: action.contactId },
+    });
+
+    this.eventBus.emit({ type: "action.updated", payload: updated });
+    return updated;
+  }
+
+  async rejectAction(actionId: string, reason?: string): Promise<PendingAction> {
+    const action = this.repo.getPendingActionById(actionId, false);
+    if (!action) {
+      throw new HttpStatusError(404, `Action '${actionId}' not found`);
+    }
+    // P0-1 & P1-4: Reject concurrent/terminal reject calls with 409
+    if (
+      this.dispatchingActionIds.has(actionId) ||
+      action.status === "sending" ||
+      TERMINAL_ACTION_STATUSES.has(action.status)
+    ) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' cannot be rejected in status '${action.status}'`,
+      );
+    }
+
+    this.clearBufferTimer(action.id);
+    const updated = this.repo.updatePendingAction(action.id, {
+      status: "rejected",
+      bufferSendAt: null,
+      uncertaintyReason: reason?.trim() || action.uncertaintyReason,
+    })!;
+
+    this.repo.createAuditLog({
+      eventType: "action_rejected",
+      channelId: action.channelId,
+      actionId: action.id,
+      detail: { reason: reason ?? "" },
+    });
+
+    this.eventBus.emit({ type: "action.updated", payload: updated });
+    return updated;
+  }
+
+  async polishAction(
+    actionId: string,
+    req: PolishRequest,
+  ): Promise<PolishDraftOutput & { action: PendingAction }> {
+    const action = this.repo.getPendingActionById(actionId, false);
+    if (!action) {
+      throw new HttpStatusError(404, `Action '${actionId}' not found`);
+    }
+    // P0-1 & P1-4: Reject polish on sending or terminal statuses with 409
+    if (
+      this.dispatchingActionIds.has(actionId) ||
+      action.status === "sending" ||
+      TERMINAL_ACTION_STATUSES.has(action.status)
+    ) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' cannot be polished in status '${action.status}'`,
+      );
+    }
+
+    const contact = this.repo.getContactById(action.contactId);
+    const channel = this.repo.getChannelById(action.channelId);
+    if (!contact || !channel) {
+      throw new HttpStatusError(404, "Contact or channel not found for action");
+    }
+
+    // P0-4: Enforce allowedDomains in polishAction as well
+    const resolved = this.repo.resolveLlmProfileForDomain(
+      channel.llmProfileId,
+      channel.privacyDomain,
+    );
+    if (resolved.fellBack) {
+      this.repo.createAuditLog({
+        eventType: "llm_domain_fallback",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: {
+          stage: "polishAction",
+          requestedProfileId: resolved.requestedProfileId,
+          resolvedProfileId: resolved.profile.id,
+          privacyDomain: channel.privacyDomain,
+          reason: "Profile missing or disallows channel privacy domain; falling back to domain-safe mock",
+        },
+      });
+    }
+
+    const result = await this.polisher({
+      currentText: req.currentText,
+      preset: req.preset,
+      instruction: req.instruction,
+      contact,
+      citations: action.citations,
+      profile: resolved.profile,
+    });
+
+    // Preserve original draftCandidates[0] and citations untouched; only update selectedDraft
+    const updated = this.repo.updatePendingAction(action.id, {
+      selectedDraft: result.polishedText,
+    })!;
+
+    this.repo.createAuditLog({
+      eventType: "draft_polished",
+      channelId: action.channelId,
+      actionId: action.id,
+      detail: {
+        preset: result.presetUsed,
+        instruction: req.instruction ?? "",
+      },
+    });
+
+    this.eventBus.emit({ type: "action.updated", payload: updated });
+
+    return {
+      ...result,
+      action: updated,
+    };
+  }
+
+  setKillSwitch(
+    enabled: boolean,
+    reason?: string,
+  ): { enabled: boolean; cancelledBufferingCount: number } {
+    this.repo.updateSettings({ globalKillSwitch: enabled });
+    let cancelledBufferingCount = 0;
+
+    if (enabled) {
+      const bufferingActions = this.repo.listBufferingActions();
+      for (const act of bufferingActions) {
+        if (this.dispatchingActionIds.has(act.id)) {
+          continue;
+        }
+        this.clearBufferTimer(act.id);
+        const nextHits = act.policyHits.some((h) => h.code === "GLOBAL_KILL_SWITCH")
+          ? act.policyHits
+          : [
+              ...act.policyHits,
+              {
+                code: "GLOBAL_KILL_SWITCH" as const,
+                severity: "L2" as const,
+                reason: "全局一键熔断开关触发，已立即撤回缓冲任务",
+              },
+            ];
+        const updated = this.repo.updatePendingAction(act.id, {
+          status: "pending",
+          riskLevel: act.riskLevel === "L3" ? "L3" : "L2",
+          bufferSendAt: null,
+          policyHits: nextHits,
+          uncertaintyReason: "全局熔断开关已开启，缓冲自动发已撤回为人工确认",
+        });
+        cancelledBufferingCount += 1;
+        if (updated) {
+          this.eventBus.emit({ type: "action.updated", payload: updated });
+        }
+      }
+    }
+
+    this.repo.createAuditLog({
+      eventType: "kill_switch",
+      detail: {
+        enabled,
+        reason: reason ?? "",
+        cancelledBufferingCount,
+      },
+    });
+
+    this.eventBus.emit({
+      type: "kill_switch.updated",
+      payload: { enabled, cancelledBufferingCount },
+    });
+
+    return { enabled, cancelledBufferingCount };
+  }
+
+  async flushPendingBatches(): Promise<void> {
+    await this.debounceAggregator.flushAll();
+    await this.waitForIdle();
+  }
+
+  async waitForIdle(): Promise<void> {
+    await this.debounceAggregator.waitForInflight();
+    while (this.contactBatchChains.size > 0) {
+      await Promise.all(Array.from(this.contactBatchChains.values()));
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    for (const timer of this.bufferTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.bufferTimers.clear();
+    await this.debounceAggregator.clearAll();
+    while (this.contactBatchChains.size > 0) {
+      await Promise.all(Array.from(this.contactBatchChains.values()));
+    }
+  }
+}

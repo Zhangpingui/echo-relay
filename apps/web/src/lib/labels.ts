@@ -1,0 +1,540 @@
+import type {
+  ActionStatus,
+  AdapterType,
+  ChannelStatus,
+  Contact,
+  ExecutionPath,
+  GroupReplyPolicy,
+  LearningSuggestionType,
+  MemoryType,
+  MsgType,
+  PendingAction,
+  Platform,
+  PolicyHitCode,
+  PresenceMode,
+  PrivacyDomain,
+  RelationTag,
+  ReplyMode,
+  RiskLevel,
+  TonePreset,
+} from "@echo-relay/shared";
+
+export const RELATION_LABELS: Record<RelationTag, string> = {
+  boss: "上级 / 老板",
+  colleague: "同事",
+  client: "客户 / 合作方",
+  friend: "朋友",
+  family: "家人",
+  unknown: "未分类",
+};
+
+export const RELATION_BADGE_CLASSES: Record<RelationTag, string> = {
+  boss: "bg-zinc-100 text-zinc-800 border-zinc-200",
+  colleague: "bg-zinc-100 text-zinc-700 border-zinc-200",
+  client: "bg-zinc-100 text-zinc-800 border-zinc-200",
+  friend: "bg-zinc-100 text-zinc-700 border-zinc-200",
+  family: "bg-zinc-100 text-zinc-700 border-zinc-200",
+  unknown: "bg-zinc-50 text-zinc-500 border-zinc-200",
+};
+
+export const REPLY_MODE_LABELS: Record<ReplyMode, string> = {
+  auto: "自动托管 (auto)",
+  draft: "人工审批草稿 (draft)",
+  observe: "仅观察记忆 (observe)",
+  mute: "静默忽略 (mute)",
+};
+
+export const REPLY_MODE_SHORT: Record<ReplyMode, string> = {
+  auto: "自动托管",
+  draft: "仅草稿",
+  observe: "仅观察",
+  mute: "静默",
+};
+
+export const TONE_LABELS: Record<TonePreset, string> = {
+  formal: "正式严谨",
+  polite: "礼貌委婉",
+  concise: "干练直接",
+  casual: "轻松随和",
+  natural: "自然贴合",
+};
+
+export const RISK_META: Record<
+  RiskLevel,
+  {
+    label: string;
+    shortLabel: string;
+    badgeClass: string;
+    accentBarClass: string;
+    dotClass: string;
+  }
+> = {
+  L1: {
+    label: "L1 绿灯缓冲",
+    shortLabel: "L1 绿灯",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+    accentBarClass: "bg-emerald-500",
+    dotClass: "bg-emerald-500",
+  },
+  L2: {
+    label: "L2 黄灯待确认",
+    shortLabel: "L2 黄灯",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+    accentBarClass: "bg-amber-400",
+    dotClass: "bg-amber-500",
+  },
+  L3: {
+    label: "L3 红灯熔断",
+    shortLabel: "L3 红灯",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+    accentBarClass: "bg-red-500",
+    dotClass: "bg-red-500",
+  },
+};
+
+export const ACTION_STATUS_META: Record<
+  ActionStatus,
+  { label: string; badgeClass: string }
+> = {
+  pending: {
+    label: "待人工确认",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+  },
+  buffering: {
+    label: "自动缓冲倒计时",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  },
+  sending: {
+    label: "发送中...",
+    badgeClass: "bg-sky-50 text-sky-700 border-sky-200",
+  },
+  approved: {
+    label: "已确认发送",
+    badgeClass: "bg-blue-50 text-blue-700 border-blue-200",
+  },
+  auto_sent: {
+    label: "已自动发出",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  },
+  resolved_by_owner: {
+    label: "机主已在原生端回复",
+    badgeClass: "bg-emerald-50/70 text-emerald-700 border-emerald-200",
+  },
+  rejected: {
+    label: "已忽略",
+    badgeClass: "bg-slate-100 text-slate-600 border-slate-200",
+  },
+  expired: {
+    label: "已撤回 / 重入作废",
+    badgeClass: "bg-slate-100 text-slate-600 border-slate-200",
+  },
+  failed: {
+    label: "发送失败",
+    badgeClass: "bg-red-50 text-red-700 border-red-200",
+  },
+};
+
+export function getActionRiskDisplay(action: PendingAction): {
+  label: string;
+  shortLabel: string;
+  badgeClass: string;
+  accentBarClass: string;
+  dotClass: string;
+} {
+  if (action.riskLevel === "L3") {
+    return RISK_META.L3;
+  }
+  if (action.riskLevel === "L1") {
+    if (action.status === "buffering") {
+      return RISK_META.L1;
+    }
+    if (action.status === "pending") {
+      return {
+        label: "人工待确认",
+        shortLabel: "人工待确认",
+        badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+        accentBarClass: "bg-amber-400",
+        dotClass: "bg-amber-500",
+      };
+    }
+    return {
+      label: action.status === "auto_sent" ? "L1 自动发送" : "L1 绿灯",
+      shortLabel: "L1 绿灯",
+      badgeClass: RISK_META.L1.badgeClass,
+      accentBarClass: RISK_META.L1.accentBarClass,
+      dotClass: RISK_META.L1.dotClass,
+    };
+  }
+  return RISK_META.L2;
+}
+
+export const EXECUTION_PATH_META: Record<
+  ExecutionPath,
+  { label: string; shortLabel: string; badgeClass: string }
+> = {
+  workflow: {
+    label: "Workflow 快速直出",
+    shortLabel: "Workflow",
+    badgeClass: "bg-zinc-100 text-zinc-700 border-zinc-200",
+  },
+  pi_agent_readonly: {
+    label: "Pi Agent 只读查证",
+    shortLabel: "Pi 只读",
+    badgeClass: "bg-zinc-900 text-zinc-100 border-zinc-900",
+  },
+};
+
+export const POLICY_HIT_LABELS: Record<PolicyHitCode, string> = {
+  MONEY_OR_PAYMENT_RISK: "资金与付款红线",
+  CREDENTIAL_OR_PRIVACY_RISK: "密码与隐私凭据红线",
+  CONTRACT_OR_QUOTE_RISK: "合同与正式报价承诺",
+  PROMPT_INJECTION_DETECTED: "Prompt 注入攻击拦截",
+  UNSUPPORTED_MEDIA_TYPE: "未解析非文本附件",
+  AMBIGUOUS_TARGET: "重名联系人目标歧义",
+  NEGATIVE_EMOTION_RISK: "负向情绪冲突风险",
+  GLOBAL_KILL_SWITCH: "全局熔断开关已开启",
+  PRESENCE_MODE_HOLD: "当前在线模式暂缓自动回复",
+  QUIET_HOURS_HOLD: "处于夜间静默时段，暂缓自动发",
+  NOT_WHITELISTED: "非自动白名单联系人",
+  LOW_CONFIDENCE: "模型置信度低于自动阈值",
+  RATE_LIMIT_EXCEEDED: "触发单联系人频控上限",
+  MAX_TURNS_REACHED: "Pi 只读查证达步数上限",
+};
+
+export const PLATFORM_LABELS: Record<Platform, string> = {
+  simulator: "模拟器",
+  feishu: "飞书",
+  wecom: "企微桥",
+  qq: "QQ OneBot",
+  wechat: "微信隔离",
+};
+
+export const ADAPTER_TYPE_LABELS: Record<AdapterType, string> = {
+  builtin: "内置适配器",
+  external_bridge: "外部 WS 桥接",
+  onebot_v11: "OneBot v11 反向 WS",
+};
+
+export const LEARNING_SUGGESTION_TYPE_META: Record<
+  LearningSuggestionType,
+  { label: string; badgeClass: string }
+> = {
+  tone_preset: {
+    label: "语气偏好",
+    badgeClass: "bg-violet-50 text-violet-700 border-violet-200/90",
+  },
+  memory_rule: {
+    label: "规则建议",
+    badgeClass: "bg-rose-50 text-rose-700 border-rose-200/90",
+  },
+  faq_template: {
+    label: "FAQ 模板",
+    badgeClass: "bg-sky-50 text-sky-700 border-sky-200/90",
+  },
+};
+
+export const CHANNEL_STATUS_META: Record<
+  ChannelStatus,
+  { label: string; dotClass: string; badgeClass: string }
+> = {
+  online: {
+    label: "在线",
+    dotClass: "bg-emerald-500",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  },
+  degraded: {
+    label: "降级",
+    dotClass: "bg-amber-500",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+  },
+  offline: {
+    label: "离线",
+    dotClass: "bg-slate-300",
+    badgeClass: "bg-slate-100 text-slate-600 border-slate-200",
+  },
+};
+
+export const PRIVACY_DOMAIN_LABELS: Record<PrivacyDomain, string> = {
+  work: "工作域",
+  personal: "个人域",
+};
+
+export const MEMORY_TYPE_META: Record<
+  MemoryType,
+  { label: string; badgeClass: string }
+> = {
+  rule: {
+    label: "硬规则",
+    badgeClass: "bg-rose-50 text-rose-700 border-rose-200/90",
+  },
+  faq: {
+    label: "FAQ",
+    badgeClass: "bg-sky-50 text-sky-700 border-sky-200/90",
+  },
+  fact: {
+    label: "事实",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200/90",
+  },
+  persona: {
+    label: "人设",
+    badgeClass: "bg-violet-50 text-violet-700 border-violet-200/90",
+  },
+};
+
+export const MSG_TYPE_LABELS: Record<MsgType, string> = {
+  text: "文本",
+  image: "图片",
+  voice: "语音",
+  file: "文件",
+  card: "卡片",
+  unknown: "未知媒体",
+};
+
+export const POLISH_TAG_LABELS: Record<string, string> = {
+  polite: "更委婉",
+  concise: "更干练",
+  formal: "更正式",
+  decline: "礼貌婉拒",
+  custom: "口语指令改写",
+  manual_edit: "手动编辑",
+  accepted: "直接采纳",
+  feishu_card_approve: "飞书卡片确认",
+  native_human_reply: "原生端亲手回复",
+  "": "直接采纳",
+};
+
+export const PRESENCE_MODE_LABELS: Record<
+  PresenceMode,
+  { label: string; short: string; desc: string }
+> = {
+  active: {
+    label: "办公在位",
+    short: "办公",
+    desc: "正在电脑前办公，开启「仅离开托管自动发」时暂缓 L1 自动外发",
+  },
+  away: {
+    label: "离开托管",
+    short: "离开",
+    desc: "离开工位，白名单 L1 按缓冲规则自动回复",
+  },
+  focus: {
+    label: "专注免打扰",
+    short: "专注",
+    desc: "专注免打扰，暂缓自动外发并沉淀至人工待办",
+  },
+};
+
+export const GROUP_POLICY_LABELS: Record<GroupReplyPolicy, string> = {
+  mention_only: "仅 @我 或点名",
+  mention_or_keyword: "@我 / 关键词 / 近期追问（推荐）",
+  all: "全部群消息均响应",
+};
+
+export function formatScopeLabel(
+  scope: string,
+  contactMap?: Map<string, Contact>,
+): { label: string; badgeClass: string } {
+  if (scope === "global") {
+    return {
+      label: "全局",
+      badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+    };
+  }
+  if (scope === "domain:work") {
+    return {
+      label: "工作域",
+      badgeClass: "bg-blue-50 text-blue-700 border-blue-200/90",
+    };
+  }
+  if (scope === "domain:personal") {
+    return {
+      label: "个人域",
+      badgeClass: "bg-teal-50 text-teal-700 border-teal-200/90",
+    };
+  }
+  if (scope.startsWith("contact:")) {
+    const contactId = scope.slice(8);
+    const contact = contactMap?.get(contactId);
+    const display = contact
+      ? contact.disambiguationHint
+        ? `联系人: ${contact.displayName} (${contact.disambiguationHint})`
+        : `联系人: ${contact.displayName}`
+      : `联系人 (${contactId.slice(0, 8)})`;
+    return {
+      label: display,
+      badgeClass: "bg-amber-50 text-amber-800 border-amber-200/90",
+    };
+  }
+  return {
+    label: scope,
+    badgeClass: "bg-slate-100 text-slate-700 border-slate-200",
+  };
+}
+
+export function isActiveAction(status: ActionStatus): boolean {
+  return status === "pending" || status === "buffering";
+}
+
+export function isQueueOpenAction(status: ActionStatus): boolean {
+  return status === "pending" || status === "buffering" || status === "sending";
+}
+
+/**
+ * Queue priority sort:
+ * 1. L3 active (top priority red alert)
+ * 2. L1 buffering (live ticking countdown)
+ * 3. In-flight sending
+ * 4. L2 / pending manual confirmation
+ * 5. Processed terminal actions sorted by updatedAt desc
+ */
+export function sortActionsByPriority(actions: ReadonlyArray<PendingAction>): PendingAction[] {
+  const rank = (a: PendingAction): number => {
+    if (isQueueOpenAction(a.status)) {
+      if (a.riskLevel === "L3" && a.status !== "sending") return 0;
+      if (a.riskLevel === "L1" && a.status === "buffering") return 1;
+      if (a.status === "sending") return 2;
+      if (a.riskLevel === "L2" || a.status === "pending") return 3;
+      return 4;
+    }
+    return 10;
+  };
+
+  return [...actions].sort((a, b) => {
+    const rDiff = rank(a) - rank(b);
+    if (rDiff !== 0) return rDiff;
+    if (a.status === "buffering" && b.status === "buffering") {
+      const aSend = a.bufferSendAt ? Date.parse(a.bufferSendAt) : Number.MAX_SAFE_INTEGER;
+      const bSend = b.bufferSendAt ? Date.parse(b.bufferSendAt) : Number.MAX_SAFE_INTEGER;
+      if (aSend !== bSend) return aSend - bSend;
+    }
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  });
+}
+
+export function formatTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+export function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
+export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.now()): string {
+  if (!iso) return "—";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return iso;
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 10) return "刚刚";
+  if (diffSec < 60) return `${diffSec} 秒前`;
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} 分钟前`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} 小时前`;
+  const diffDay = Math.floor(diffHour / 24);
+  return `${diffDay} 天前`;
+}
+
+export interface DiffToken {
+  type: "same" | "removed" | "added";
+  text: string;
+}
+
+/**
+ * Lightweight character/clause diff (LCS-based with safe length cap) for Chinese & English feedback diffs.
+ */
+export function computeTextDiff(original: string, revised: string): {
+  left: DiffToken[];
+  right: DiffToken[];
+} {
+  if (original === revised) {
+    return {
+      left: [{ type: "same", text: original }],
+      right: [{ type: "same", text: revised }],
+    };
+  }
+
+  const a = Array.from(original);
+  const b = Array.from(revised);
+
+  // Guard against overly large inputs in O(n*m) table
+  if (a.length * b.length > 60000) {
+    return {
+      left: [{ type: "removed", text: original }],
+      right: [{ type: "added", text: revised }],
+    };
+  }
+
+  const m = a.length;
+  const n = b.length;
+  const dp: Uint16Array[] = Array.from({ length: m + 1 }, () => new Uint16Array(n + 1));
+
+  for (let i = m - 1; i >= 0; i--) {
+    const row = dp[i];
+    const nextRow = dp[i + 1];
+    for (let j = n - 1; j >= 0; j--) {
+      if (a[i] === b[j]) {
+        row[j] = nextRow[j + 1] + 1;
+      } else {
+        row[j] = nextRow[j] >= row[j + 1] ? nextRow[j] : row[j + 1];
+      }
+    }
+  }
+
+  const left: DiffToken[] = [];
+  const right: DiffToken[] = [];
+
+  const pushToken = (arr: DiffToken[], type: DiffToken["type"], ch: string) => {
+    const last = arr[arr.length - 1];
+    if (last && last.type === type) {
+      last.text += ch;
+    } else {
+      arr.push({ type, text: ch });
+    }
+  };
+
+  let i = 0;
+  let j = 0;
+  while (i < m && j < n) {
+    if (a[i] === b[j]) {
+      pushToken(left, "same", a[i]);
+      pushToken(right, "same", b[j]);
+      i += 1;
+      j += 1;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      pushToken(left, "removed", a[i]);
+      i += 1;
+    } else {
+      pushToken(right, "added", b[j]);
+      j += 1;
+    }
+  }
+
+  while (i < m) {
+    pushToken(left, "removed", a[i]);
+    i += 1;
+  }
+  while (j < n) {
+    pushToken(right, "added", b[j]);
+    j += 1;
+  }
+
+  return { left, right };
+}

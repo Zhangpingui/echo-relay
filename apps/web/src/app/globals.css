@@ -1,0 +1,87 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --bg-canvas: #ffffff;
+    --bg-sidebar: #f7f7f6;
+    --bg-subtle: #fafaf9;
+    --border-hairline: rgba(0, 0, 0, 0.07);
+    --ink-primary: #171717;
+    --ink-secondary: #52525b;
+    --ink-muted: #8e8e93;
+  }
+
+  html,
+  body {
+    height: 100%;
+    background-color: var(--bg-canvas);
+    color: var(--ink-primary);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    font-family:
+      -apple-system,
+      BlinkMacSystemFont,
+      "SF Pro Text",
+      "Inter",
+      "PingFang SC",
+      "Hiragino Sans GB",
+      "Microsoft YaHei",
+      sans-serif;
+  }
+}
+
+@layer components {
+  .surface-panel {
+    @apply rounded-xl border border-black/[0.08] bg-white;
+  }
+
+  .surface-subtle {
+    @apply rounded-xl border border-black/[0.06] bg-[#fafaf9];
+  }
+
+  .workbench-input {
+    @apply w-full rounded-lg border border-black/[0.1] bg-white px-3 py-2 text-[13.5px] text-neutral-900 placeholder:text-neutral-400 transition-colors focus:border-neutral-900 focus:outline-none;
+  }
+
+  .workbench-select {
+    @apply rounded-lg border border-black/[0.1] bg-white px-2.5 py-1.5 text-[13px] text-neutral-900 transition-colors focus:border-neutral-900 focus:outline-none;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg bg-neutral-900 px-3.5 py-2 text-[13px] font-medium text-white transition-colors hover:bg-neutral-800 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg border border-black/[0.1] bg-white px-3 py-1.5 text-[12.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-50 hover:text-neutral-950 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12.5px] font-medium text-neutral-600 transition-colors hover:bg-black/[0.04] hover:text-neutral-950 disabled:cursor-not-allowed disabled:opacity-40;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Ultra-subtle native macOS scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.28);
+}

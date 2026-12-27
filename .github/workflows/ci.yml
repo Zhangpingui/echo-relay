@@ -1,0 +1,37 @@
+name: EchoRelay CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all 6 workspaces
+        run: npm run build
+
+      - name: Typecheck all 6 workspaces
+        run: npm run typecheck
+
+      - name: Run full unit & integration test suite
+        run: npm test
+
+      - name: Run security red-team suite
+        run: npm run test:security
+
+      - name: Run offline replay threshold calibration
+        run: npm run eval:replay
