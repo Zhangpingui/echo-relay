@@ -249,7 +249,28 @@ export class NativeAxWeComTransport implements WeComTransport {
         last_unread   INTEGER NOT NULL DEFAULT 0,
         updated_at    TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS runtime_meta (
+        key           TEXT PRIMARY KEY,
+        value         TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      );
     `);
+  }
+
+  private recordRuntimeMeta(key: string, value: string): void {
+    try {
+      this.db
+        .prepare(`
+          INSERT INTO runtime_meta (key, value, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = excluded.updated_at
+        `)
+        .run(key, value, new Date().toISOString());
+    } catch {
+      // non-fatal diagnostic write
+    }
   }
 
   close(): void {
@@ -268,8 +289,12 @@ export class NativeAxWeComTransport implements WeComTransport {
   private async fetchVisibleChats(limit = 60): Promise<WeComAxChatItem[]> {
     const res = await this.execRunner(["chats", "--limit", String(limit)], 12_000);
     if (res.ok !== true || !Array.isArray(res.chats)) {
+      const code = String(res.error_code ?? "CHATS_FAILED");
+      const msg = String(res.error_message ?? "");
+      this.recordRuntimeMeta("last_ax_poll_status", `${code}${msg ? `: ${msg}` : ""}`);
       return [];
     }
+    this.recordRuntimeMeta("last_ax_poll_status", `ok:${res.chats.length}`);
     return (res.chats as WeComAxChatItem[]).filter(
       (c) => typeof c?.name === "string" && c.name.trim().length > 0,
     );

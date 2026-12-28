@@ -139,32 +139,42 @@ struct WindowInfo {
     let minimized: Bool
 }
 
+func isMainWeComTitle(_ title: String) -> Bool {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return t == "企业微信" || t == "wecom" || t == "wework"
+}
+
 func findMainWeComWindow(appElement: AXUIElement) -> WindowInfo? {
     guard let rawWins = axCopyValue(appElement, kAXWindowsAttribute as String) as? [AXUIElement] else {
         return nil
     }
-    var candidates: [WindowInfo] = []
+    var scored: [(info: WindowInfo, score: Int)] = []
     for win in rawWins {
         let frame = axFrame(win) ?? .zero
         let title = axString(win, kAXTitleAttribute as String)
         let minimized = axBool(win, kAXMinimizedAttribute as String) ?? false
+        let info = WindowInfo(element: win, frame: frame, title: title, minimized: minimized)
+
+        var score = 0
         if frame.width >= 480 && frame.height >= 320 {
-            candidates.append(WindowInfo(element: win, frame: frame, title: title, minimized: minimized))
+            score += 200
         }
-    }
-    if candidates.isEmpty {
-        for win in rawWins {
-            let frame = axFrame(win) ?? .zero
-            let title = axString(win, kAXTitleAttribute as String)
-            let minimized = axBool(win, kAXMinimizedAttribute as String) ?? false
-            candidates.append(WindowInfo(element: win, frame: frame, title: title, minimized: minimized))
+        if isMainWeComTitle(title) {
+            score += 600
         }
+        if findChatListContainer(win: info) != nil {
+            score += 1000
+        }
+        if !minimized {
+            score += 100
+        }
+        scored.append((info: info, score: score))
     }
-    // Prefer largest non-minimized window
-    return candidates.sorted { a, b in
-        if a.minimized != b.minimized { return !a.minimized }
-        return (a.frame.width * a.frame.height) > (b.frame.width * b.frame.height)
-    }.first
+
+    return scored.sorted { a, b in
+        if a.score != b.score { return a.score > b.score }
+        return (a.info.frame.width * a.info.frame.height) > (b.info.frame.width * b.info.frame.height)
+    }.first?.info
 }
 
 // MARK: - Text & Pattern Helpers
@@ -1153,11 +1163,19 @@ case "send":
         let prevFrontApp = NSWorkspace.shared.frontmostApplication
         if win.minimized {
             _ = AXUIElementSetAttributeValue(win.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            usleep(180_000)
+            usleep(350_000)
         }
         _ = AXUIElementPerformAction(win.element, kAXRaiseAction as CFString)
-        _ = app.activate(options: [])
-        usleep(180_000)
+        if !app.activate(options: []), let bundleURL = app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + .milliseconds(450))
+        }
+        usleep(220_000)
 
         let recheckHeader = findActiveChatHeader(win: win, chatList: chatList)
         if !recheckHeader.isEmpty && !headerMatchesTarget(recheckHeader, resolvedChatName) {
