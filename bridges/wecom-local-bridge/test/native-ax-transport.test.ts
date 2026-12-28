@@ -160,4 +160,64 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
       transport.close();
     }
   });
+
+  it("serializes concurrent pollNewMessages and sendText via axLock so WeCom UI is never raced", async () => {
+    const timeline: string[] = [];
+    let inFlight = 0;
+    let maxConcurrent = 0;
+
+    const runner: AxCommandRunner = async (args) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      timeline.push(`start:${args[0]}`);
+      await new Promise((r) => setTimeout(r, 25));
+      timeline.push(`end:${args[0]}`);
+      inFlight -= 1;
+
+      if (args[0] === "chats") {
+        return {
+          ok: true,
+          chats: [{ name: "陈工", subtitle: "", preview: "在吗", unread_count: 1 }],
+        };
+      }
+      if (args[0] === "read") {
+        return { ok: true, chat_name: "陈工", messages: [] };
+      }
+      if (args[0] === "send") {
+        return { ok: true, dry_run: true, external_sent_id: "wecom_ax_dryrun_mutex" };
+      }
+      return { ok: false, error_code: "UNKNOWN" };
+    };
+
+    const transport = new NativeAxWeComTransport({
+      stateDbPath: ":memory:",
+      dryRun: true,
+      execRunner: runner,
+    });
+
+    try {
+      const [pollRes, sendRes] = await Promise.all([
+        transport.pollNewMessages(),
+        transport.sendText(
+          { externalId: "陈工", displayName: "陈工", disambiguationHint: "" },
+          "收到，马上看",
+          "human_approved",
+        ),
+      ]);
+      assert.equal(pollRes.length, 0);
+      assert.equal(sendRes.ok, true);
+      assert.equal(maxConcurrent, 1, "AX subprocess calls must never overlap");
+      // poll's chats + read must finish completely before send starts
+      assert.deepEqual(timeline, [
+        "start:chats",
+        "end:chats",
+        "start:read",
+        "end:read",
+        "start:send",
+        "end:send",
+      ]);
+    } finally {
+      transport.close();
+    }
+  });
 });

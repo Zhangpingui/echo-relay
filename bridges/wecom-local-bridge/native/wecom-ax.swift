@@ -310,21 +310,73 @@ func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?) -> AXUIElem
 
 func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?) -> String {
     let minX = (chatList?.frame.maxX ?? (win.frame.minX + win.frame.width * 0.25)) - 10
-    let maxY = win.frame.minY + 115
-    var texts: [TextNode] = []
-    collectTextNodes(win.element, maxDepth: 9, out: &texts)
-    let headerTexts = texts.filter { node in
-        node.role == (kAXStaticTextRole as String)
-            && node.frame.minX >= minX
-            && node.frame.minY >= win.frame.minY
-            && node.frame.maxY <= maxY
-            && node.frame.width >= 20
-            && !isTimeLikeText(node.text)
-    }.sorted { a, b in
-        if abs(a.frame.minY - b.frame.minY) > 10 { return a.frame.minY < b.frame.minY }
+    let maxY = win.frame.minY + 88
+    var headerTexts: [TextNode] = []
+
+    // Walk window header containers ONLY — strictly skip AXScrollArea / AXTable / AXOutline / AXList
+    // so offscreen/scrolled-up message rows inside message_list never pollute the active chat header.
+    func walkHeader(_ el: AXUIElement, depth: Int) {
+        if depth > 7 { return }
+        let role = axRole(el)
+        if role == (kAXScrollAreaRole as String)
+            || role == (kAXTableRole as String)
+            || role == (kAXOutlineRole as String)
+            || role == (kAXListRole as String)
+        {
+            return
+        }
+        if role == (kAXStaticTextRole as String) || role == (kAXTextFieldRole as String) {
+            if let f = axFrame(el),
+               f.minX >= minX,
+               f.minY >= win.frame.minY,
+               f.maxY <= maxY,
+               f.width >= 16
+            {
+                let val = axString(el, kAXValueAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = axString(el, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = !val.isEmpty ? val : title
+                if !text.isEmpty && !isTimeLikeText(text) {
+                    headerTexts.append(TextNode(text: text, role: role, frame: f, element: el))
+                }
+            }
+        }
+        for child in axChildren(el) {
+            walkHeader(child, depth: depth + 1)
+        }
+    }
+
+    walkHeader(win.element, depth: 0)
+    headerTexts.sort { a, b in
+        if abs(a.frame.minY - b.frame.minY) > 8 { return a.frame.minY < b.frame.minY }
         return a.frame.minX < b.frame.minX
     }
     return headerTexts.first?.text ?? ""
+}
+
+func headerMatchesTarget(_ header: String, _ targetName: String) -> Bool {
+    let h = header.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let t = targetName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if h.isEmpty || t.isEmpty { return false }
+    return h == t
+        || h.hasPrefix("\(t) ")
+        || h.hasPrefix("\(t)(")
+        || h.hasPrefix("\(t)（")
+        || h.hasPrefix("\(t)@")
+}
+
+func waitForActiveHeaderMatch(win: WindowInfo, chatList: PaneContainer?, targetName: String, timeoutMs: Int = 750) -> String {
+    let stepMs = 75
+    var elapsed = 0
+    var last = ""
+    while elapsed <= timeoutMs {
+        last = findActiveChatHeader(win: win, chatList: chatList)
+        if headerMatchesTarget(last, targetName) {
+            return last
+        }
+        usleep(useconds_t(stepMs * 1000))
+        elapsed += stepMs
+    }
+    return last
 }
 
 // MARK: - Chat Row Parsing
@@ -368,7 +420,23 @@ func parseChatRows(chatList: PaneContainer, limit: Int) -> [ChatRowInfo] {
             return a.frame.minX < b.frame.minX
         }
 
+        // Extract numeric unread badges from any role (including badges inside buttons/images)
         for node in sortedNodes {
+            if let badge = parseUnreadBadge(node.text), node.frame.width < 46 {
+                unreadCount = max(unreadCount, badge)
+            }
+        }
+
+        // Strictly use real text roles for chat name/subtitle/preview — never AXImage descriptions
+        // such as "avatar face chat" or "icon conversation phone"!
+        let textNodes = sortedNodes.filter { node in
+            node.role == (kAXStaticTextRole as String)
+                || node.role == (kAXTextFieldRole as String)
+                || node.role == (kAXTextAreaRole as String)
+        }
+
+        var nameY: CGFloat? = nil
+        for node in textNodes {
             let t = node.text
             if let badge = parseUnreadBadge(t), node.frame.width < 46 {
                 unreadCount = max(unreadCount, badge)
@@ -380,7 +448,8 @@ func parseChatRows(chatList: PaneContainer, limit: Int) -> [ChatRowInfo] {
             }
             if name.isEmpty {
                 name = t
-            } else if abs(node.frame.minY - (sortedNodes.first?.frame.minY ?? 0)) <= 8 && subtitle.isEmpty && t.count <= 24 {
+                nameY = node.frame.minY
+            } else if let ny = nameY, abs(node.frame.minY - ny) <= 8 && subtitle.isEmpty && t.count <= 24 {
                 subtitle = t
             } else if preview.isEmpty {
                 preview = t
@@ -543,17 +612,162 @@ func selectChatRow(_ row: ChatRowInfo) -> Bool {
     return false
 }
 
-func postReturnKeyToPid(_ pid: pid_t) -> Bool {
+func postKeyCodeToPid(_ pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags = []) -> Bool {
     guard let src = CGEventSource(stateID: .hidSystemState),
-          let keyDown = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: true),
-          let keyUp = CGEvent(keyboardEventSource: src, virtualKey: 36, keyDown: false)
+          let keyDown = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
+          let keyUp = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
     else {
         return false
+    }
+    if !flags.isEmpty {
+        keyDown.flags = flags
+        keyUp.flags = flags
     }
     keyDown.postToPid(pid)
     usleep(35_000)
     keyUp.postToPid(pid)
     return true
+}
+
+func postReturnKeyToPid(_ pid: pid_t, withCommand: Bool = false) -> Bool {
+    return postKeyCodeToPid(pid, keyCode: 36, flags: withCommand ? .maskCommand : [])
+}
+
+func findChatListScrollBar(win: WindowInfo, chatList: PaneContainer) -> AXUIElement? {
+    var result: AXUIElement?
+    func walk(_ el: AXUIElement, depth: Int) {
+        if depth > 10 || result != nil { return }
+        if axRole(el) == (kAXScrollBarRole as String), let f = axFrame(el) {
+            if f.height > 150 && abs(f.minX - chatList.frame.maxX) < 40 {
+                result = el
+                return
+            }
+        }
+        for c in axChildren(el) {
+            walk(c, depth: depth + 1)
+        }
+    }
+    walk(win.element, depth: 0)
+    return result
+}
+
+func findSearchTextField(win: WindowInfo, chatList: PaneContainer) -> AXUIElement? {
+    var result: AXUIElement?
+    func walk(_ el: AXUIElement, depth: Int) {
+        if depth > 10 || result != nil { return }
+        if axRole(el) == (kAXTextFieldRole as String), let f = axFrame(el) {
+            if f.minX >= chatList.frame.minX - 20
+                && f.maxX <= chatList.frame.maxX + 30
+                && f.minY < chatList.frame.minY + 15
+                && f.width >= 100
+            {
+                result = el
+                return
+            }
+        }
+        for c in axChildren(el) {
+            walk(c, depth: depth + 1)
+        }
+    }
+    walk(win.element, depth: 0)
+    return result
+}
+
+enum LocateChatOutcome {
+    case alreadyActive(header: String)
+    case selectedRow(ChatRowInfo)
+    case openedViaSearch(header: String)
+    case ambiguous([ChatRowInfo])
+    case notFound
+}
+
+func matchRows(_ rows: [ChatRowInfo], targetName: String, subtitleHint: String) -> [ChatRowInfo] {
+    let normTarget = targetName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    var matches = rows.filter {
+        $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normTarget
+    }
+    if matches.count > 1 && !subtitleHint.isEmpty {
+        let narrowed = matches.filter { $0.subtitle.lowercased().contains(subtitleHint) }
+        if !narrowed.isEmpty { matches = narrowed }
+    }
+    return matches
+}
+
+func locateAndSelectChat(
+    app: NSRunningApplication,
+    win: WindowInfo,
+    chatList: PaneContainer,
+    targetName: String,
+    subtitleHint: String,
+    allowSearchFallback: Bool
+) -> LocateChatOutcome {
+    // Tier 1: Scan currently loaded sidebar rows
+    let initialRows = parseChatRows(chatList: chatList, limit: 150)
+    let initialMatches = matchRows(initialRows, targetName: targetName, subtitleHint: subtitleHint)
+    if initialMatches.count > 1 {
+        return .ambiguous(initialMatches)
+    }
+    if let hit = initialMatches.first {
+        if !hit.selected {
+            _ = selectChatRow(hit)
+            _ = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: hit.name, timeoutMs: 750)
+        }
+        return .selectedRow(hit)
+    }
+
+    // Tier 1b: Already open in right-hand active chat pane?
+    let currentHeader = findActiveChatHeader(win: win, chatList: chatList)
+    if headerMatchesTarget(currentHeader, targetName) {
+        return .alreadyActive(header: currentHeader)
+    }
+
+    // Tier 2: Sweep virtualized chat list scroll bar (top -> bottom)
+    if let scrollBar = findChatListScrollBar(win: win, chatList: chatList) {
+        let origVal = (axCopyValue(scrollBar, kAXValueAttribute as String) as? NSNumber)?.doubleValue
+        for pos in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            if AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: pos)) == .success {
+                usleep(140_000)
+                let swept = parseChatRows(chatList: chatList, limit: 150)
+                let sweptMatches = matchRows(swept, targetName: targetName, subtitleHint: subtitleHint)
+                if sweptMatches.count > 1 {
+                    if let orig = origVal {
+                        _ = AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: orig))
+                    }
+                    return .ambiguous(sweptMatches)
+                }
+                if let hit = sweptMatches.first {
+                    if !hit.selected {
+                        _ = selectChatRow(hit)
+                        _ = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: hit.name, timeoutMs: 750)
+                    }
+                    return .selectedRow(hit)
+                }
+            }
+        }
+        if let orig = origVal {
+            _ = AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: orig))
+            usleep(100_000)
+        }
+    }
+
+    // Tier 3: Built-in WeCom search box fallback (strictly header-verified before returning!)
+    if allowSearchFallback, let searchBox = findSearchTextField(win: win, chatList: chatList) {
+        _ = AXUIElementSetAttributeValue(searchBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        usleep(80_000)
+        if AXUIElementSetAttributeValue(searchBox, kAXValueAttribute as CFString, targetName as CFTypeRef) == .success {
+            usleep(450_000)
+            _ = postReturnKeyToPid(app.processIdentifier)
+            let verifiedHeader = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: targetName, timeoutMs: 900)
+            if headerMatchesTarget(verifiedHeader, targetName) {
+                return .openedViaSearch(header: verifiedHeader)
+            }
+            // Did not match expected contact — clean up search bar safely!
+            _ = AXUIElementSetAttributeValue(searchBox, kAXValueAttribute as CFString, "" as CFTypeRef)
+            _ = postKeyCodeToPid(app.processIdentifier, keyCode: 53) // Escape
+        }
+    }
+
+    return .notFound
 }
 
 func findSendButton(win: WindowInfo, composerFrame: CGRect?) -> AXUIElement? {
@@ -798,7 +1012,7 @@ case "read":
     let needSwitch = !targetRow.selected
     if needSwitch {
         _ = selectChatRow(targetRow)
-        usleep(220_000)
+        _ = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: targetRow.name, timeoutMs: 650)
     }
 
     guard let msgList = findMessageListContainer(win: win, chatList: chatList) else {
@@ -843,32 +1057,35 @@ case "send":
     guard let chatList = findChatListContainer(win: win) else {
         failJSON("CHAT_LIST_NOT_FOUND", "未定位到企业微信会话列表")
     }
-    let rows = parseChatRows(chatList: chatList, limit: 120)
-    var matches = rows.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetName.lowercased() }
-    if matches.count > 1 && !subtitleHint.isEmpty {
-        matches = matches.filter { $0.subtitle.lowercased().contains(subtitleHint) }
-    }
-    if matches.isEmpty {
-        failJSON("CHAT_NOT_FOUND", "未在可见会话列表找到「\(targetName)」")
-    }
-    if matches.count > 1 {
+    let outcome = locateAndSelectChat(
+        app: app,
+        win: win,
+        chatList: chatList,
+        targetName: targetName,
+        subtitleHint: subtitleHint,
+        allowSearchFallback: true
+    )
+
+    var resolvedChatName = targetName
+    switch outcome {
+    case .alreadyActive:
+        break
+    case .selectedRow(let row):
+        resolvedChatName = row.name
+    case .openedViaSearch:
+        break
+    case .ambiguous(let matches):
         failJSON("AMBIGUOUS_TARGET", "存在多个同名联系人「\(targetName)」，拒绝盲发", extra: [
             "ambiguous": true,
             "matches": matches.map { ["name": $0.name, "subtitle": $0.subtitle] },
         ])
+    case .notFound:
+        failJSON("CHAT_NOT_FOUND", "未在企业微信会话列表或搜索结果中找到「\(targetName)」")
     }
 
-    let targetRow = matches[0]
-    if !targetRow.selected {
-        guard selectChatRow(targetRow) else {
-            failJSON("SELECT_FAILED", "无法通过辅助功能切换至会话「\(targetName)」")
-        }
-        usleep(220_000)
-    }
-
-    let verifiedHeader = findActiveChatHeader(win: win, chatList: chatList)
-    if !verifiedHeader.isEmpty && !verifiedHeader.lowercased().contains(targetRow.name.lowercased()) {
-        failJSON("HEADER_MISMATCH", "目标会话校验失败：预期「\(targetRow.name)」，当前窗口标题「\(verifiedHeader)」")
+    let verifiedHeader = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: resolvedChatName, timeoutMs: 500)
+    if !verifiedHeader.isEmpty && !headerMatchesTarget(verifiedHeader, resolvedChatName) {
+        failJSON("HEADER_MISMATCH", "目标会话校验失败：预期「\(resolvedChatName)」，当前窗口标题「\(verifiedHeader)」")
     }
 
     guard let composer = findComposerTextArea(win: win, chatList: chatList) else {
@@ -879,11 +1096,25 @@ case "send":
         writeJSON([
             "ok": true,
             "dry_run": true,
-            "chat_name": targetRow.name,
+            "chat_name": resolvedChatName,
             "verified_header": verifiedHeader,
             "composer_found": true,
             "external_sent_id": "wecom_ax_dryrun_\(UUID().uuidString.prefix(12).lowercased())",
         ])
+    }
+
+    func composerIsEmpty() -> Bool {
+        return axString(composer, kAXValueAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func waitComposerCleared(timeoutMs: Int = 450) -> Bool {
+        var elapsed = 0
+        while elapsed <= timeoutMs {
+            if composerIsEmpty() { return true }
+            usleep(75_000)
+            elapsed += 75
+        }
+        return composerIsEmpty()
     }
 
     _ = AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue)
@@ -896,22 +1127,74 @@ case "send":
         failJSON("COMPOSER_WRITE_FAILED", "输入框拒绝 AXValue 直接写入（err=\(setErr.rawValue)），已中止发送防止发出空消息")
     }
 
-    var dispatched = false
+    // Attempt 1: Non-intrusive background dispatch (AXPress Send button or background Return)
+    var sentConfirmed = false
     if let sendBtn = findSendButton(win: win, composerFrame: axFrame(composer)),
        AXUIElementPerformAction(sendBtn, kAXPressAction as CFString) == .success {
-        dispatched = true
+        sentConfirmed = waitComposerCleared(timeoutMs: 500)
     } else {
-        dispatched = postReturnKeyToPid(app.processIdentifier)
+        _ = postReturnKeyToPid(app.processIdentifier, withCommand: false)
+        sentConfirmed = waitComposerCleared(timeoutMs: 450)
+        // If Return inserted a newline, WeCom's send shortcut is Cmd+Return
+        if !sentConfirmed {
+            let cur = axString(composer, kAXValueAttribute as String)
+            if cur.count > textToSend.count {
+                _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
+                usleep(60_000)
+                _ = postReturnKeyToPid(app.processIdentifier, withCommand: true)
+                sentConfirmed = waitComposerCleared(timeoutMs: 450)
+            }
+        }
     }
 
-    if !dispatched {
-        failJSON("SEND_DISPATCH_FAILED", "写入输入框成功，但触发发送失败")
+    // Attempt 2: If WeCom ignored background CGEvent while inactive/minimized,
+    // briefly raise WeCom, verify header again, dispatch Return/Cmd+Return, and restore previous app.
+    if !sentConfirmed {
+        let prevFrontApp = NSWorkspace.shared.frontmostApplication
+        if win.minimized {
+            _ = AXUIElementSetAttributeValue(win.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            usleep(180_000)
+        }
+        _ = AXUIElementPerformAction(win.element, kAXRaiseAction as CFString)
+        _ = app.activate(options: [])
+        usleep(180_000)
+
+        let recheckHeader = findActiveChatHeader(win: win, chatList: chatList)
+        if !recheckHeader.isEmpty && !headerMatchesTarget(recheckHeader, resolvedChatName) {
+            if let prev = prevFrontApp, prev.processIdentifier != app.processIdentifier {
+                _ = prev.activate(options: [])
+            }
+            failJSON("HEADER_MISMATCH", "发送前二次校验失败：预期「\(resolvedChatName)」，当前窗口「\(recheckHeader)」")
+        }
+
+        _ = AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
+        usleep(80_000)
+        _ = postReturnKeyToPid(app.processIdentifier, withCommand: false)
+        sentConfirmed = waitComposerCleared(timeoutMs: 500)
+
+        if !sentConfirmed {
+            _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
+            usleep(60_000)
+            _ = postReturnKeyToPid(app.processIdentifier, withCommand: true)
+            sentConfirmed = waitComposerCleared(timeoutMs: 500)
+        }
+
+        if let prev = prevFrontApp, prev.processIdentifier != app.processIdentifier {
+            _ = prev.activate(options: [])
+        }
+    }
+
+    if !sentConfirmed {
+        // Clear lingering draft text so it isn't accidentally sent later
+        _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
+        failJSON("SEND_NOT_CONFIRMED", "已写入输入框，但企业微信未响应回车发送（请确认企业微信窗口未被锁屏/模态弹窗遮挡，且发送快捷键为 Enter 或 Cmd+Enter）")
     }
 
     writeJSON([
         "ok": true,
         "dry_run": false,
-        "chat_name": targetRow.name,
+        "chat_name": resolvedChatName,
         "verified_header": verifiedHeader,
         "external_sent_id": "wecom_ax_sent_\(UUID().uuidString.prefix(12).lowercased())",
     ])

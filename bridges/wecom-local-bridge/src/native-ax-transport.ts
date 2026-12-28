@@ -155,6 +155,25 @@ export class NativeAxWeComTransport implements WeComTransport {
   private readonly execRunner: AxCommandRunner;
   private readonly db: DatabaseSync;
   private initializedBaseline = false;
+  private axLock: Promise<void> = Promise.resolve();
+
+  /**
+   * Serializes all AX UI operations (`chats` / `read` / `send`) so background
+   * polling never switches the active WeCom chat mid-send.
+   */
+  private async withAxLock<T>(fn: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const prev = this.axLock;
+    this.axLock = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
 
   constructor(options: NativeAxWeComTransportOptions = {}) {
     this.axBinPath = options.axBinPath ?? process.env.WECOM_AX_BIN ?? defaultWeComAxBinPath();
@@ -260,38 +279,40 @@ export class NativeAxWeComTransport implements WeComTransport {
     displayName: string,
     _disambiguationHint: string,
   ): Promise<WeComCandidate[]> {
-    const targetNorm = displayName.trim().toLowerCase();
-    const byKey = new Map<string, WeComCandidate>();
+    return this.withAxLock(async () => {
+      const targetNorm = displayName.trim().toLowerCase();
+      const byKey = new Map<string, WeComCandidate>();
 
-    const visible = await this.fetchVisibleChats(100);
-    for (const c of visible) {
-      const name = c.name.trim();
-      if (name.toLowerCase() !== targetNorm) continue;
-      const subtitle = String(c.subtitle ?? "").trim();
-      const key = `${name.toLowerCase()}::${subtitle.toLowerCase()}`;
-      byKey.set(key, {
-        externalId: name,
-        displayName: name,
-        disambiguationHint: subtitle,
-      });
-    }
-
-    // Fallback to persisted snapshot cache if chat scrolled out of current viewport
-    if (byKey.size === 0) {
-      const rows = this.db
-        .prepare("SELECT chat_name, subtitle FROM chat_snapshots WHERE LOWER(TRIM(chat_name)) = ?")
-        .all(targetNorm) as Array<{ chat_name: string; subtitle: string }>;
-      for (const r of rows) {
-        const key = `${r.chat_name.toLowerCase()}::${r.subtitle.toLowerCase()}`;
+      const visible = await this.fetchVisibleChats(100);
+      for (const c of visible) {
+        const name = c.name.trim();
+        if (name.toLowerCase() !== targetNorm) continue;
+        const subtitle = String(c.subtitle ?? "").trim();
+        const key = `${name.toLowerCase()}::${subtitle.toLowerCase()}`;
         byKey.set(key, {
-          externalId: r.chat_name,
-          displayName: r.chat_name,
-          disambiguationHint: r.subtitle,
+          externalId: name,
+          displayName: name,
+          disambiguationHint: subtitle,
         });
       }
-    }
 
-    return Array.from(byKey.values());
+      // Fallback to persisted snapshot cache if chat scrolled out of current viewport
+      if (byKey.size === 0) {
+        const rows = this.db
+          .prepare("SELECT chat_name, subtitle FROM chat_snapshots WHERE LOWER(TRIM(chat_name)) = ?")
+          .all(targetNorm) as Array<{ chat_name: string; subtitle: string }>;
+        for (const r of rows) {
+          const key = `${r.chat_name.toLowerCase()}::${r.subtitle.toLowerCase()}`;
+          byKey.set(key, {
+            externalId: r.chat_name,
+            displayName: r.chat_name,
+            disambiguationHint: r.subtitle,
+          });
+        }
+      }
+
+      return Array.from(byKey.values());
+    });
   }
 
   async sendText(
@@ -299,39 +320,47 @@ export class NativeAxWeComTransport implements WeComTransport {
     text: string,
     _mode: WeComSendMode = "human_approved",
   ): Promise<WeComSendResult> {
-    const args = ["send", target.displayName, text];
-    if (target.disambiguationHint.trim()) {
-      args.push("--subtitle", target.disambiguationHint.trim());
-    }
-    if (this.isDryRun) {
-      args.push("--dry-run");
-    }
+    return this.withAxLock(async () => {
+      const args = ["send", target.displayName, text];
+      if (target.disambiguationHint.trim()) {
+        args.push("--subtitle", target.disambiguationHint.trim());
+      }
+      if (this.isDryRun) {
+        args.push("--dry-run");
+      }
 
-    const res = await this.execRunner(args, 20_000);
-    if (res.ok === true) {
-      const sentId =
-        typeof res.external_sent_id === "string" && res.external_sent_id
-          ? res.external_sent_id
-          : `wecom_ax_${this.isDryRun ? "dryrun" : "sent"}_${randomUUID().slice(0, 12)}`;
+      const res = await this.execRunner(args, 20_000);
+      if (res.ok === true) {
+        const sentId =
+          typeof res.external_sent_id === "string" && res.external_sent_id
+            ? res.external_sent_id
+            : `wecom_ax_${this.isDryRun ? "dryrun" : "sent"}_${randomUUID().slice(0, 12)}`;
+        return {
+          ok: true,
+          externalSentId: sentId,
+          errorCode: null,
+          errorMessage: null,
+        };
+      }
+
+      const code = String(res.error_code ?? "WECOM_AX_SEND_ERROR");
+      const msg = String(res.error_message ?? "macOS WeCom Accessibility send failed");
       return {
-        ok: true,
-        externalSentId: sentId,
-        errorCode: null,
-        errorMessage: null,
+        ok: false,
+        externalSentId: null,
+        errorCode: code,
+        errorMessage: msg,
       };
-    }
-
-    const code = String(res.error_code ?? "WECOM_AX_SEND_ERROR");
-    const msg = String(res.error_message ?? "macOS WeCom Accessibility send failed");
-    return {
-      ok: false,
-      externalSentId: null,
-      errorCode: code,
-      errorMessage: msg,
-    };
+    });
   }
 
   async pollNewMessages(_sinceIso?: string): Promise<BridgeMessageReceivedFrame[]> {
+    return this.withAxLock(async () => {
+      return this.pollNewMessagesUnlocked();
+    });
+  }
+
+  private async pollNewMessagesUnlocked(): Promise<BridgeMessageReceivedFrame[]> {
     const visibleChats = await this.fetchVisibleChats(60);
     if (visibleChats.length === 0) {
       return [];
