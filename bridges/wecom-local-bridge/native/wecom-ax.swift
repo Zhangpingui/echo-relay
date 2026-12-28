@@ -636,7 +636,13 @@ func hasFlag(_ name: String) -> Bool {
     return args.contains(name)
 }
 
-let axTrusted = AXIsProcessTrusted()
+let axTrusted: Bool = {
+    if hasFlag("--prompt") {
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(opts)
+    }
+    return AXIsProcessTrusted()
+}()
 let wecomApp = findWeComApp()
 
 if cmd == "status" {

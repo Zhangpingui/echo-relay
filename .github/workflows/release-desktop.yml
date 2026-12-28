@@ -46,6 +46,7 @@ jobs:
         working-directory: apps/desktop
         run: |
           npx -y @tauri-apps/cli@2 build --bundles app
+          codesign --force --deep --sign - src-tauri/target/release/bundle/macos/EchoRelay.app
           mkdir -p src-tauri/target/release/bundle/dmg
           hdiutil create -volname "EchoRelay" \
             -srcfolder src-tauri/target/release/bundle/macos/EchoRelay.app \

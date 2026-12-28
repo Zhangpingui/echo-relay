@@ -632,15 +632,19 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_accessibility_settings() -> Result<(), String> {
+fn open_accessibility_settings(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(ax_bin) = resolve_resource_file(&app, "wecom/wecom-ax") {
+            let _ = Command::new(ax_bin).args(["status", "--prompt"]).status();
+        }
         return open_os_url(
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
         );
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = app;
         Ok(())
     }
 }
@@ -861,7 +865,7 @@ pub fn run() {
                         }
                         #[cfg(target_os = "macos")]
                         "wecom_ax" => {
-                            let _ = open_accessibility_settings();
+                            let _ = open_accessibility_settings(app.clone());
                         }
                         "quit" => {
                             shutdown_all_children(&state_ref);
@@ -890,6 +894,18 @@ pub fn run() {
 
             position_overlay_top_right(app.handle(), OVERLAY_WIDTH, OVERLAY_COLLAPSED_HEIGHT);
             spawn_tray_watcher(app.handle().clone(), state);
+
+            // On macOS, automatically trigger Apple's official Accessibility TCC registration prompt
+            // when not yet trusted so EchoRelay appears directly in System Settings -> Accessibility.
+            #[cfg(target_os = "macos")]
+            if std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE").is_err() {
+                if let Some(ax_bin) = resolve_resource_file(app.handle(), "wecom/wecom-ax") {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(1200));
+                        let _ = Command::new(ax_bin).args(["status", "--prompt"]).status();
+                    });
+                }
+            }
 
             // Optional smoke-test readiness file (never writes session token to disk!)
             if let Ok(path) = std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE") {
