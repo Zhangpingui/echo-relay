@@ -113,6 +113,9 @@ async function main(): Promise<void> {
   const addr = server.app.server.address() as AddressInfo | null;
   const actualPort = addr?.port ?? preferredPort;
 
+  // Start background incremental work-progress reconciler (Phase 6, skipped in quiet hours)
+  server.orchestrator.startWorkReconcileScheduler();
+
   // Structured readiness line parsed atomically by desktop sidecar supervisors
   console.log(
     `ECHORELAY_READY ${JSON.stringify({

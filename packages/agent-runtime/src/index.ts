@@ -12,6 +12,7 @@ export {
   createConvertToLlm,
   escapeUntrustedTagMarkers,
   fenceUntrustedMessage,
+  fenceWorkspaceFact,
   type ExternalImAgentMessage,
 } from "./fencing.js";
 

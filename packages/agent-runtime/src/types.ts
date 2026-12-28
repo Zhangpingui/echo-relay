@@ -13,6 +13,7 @@ import type {
   RelationTag,
   StyleFeedback,
   ToolTraceEntry,
+  WorkProgressCardForPrompt,
 } from "@echo-relay/shared";
 
 export const MAX_AGENT_TURNS = 4;
@@ -41,6 +42,13 @@ export interface ReadonlyDataProvider {
     contactId?: string,
     limit?: number,
   ): Promise<StyleFeedback[]>;
+  queryWorkDashboard?(
+    query: string,
+    privacyDomain: PrivacyDomain,
+    contactId: string,
+    limit?: number,
+    probedWorkItemIds?: Set<string>,
+  ): Promise<WorkProgressCardForPrompt[]>;
 }
 
 export interface DraftReplyInput {
@@ -51,6 +59,7 @@ export interface DraftReplyInput {
   profile: LlmProfile;
   dataProvider: ReadonlyDataProvider;
   maxTurns?: number;
+  probedWorkItemIds?: Set<string>;
   testOptions?: {
     forceInfiniteToolLoop?: boolean;
     overrideConfidence?: number;
@@ -67,6 +76,7 @@ export interface DraftReplyOutput {
   citations: Citation[];
   maxTurnsExceeded: boolean;
   detectedNegativeEmotion?: boolean;
+  workProgressCards?: WorkProgressCardForPrompt[];
 }
 
 export interface PolishDraftInput {
@@ -94,6 +104,7 @@ export interface ReadonlyToolDetails {
   memories?: Memory[];
   styleFeedback?: StyleFeedback[];
   contactProfile?: Contact | null;
+  workProgressCards?: WorkProgressCardForPrompt[];
 }
 
 export interface PrefetchedContext {
@@ -102,4 +113,5 @@ export interface PrefetchedContext {
   historyHits: Message[];
   memories: Memory[];
   styleFeedback: StyleFeedback[];
+  workProgressCards?: WorkProgressCardForPrompt[];
 }

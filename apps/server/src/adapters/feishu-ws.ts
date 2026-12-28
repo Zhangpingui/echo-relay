@@ -237,13 +237,28 @@ export function buildFeishuApprovalCard(
       ? action.policyHits.map((h) => `\`${h.code}\``).join(" · ")
       : "无红线命中";
 
-  const citationsMd =
-    action.citations.length > 0
+  // P1-13: Suppress raw drafts and sensitive citations on L3 / leak / credential blocks
+  const suppressSensitiveOutbound =
+    action.riskLevel === "L3" ||
+    action.policyHits.some(
+      (h) =>
+        h.code === "WORKSPACE_LEAK_RISK" ||
+        h.code === "CREDENTIAL_OR_PRIVACY_RISK" ||
+        h.code === "PROMPT_INJECTION_DETECTED",
+    );
+
+  const citationsMd = suppressSensitiveOutbound
+    ? "🔒 已隐藏敏感/高危引用摘要，请在本机 EchoRelay 工作台查看。"
+    : action.citations.length > 0
       ? action.citations
           .slice(0, 3)
           .map((c, idx) => `${idx + 1}. **${c.title}**: ${c.excerpt.slice(0, 80)}`)
           .join("\n")
       : "暂无历史引用";
+
+  const draftMd = suppressSensitiveOutbound
+    ? "🔒 高危/防泄密拦截草稿已禁止外发至远程卡片，请在本机 EchoRelay 工作台复核。"
+    : action.selectedDraft;
 
   const elements: Array<Record<string, unknown>> = [
     {
@@ -278,7 +293,7 @@ export function buildFeishuApprovalCard(
       tag: "div",
       text: {
         tag: "lark_md",
-        content: `**推荐草稿**:\n${action.selectedDraft}`,
+        content: `**推荐草稿**:\n${draftMd}`,
       },
     },
   ];

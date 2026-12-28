@@ -17,6 +17,9 @@ import type {
   ReplyMode,
   RiskLevel,
   TonePreset,
+  WorkItemHealth,
+  WorkItemKind,
+  WorkVisibility,
 } from "@echo-relay/shared";
 
 export const RELATION_LABELS: Record<RelationTag, string> = {
@@ -192,6 +195,7 @@ export const POLICY_HIT_LABELS: Record<PolicyHitCode, string> = {
   UNSUPPORTED_MEDIA_TYPE: "未解析非文本附件",
   AMBIGUOUS_TARGET: "重名联系人目标歧义",
   NEGATIVE_EMOTION_RISK: "负向情绪冲突风险",
+  WORKSPACE_LEAK_RISK: "工作区路径或密钥防泄密熔断",
   GLOBAL_KILL_SWITCH: "全局熔断开关已开启",
   PRESENCE_MODE_HOLD: "当前在线模式暂缓自动回复",
   QUIET_HOURS_HOLD: "处于夜间静默时段，暂缓自动发",
@@ -199,6 +203,50 @@ export const POLICY_HIT_LABELS: Record<PolicyHitCode, string> = {
   LOW_CONFIDENCE: "模型置信度低于自动阈值",
   RATE_LIMIT_EXCEEDED: "触发单联系人频控上限",
   MAX_TURNS_REACHED: "Pi 只读查证达步数上限",
+  STALE_WORK_STATE: "工作大盘快照已陈旧，转人工核对",
+  WORK_BOARD_DEGRADED: "工作大盘数据源不完整，转人工核对",
+  UNVERIFIED_ETA_OR_BLOCKER: "追问排期但无人工锁定 ETA，转人工确认",
+  ON_DEMAND_WORKSPACE_PROBE: "本次使用了受控 Git 浅探，强制人工确认",
+};
+
+export const WORK_KIND_LABELS: Record<WorkItemKind, string> = {
+  product: "产品研发",
+  business: "业务推进",
+  infra: "基础设施",
+  personal: "个人事项",
+};
+
+export const WORK_VISIBILITY_LABELS: Record<WorkVisibility, string> = {
+  private_only: "仅机主可见（不进 IM）",
+  team_internal: "授权同事可见",
+  cross_dept_summary: "跨部门脱敏摘要",
+  external_safe: "对外安全口径",
+};
+
+export const WORK_HEALTH_META: Record<
+  WorkItemHealth,
+  { label: string; dotClass: string; badgeClass: string }
+> = {
+  green: {
+    label: "正常推进",
+    dotClass: "bg-emerald-500",
+    badgeClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
+  },
+  amber: {
+    label: "需关注",
+    dotClass: "bg-amber-500",
+    badgeClass: "bg-amber-50 text-amber-800 border-amber-200",
+  },
+  red: {
+    label: "异常 / 阻塞",
+    dotClass: "bg-rose-500",
+    badgeClass: "bg-rose-50 text-rose-700 border-rose-200",
+  },
+  frozen: {
+    label: "已冻结 / 完结",
+    dotClass: "bg-neutral-400",
+    badgeClass: "bg-neutral-100 text-neutral-600 border-neutral-200",
+  },
 };
 
 export const PLATFORM_LABELS: Record<Platform, string> = {

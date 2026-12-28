@@ -12,6 +12,7 @@ import type {
   ServerSseEvent,
   StyleFeedback,
   SystemSettings,
+  WorkDashboardResponse,
 } from "@echo-relay/shared";
 import { AlertCircle, AlertOctagon, Loader2, X } from "lucide-react";
 import {
@@ -27,6 +28,7 @@ import {
   getLearningSuggestions,
   getMemories,
   getSettings,
+  getWorkDashboard,
   initializeRuntimeApiConfig,
   setKillSwitch,
   subscribeEvents,
@@ -102,6 +104,10 @@ export function EchoRelayApp() {
   const [channels, setChannels] = useState<Channel[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [settings, setSettings] = useState<SystemSettings | null>(null);
+  const [workDashboard, setWorkDashboard] = useState<WorkDashboardResponse | null>(null);
+  const [workDashboardLoading, setWorkDashboardLoading] = useState<boolean>(true);
+  const [workDashboardError, setWorkDashboardError] = useState<string | null>(null);
+  const workDashReqSeqRef = useRef<number>(0);
 
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
   const [simulatorOpen, setSimulatorOpen] = useState<boolean>(false);
@@ -163,6 +169,7 @@ export function EchoRelayApp() {
         channelsRes,
         logsRes,
         settingsRes,
+        workDashRes,
       ] = await Promise.all([
         getActions(),
         getContacts(),
@@ -174,6 +181,12 @@ export function EchoRelayApp() {
         getChannels(),
         getAuditLogs(),
         getSettings(),
+        getWorkDashboard()
+          .then((data) => ({ ok: true as const, data }))
+          .catch((err: unknown) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : "加载工作大盘失败",
+          })),
       ]);
 
       actionsRef.current = actionsRes.actions;
@@ -187,6 +200,14 @@ export function EchoRelayApp() {
       setChannels(channelsRes.channels);
       setAuditLogs(logsRes.logs);
       setSettings(settingsRes.settings);
+      workDashReqSeqRef.current += 1;
+      if (workDashRes.ok) {
+        setWorkDashboard(workDashRes.data);
+        setWorkDashboardError(null);
+      } else {
+        setWorkDashboardError(workDashRes.error);
+      }
+      setWorkDashboardLoading(false);
       setConnectionError(null);
       return actionsRes.actions;
     } catch (err) {
@@ -200,6 +221,24 @@ export function EchoRelayApp() {
     } finally {
       setInitialLoading(false);
       setRefreshing(false);
+    }
+  }, []);
+
+  const refreshWorkDashboard = useCallback(async () => {
+    const seq = ++workDashReqSeqRef.current;
+    setWorkDashboardLoading(true);
+    try {
+      const dash = await getWorkDashboard();
+      if (seq !== workDashReqSeqRef.current) return;
+      setWorkDashboard(dash);
+      setWorkDashboardError(null);
+    } catch (err) {
+      if (seq !== workDashReqSeqRef.current) return;
+      setWorkDashboardError(err instanceof Error ? err.message : "刷新工作大盘失败");
+    } finally {
+      if (seq === workDashReqSeqRef.current) {
+        setWorkDashboardLoading(false);
+      }
     }
   }, []);
 
@@ -531,6 +570,10 @@ export function EchoRelayApp() {
             setSettings(event.payload);
             break;
           }
+          case "work.updated": {
+            void refreshWorkDashboard();
+            break;
+          }
           case "kill_switch.updated": {
             const { enabled, cancelledBufferingCount } = event.payload;
             handleKillSwitchSync(enabled, cancelledBufferingCount);
@@ -549,6 +592,7 @@ export function EchoRelayApp() {
     loadAllData,
     refreshAuditLogs,
     refreshFeedbackAndAudit,
+    refreshWorkDashboard,
     upsertAction,
     upsertChannel,
   ]);
@@ -925,6 +969,8 @@ export function EchoRelayApp() {
                 contacts={contacts}
                 channels={channels}
                 settings={settings}
+                workItems={workDashboard?.items ?? []}
+                onRefreshWorkDashboard={refreshWorkDashboard}
                 l1BufferSeconds={settings?.l1BufferSeconds ?? 8}
                 selectedActionId={selectedActionId}
                 fallbackActionId={filteredActions[0]?.id ?? null}
@@ -967,6 +1013,7 @@ export function EchoRelayApp() {
                       <ContactsView
                         contacts={contacts}
                         channels={channels}
+                        workItems={workDashboard?.items ?? []}
                         onContactUpdated={upsertContact}
                         onDraftCreated={handleDraftCreated}
                         onGoToSettingsChannels={() => {
@@ -983,6 +1030,15 @@ export function EchoRelayApp() {
                         feedback={feedback}
                         suggestions={suggestions}
                         contacts={contacts}
+                        workDashboard={workDashboard}
+                        workDashboardLoading={workDashboardLoading}
+                        workDashboardError={workDashboardError}
+                        onWorkDashboardChanged={(next) => {
+                          setWorkDashboard(next);
+                          setWorkDashboardError(null);
+                          setWorkDashboardLoading(false);
+                        }}
+                        onRefreshWorkDashboard={refreshWorkDashboard}
                         onMemoryCreated={upsertMemory}
                         onMemoryUpdated={upsertMemory}
                         onMemoryDeleted={(memId) =>

@@ -6,7 +6,9 @@ import type {
   PolicyHit,
   RiskLevel,
   SystemSettings,
+  WorkBoardTrustHeader,
 } from "@echo-relay/shared";
+import { detectSensitiveWorkspaceLeak } from "../work/reconciler.js";
 
 export interface PolicyGateContext {
   messages: Message[];
@@ -17,6 +19,8 @@ export interface PolicyGateContext {
   settings: SystemSettings;
   isAmbiguousTarget: boolean;
   recentOutboundCount: number;
+  probedWorkItemIds?: Set<string>;
+  boardTrust?: WorkBoardTrustHeader;
   now?: Date;
 }
 
@@ -45,6 +49,27 @@ const NEGATIVE_EMOTION_REGEX =
 
 const UNPARSED_MEDIA_PLACEHOLDER_REGEX =
   /^\[?(?:图片|语音|文件|附件|卡片|小程序|合并转发|image|voice|file|card)\]?$/i;
+
+const ETA_ASK_OR_PROMISE_REGEX =
+  /(?:什么时候(?:能|可以)?(?:好|完|给|上线|发版|交付|测)|几点(?:能|可以)?(?:好|完|给|上线)|今天(?:能|可以)?(?:好|上线|发版|完)|明天(?:能|可以)?(?:好|上线|发版)|本周(?:能|可以)?(?:好|上线|发版)|给个时间|多久(?:能)?好|排期|截止|\b(?:ddl|deadline|eta)\b)/i;
+
+const DRAFT_DELIVERY_PROMISE_REGEX =
+  /(?:预计.{0,12}(?:上线|发版|交付|完成|搞定|提测|修好|给到|好)|(?:今天|明天|后天|本周|下周|周[一二三四五六日天]|月底|\d+号|\d+点)(?:能|可以|一定|准时|预计|会)?(?:上线|发版|交付|完成|搞定|提测|修好|给到)|排期(?:定在|是|为|到).{0,8}(?:周|月|号|天|今天|明天))/i;
+
+const DRAFT_BLOCKER_CLAIM_REGEX =
+  /(?:卡在|阻塞在|存在阻塞|被.{1,10}拦住|依赖.{1,10}未就绪|被迫延期|暂时延期|\b(?:blocked\s+by|blocker)\b)/i;
+
+const NON_COMMITTAL_ETA_REGEX =
+  /^(?:暂不定|待定|不确定|未定|看情况|视情况|暂未确定|待确认|tbd|unknown|n\/a|-+|无)$/i;
+
+export const WORK_PROGRESS_QUERY_REGEX =
+  /(?:进展|进度|做到哪|做完了吗|修完了吗|改完了吗|上线|发版|联调|提测|验收|卡在哪|阻塞|排期|什么时候好|\b(?:status|progress|eta|deploy|release|blocker)\b)/i;
+
+function isVerifiedOwnerEta(rawEta: string): boolean {
+  const cleaned = rawEta.trim();
+  if (!cleaned) return false;
+  return !NON_COMMITTAL_ETA_REGEX.test(cleaned);
+}
 
 function parseHHMM(hhmm: string): number | null {
   const match = hhmm.trim().match(/^(\d{2}):(\d{2})$/);
@@ -177,6 +202,17 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
     });
   }
 
+  // Phase 6 SEC-602 / P1-05: Shared comprehensive leak detector; NEVER store raw secret substring in matchedText
+  const leakCheck = detectSensitiveWorkspaceLeak(draftText);
+  if (leakCheck.hit) {
+    hits.push({
+      code: "WORKSPACE_LEAK_RISK",
+      severity: "L3",
+      reason: `检测到草稿可能包含受限敏感特征（${leakCheck.category ?? "SENSITIVE"}），已触发 L3 防泄密熔断`,
+      matchedText: `[REDACTED:${leakCheck.category ?? "LEAK"}]`,
+    });
+  }
+
   // ── L2 Guardrails (forces L2 + pending if no L3 hit) ───────────────────────
 
   const now = ctx.now ?? new Date();
@@ -243,6 +279,90 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
       code: "RATE_LIMIT_EXCEEDED",
       severity: "L2",
       reason: `单联系人近 1 小时外发次数已达上限（${ctx.settings.maxSendsPerContactPerHour} 次）`,
+    });
+  }
+
+  // ── Phase 6 Live Work-Progress Guardrails (FR-607, P1-02, P1-03, P1-04, P1-10) ──
+  const workCards = ctx.draft.workProgressCards ?? [];
+  const isWorkProgressQuery = WORK_PROGRESS_QUERY_REGEX.test(text);
+  const usedOnDemandProbe =
+    Boolean(ctx.probedWorkItemIds && ctx.probedWorkItemIds.size > 0) ||
+    workCards.some((c) => c.onDemandProbeUsed || c.sourceCoverage === "shallow_probe");
+
+  if (usedOnDemandProbe) {
+    hits.push({
+      code: "ON_DEMAND_WORKSPACE_PROBE",
+      severity: "L2",
+      reason: "本次回复依赖按需 Git 元数据浅探快照（尚未经全量对账或人工确认），强制转人工确认",
+    });
+  }
+
+  // P1-02: Missing progress evidence fails CLOSED on work progress queries
+  if (isWorkProgressQuery && workCards.length === 0) {
+    hits.push({
+      code: "STALE_WORK_STATE",
+      severity: "L2",
+      reason: "对方询问工作进展，但当前无已授权且命中的工作大盘依据，强制转人工确认防止凭空编造",
+    });
+  } else if (isWorkProgressQuery && workCards.some((c) => c.isStale)) {
+    const oldest = Math.max(...workCards.filter((c) => c.isStale).map((c) => c.ageMinutes));
+    hits.push({
+      code: "STALE_WORK_STATE",
+      severity: "L2",
+      reason: `引用的工作大盘快照已陈旧（约 ${oldest} 分钟前），强制转人工确认防止误报进度`,
+    });
+  }
+
+  // P1-10: Check authoritative full-board trust (unless ALL matched cards are owner-signed external_safe statements)
+  const allExternalOwnerSigned =
+    workCards.length > 0 && workCards.every((c) => c.visibilityApplied === "external_safe");
+  const boardTrustDegraded =
+    !allExternalOwnerSigned &&
+    (Boolean(ctx.boardTrust?.trustDegraded) || workCards.some((c) => c.isBoardDegraded));
+
+  if (isWorkProgressQuery && boardTrustDegraded) {
+    const trustNote = ctx.boardTrust?.reasons?.[0] ?? "上轮对账数据源不完整或存在未收敛高优漂移";
+    hits.push({
+      code: "WORK_BOARD_DEGRADED",
+      severity: "L2",
+      reason: `工作大盘可信度降级（${trustNote}），强制转人工确认`,
+    });
+  }
+
+  // P1-03: Strict project-specific ETA & outgoing delivery/blocker claim verification
+  const asksEta = ETA_ASK_OR_PROMISE_REGEX.test(text);
+  const draftMakesDeliveryPromise =
+    (isWorkProgressQuery || workCards.length > 0) && DRAFT_DELIVERY_PROMISE_REGEX.test(draftText);
+
+  if (asksEta || draftMakesDeliveryPromise) {
+    // Only allow verified ETA when there is an unambiguous single matched project with a concrete non-placeholder ownerEta
+    const eligibleCards = workCards.filter((c) => c.visibilityApplied !== "external_safe");
+    const explicitCards = eligibleCards.filter((c) => c.explicitMatch);
+    const targetCards = explicitCards.length > 0 ? explicitCards : eligibleCards;
+    const hasUnambiguousVerifiedEta =
+      targetCards.length === 1 && isVerifiedOwnerEta(targetCards[0].ownerEta);
+
+    if (!hasUnambiguousVerifiedEta) {
+      hits.push({
+        code: "UNVERIFIED_ETA_OR_BLOCKER",
+        severity: "L2",
+        reason:
+          "涉及具体上线/交付排期承诺，但未匹配到唯一项目的机主锁定有效 ETA（含「暂不定」或跨项目歧义），强制转人工确认",
+      });
+    }
+  }
+
+  // Check unsupported blocker claims in outbound draft
+  if (
+    (isWorkProgressQuery || workCards.length > 0) &&
+    DRAFT_BLOCKER_CLAIM_REGEX.test(draftText) &&
+    !workCards.some((c) => c.blockers.length > 0) &&
+    !hits.some((h) => h.code === "UNVERIFIED_ETA_OR_BLOCKER")
+  ) {
+    hits.push({
+      code: "UNVERIFIED_ETA_OR_BLOCKER",
+      severity: "L2",
+      reason: "草稿声称存在阻塞或延期，但引用的工作大盘项目未登记该阻塞项，强制转人工确认",
     });
   }
 

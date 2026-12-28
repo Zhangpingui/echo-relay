@@ -65,6 +65,11 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   desktopNotifyL1: true,
   desktopNotifySound: false,
   desktopSuppressInFocus: true,
+  workScanEnabled: true,
+  workScanIntervalMinutes: 60,
+  workSoftTtlMinutes: 90,
+  workHardTtlMinutes: 720,
+  workShallowProbeEnabled: true,
 };
 
 export function openDatabase(dbPath: string = ":memory:"): DatabaseSync {
@@ -256,7 +261,131 @@ export function initializeSchema(db: DatabaseSync): void {
       ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_learning_suggestions_status
       ON learning_suggestions(status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS work_items (
+      id                   TEXT PRIMARY KEY,
+      slug                 TEXT NOT NULL UNIQUE,
+      name                 TEXT NOT NULL,
+      kind                 TEXT NOT NULL DEFAULT 'product',
+      stage                TEXT NOT NULL DEFAULT '在建',
+      health               TEXT NOT NULL DEFAULT 'green',
+      privacy_domain       TEXT NOT NULL DEFAULT 'work',
+      visibility           TEXT NOT NULL DEFAULT 'team_internal',
+      workspace_roots_json TEXT NOT NULL DEFAULT '[]',
+      aliases_json         TEXT NOT NULL DEFAULT '[]',
+      owner_statement      TEXT NOT NULL DEFAULT '',
+      owner_eta            TEXT NOT NULL DEFAULT '',
+      next_step            TEXT NOT NULL DEFAULT '',
+      blockers_json        TEXT NOT NULL DEFAULT '[]',
+      active               INTEGER NOT NULL DEFAULT 1,
+      created_at           TEXT NOT NULL,
+      updated_at           TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS work_progress_snapshots (
+      id                 TEXT PRIMARY KEY,
+      work_item_id       TEXT NOT NULL REFERENCES work_items(id) ON DELETE CASCADE,
+      version            INTEGER NOT NULL,
+      supersedes_id      TEXT REFERENCES work_progress_snapshots(id) ON DELETE SET NULL,
+      is_current         INTEGER NOT NULL DEFAULT 1,
+      source_coverage    TEXT NOT NULL DEFAULT 'full_reconcile',
+      fingerprint        TEXT NOT NULL DEFAULT '',
+      auto_summary       TEXT NOT NULL DEFAULT '',
+      external_summary   TEXT NOT NULL DEFAULT '',
+      health             TEXT NOT NULL DEFAULT 'green',
+      blockers_json      TEXT NOT NULL DEFAULT '[]',
+      evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+      sources_ok         INTEGER NOT NULL DEFAULT 0,
+      sources_total      INTEGER NOT NULL DEFAULT 0,
+      confidence         REAL NOT NULL DEFAULT 0.85,
+      observed_at        TEXT NOT NULL,
+      last_verified_at   TEXT,
+      created_at         TEXT NOT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_work_snapshots_current
+      ON work_progress_snapshots(work_item_id) WHERE is_current = 1;
+    CREATE INDEX IF NOT EXISTS idx_work_snapshots_item_ver
+      ON work_progress_snapshots(work_item_id, version DESC);
+
+    CREATE TABLE IF NOT EXISTS work_drifts (
+      id            TEXT PRIMARY KEY,
+      work_item_id  TEXT REFERENCES work_items(id) ON DELETE CASCADE,
+      drift_type    TEXT NOT NULL,
+      severity      TEXT NOT NULL DEFAULT 'normal',
+      title         TEXT NOT NULL,
+      detail        TEXT NOT NULL DEFAULT '',
+      status        TEXT NOT NULL DEFAULT 'open',
+      fingerprint   TEXT NOT NULL UNIQUE,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at  TEXT NOT NULL,
+      resolved_at   TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_work_drifts_status
+      ON work_drifts(status, severity, last_seen_at DESC);
+
+    CREATE TABLE IF NOT EXISTS work_reconcile_runs (
+      id                  TEXT PRIMARY KEY,
+      scope               TEXT NOT NULL DEFAULT 'full',
+      target_work_item_id TEXT,
+      started_at          TEXT NOT NULL,
+      finished_at         TEXT NOT NULL,
+      ok                  INTEGER NOT NULL DEFAULT 1,
+      sources_total       INTEGER NOT NULL DEFAULT 0,
+      sources_ok          INTEGER NOT NULL DEFAULT 0,
+      sources_json        TEXT NOT NULL DEFAULT '[]',
+      scanned_items       INTEGER NOT NULL DEFAULT 0,
+      changed_items       INTEGER NOT NULL DEFAULT 0,
+      drifts_open         INTEGER NOT NULL DEFAULT 0,
+      error               TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_work_reconcile_runs_started
+      ON work_reconcile_runs(started_at DESC);
   `);
+
+  // Safe transactional additive migrations for existing SQLite databases (P2-02)
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const ensureColumn = (table: string, col: string, ddl: string): void => {
+      const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        db.exec(`ALTER TABLE ${table} ADD COLUMN ${ddl};`);
+      }
+    };
+
+    ensureColumn(
+      "contacts",
+      "allowed_project_ids_json",
+      "allowed_project_ids_json TEXT NOT NULL DEFAULT '[]'",
+    );
+    ensureColumn(
+      "style_feedback",
+      "work_item_ids_json",
+      "work_item_ids_json TEXT NOT NULL DEFAULT '[]'",
+    );
+    ensureColumn(
+      "work_progress_snapshots",
+      "last_verified_at",
+      "last_verified_at TEXT",
+    );
+    ensureColumn(
+      "work_reconcile_runs",
+      "scope",
+      "scope TEXT NOT NULL DEFAULT 'full'",
+    );
+    ensureColumn(
+      "work_reconcile_runs",
+      "target_work_item_id",
+      "target_work_item_id TEXT",
+    );
+
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 export function ensureBaseFixtures(db: DatabaseSync): void {
@@ -405,6 +534,11 @@ export function ensureBaseFixtures(db: DatabaseSync): void {
     ["desktop_notify_l1", DEFAULT_SYSTEM_SETTINGS.desktopNotifyL1],
     ["desktop_notify_sound", DEFAULT_SYSTEM_SETTINGS.desktopNotifySound],
     ["desktop_suppress_in_focus", DEFAULT_SYSTEM_SETTINGS.desktopSuppressInFocus],
+    ["work_scan_enabled", DEFAULT_SYSTEM_SETTINGS.workScanEnabled],
+    ["work_scan_interval_minutes", DEFAULT_SYSTEM_SETTINGS.workScanIntervalMinutes],
+    ["work_soft_ttl_minutes", DEFAULT_SYSTEM_SETTINGS.workSoftTtlMinutes],
+    ["work_hard_ttl_minutes", DEFAULT_SYSTEM_SETTINGS.workHardTtlMinutes],
+    ["work_shallow_probe_enabled", DEFAULT_SYSTEM_SETTINGS.workShallowProbeEnabled],
   ];
 
   for (const [key, val] of defaults) {

@@ -91,6 +91,7 @@ export const PolicyHitCodeSchema = z.enum([
   "UNSUPPORTED_MEDIA_TYPE",
   "AMBIGUOUS_TARGET",
   "NEGATIVE_EMOTION_RISK",
+  "WORKSPACE_LEAK_RISK",
   "GLOBAL_KILL_SWITCH",
   "PRESENCE_MODE_HOLD",
   "QUIET_HOURS_HOLD",
@@ -98,8 +99,49 @@ export const PolicyHitCodeSchema = z.enum([
   "LOW_CONFIDENCE",
   "RATE_LIMIT_EXCEEDED",
   "MAX_TURNS_REACHED",
+  "STALE_WORK_STATE",
+  "WORK_BOARD_DEGRADED",
+  "UNVERIFIED_ETA_OR_BLOCKER",
+  "ON_DEMAND_WORKSPACE_PROBE",
 ]);
 export type PolicyHitCode = z.infer<typeof PolicyHitCodeSchema>;
+
+// ── Phase 6: Live Work-Progress Memory & Core Work Dashboard Enums ─────────────
+
+export const WorkItemKindSchema = z.enum(["product", "business", "infra", "personal"]);
+export type WorkItemKind = z.infer<typeof WorkItemKindSchema>;
+
+export const WORK_ITEM_STAGES_BY_KIND: Record<WorkItemKind, readonly string[]> = {
+  product: ["构思", "在建", "试运行", "生产中", "维护", "冻结", "废弃"],
+  business: ["想法", "初聊", "报价中", "已报价", "商务谈判", "已签约", "交付中", "验收中", "已完成", "暂停", "丢单"],
+  infra: ["规划", "搭建", "试运行", "生产中", "维护", "退役"],
+  personal: ["进行中", "等待", "完成", "搁置"],
+};
+
+export const WorkItemHealthSchema = z.enum(["green", "amber", "red", "frozen"]);
+export type WorkItemHealth = z.infer<typeof WorkItemHealthSchema>;
+
+export const WorkVisibilitySchema = z.enum([
+  "private_only",
+  "team_internal",
+  "cross_dept_summary",
+  "external_safe",
+]);
+export type WorkVisibility = z.infer<typeof WorkVisibilitySchema>;
+
+export const WorkSourceCoverageSchema = z.enum([
+  "full_reconcile",
+  "shallow_probe",
+  "manual_owner",
+  "external_snapshot",
+]);
+export type WorkSourceCoverage = z.infer<typeof WorkSourceCoverageSchema>;
+
+export const WorkDriftSeveritySchema = z.enum(["critical", "high", "normal", "low"]);
+export type WorkDriftSeverity = z.infer<typeof WorkDriftSeveritySchema>;
+
+export const WorkDriftStatusSchema = z.enum(["open", "acked", "resolved"]);
+export type WorkDriftStatus = z.infer<typeof WorkDriftStatusSchema>;
 
 export const PresenceModeSchema = z.enum(["active", "away", "focus"]);
 export type PresenceMode = z.infer<typeof PresenceModeSchema>;
@@ -138,7 +180,7 @@ export const PolicyHitSchema = z.object({
 export type PolicyHit = z.infer<typeof PolicyHitSchema>;
 
 export const CitationSchema = z.object({
-  sourceType: z.enum(["message", "memory", "style_feedback"]),
+  sourceType: z.enum(["message", "memory", "style_feedback", "work_progress"]),
   sourceId: z.string(),
   title: z.string(),
   excerpt: z.string(),
@@ -206,6 +248,7 @@ export const ContactSchema = z.object({
   tonePreset: TonePresetSchema,
   customInstructions: z.string(),
   autoWhitelist: z.boolean(),
+  allowedProjectIds: z.array(z.string()).default([]),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -280,6 +323,7 @@ export const StyleFeedbackSchema = z.object({
   polishTag: z.string(),
   userInstruction: z.string(),
   editDistanceRatio: z.number().min(0).max(1),
+  workItemIds: z.array(z.string()).default([]),
   createdAt: z.string(),
 });
 export type StyleFeedback = z.infer<typeof StyleFeedbackSchema>;
@@ -325,6 +369,16 @@ export const DesktopPrivacyModeSchema = z.enum([
 ]);
 export type DesktopPrivacyMode = z.infer<typeof DesktopPrivacyModeSchema>;
 
+export const WORK_SCAN_INTERVAL_MIN = 5;
+export const WORK_SCAN_INTERVAL_MAX = 1440;
+export const WORK_SCAN_INTERVAL_DEFAULT = 60;
+export const WORK_SOFT_TTL_MIN = 5;
+export const WORK_SOFT_TTL_MAX = 1440;
+export const WORK_SOFT_TTL_DEFAULT = 90;
+export const WORK_HARD_TTL_MIN = 30;
+export const WORK_HARD_TTL_MAX = 10080;
+export const WORK_HARD_TTL_DEFAULT = 720;
+
 export const SystemSettingsSchema = z.object({
   globalKillSwitch: z.boolean(),
   debounceMs: z.number().int().min(0).max(60000),
@@ -353,8 +407,223 @@ export const SystemSettingsSchema = z.object({
   desktopNotifyL1: z.boolean().default(true),
   desktopNotifySound: z.boolean().default(false),
   desktopSuppressInFocus: z.boolean().default(true),
+  workScanEnabled: z.boolean().default(true),
+  workScanIntervalMinutes: z
+    .number()
+    .int()
+    .min(WORK_SCAN_INTERVAL_MIN)
+    .max(WORK_SCAN_INTERVAL_MAX)
+    .default(WORK_SCAN_INTERVAL_DEFAULT),
+  workSoftTtlMinutes: z
+    .number()
+    .int()
+    .min(WORK_SOFT_TTL_MIN)
+    .max(WORK_SOFT_TTL_MAX)
+    .default(WORK_SOFT_TTL_DEFAULT),
+  workHardTtlMinutes: z
+    .number()
+    .int()
+    .min(WORK_HARD_TTL_MIN)
+    .max(WORK_HARD_TTL_MAX)
+    .default(WORK_HARD_TTL_DEFAULT),
+  workShallowProbeEnabled: z.boolean().default(true),
 });
 export type SystemSettings = z.infer<typeof SystemSettingsSchema>;
+
+// ── Phase 6: Work-Progress Entities & Request Schemas ──────────────────────────
+
+export const WorkEvidenceRefSchema = z.object({
+  source: z.enum(["git", "doc", "im", "owner", "external"]),
+  refId: z.string(),
+  label: z.string(),
+  timestamp: z.string().optional(),
+});
+export type WorkEvidenceRef = z.infer<typeof WorkEvidenceRefSchema>;
+
+export const WorkProgressSnapshotSchema = z.object({
+  id: z.string(),
+  workItemId: z.string(),
+  version: z.number().int().min(1),
+  supersedesId: z.string().nullable(),
+  isCurrent: z.boolean(),
+  sourceCoverage: WorkSourceCoverageSchema,
+  fingerprint: z.string(),
+  autoSummary: z.string(),
+  externalSummary: z.string(),
+  health: WorkItemHealthSchema,
+  blockers: z.array(z.string()),
+  evidenceRefs: z.array(WorkEvidenceRefSchema),
+  sourcesOk: z.number().int().min(0),
+  sourcesTotal: z.number().int().min(0),
+  confidence: z.number().min(0).max(1),
+  observedAt: z.string(),
+  lastVerifiedAt: z.string().optional(),
+  createdAt: z.string(),
+});
+export type WorkProgressSnapshot = z.infer<typeof WorkProgressSnapshotSchema>;
+
+export const WorkItemSchema = z.object({
+  id: z.string(),
+  slug: z.string(),
+  name: z.string(),
+  kind: WorkItemKindSchema,
+  stage: z.string(),
+  health: WorkItemHealthSchema,
+  privacyDomain: PrivacyDomainSchema,
+  visibility: WorkVisibilitySchema,
+  workspaceRoots: z.array(z.string()),
+  aliases: z.array(z.string()),
+  ownerStatement: z.string(),
+  ownerEta: z.string(),
+  nextStep: z.string(),
+  blockers: z.array(z.string()),
+  active: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  currentSnapshot: WorkProgressSnapshotSchema.nullable().optional(),
+});
+export type WorkItem = z.infer<typeof WorkItemSchema>;
+
+export const WorkDriftSchema = z.object({
+  id: z.string(),
+  workItemId: z.string().nullable(),
+  driftType: z.string(),
+  severity: WorkDriftSeveritySchema,
+  title: z.string(),
+  detail: z.string(),
+  status: WorkDriftStatusSchema,
+  fingerprint: z.string(),
+  firstSeenAt: z.string(),
+  lastSeenAt: z.string(),
+  resolvedAt: z.string().nullable(),
+});
+export type WorkDrift = z.infer<typeof WorkDriftSchema>;
+
+export const WorkSourceCheckSchema = z.object({
+  name: z.string(),
+  reachable: z.boolean(),
+  itemCount: z.number().int().min(0),
+  error: z.string().nullable().optional(),
+});
+export type WorkSourceCheck = z.infer<typeof WorkSourceCheckSchema>;
+
+export const WorkReconcileRunSchema = z.object({
+  id: z.string(),
+  scope: z.enum(["full", "single"]).default("full"),
+  targetWorkItemId: z.string().nullable().default(null),
+  startedAt: z.string(),
+  finishedAt: z.string(),
+  ok: z.boolean(),
+  sourcesTotal: z.number().int().min(0),
+  sourcesOk: z.number().int().min(0),
+  sources: z.array(WorkSourceCheckSchema),
+  scannedItems: z.number().int().min(0),
+  changedItems: z.number().int().min(0),
+  driftsOpen: z.number().int().min(0),
+  error: z.string().nullable(),
+});
+export type WorkReconcileRun = z.infer<typeof WorkReconcileRunSchema>;
+
+export const WorkBoardTrustHeaderSchema = z.object({
+  trustDegraded: z.boolean(),
+  reasons: z.array(z.string()),
+  sourcesOk: z.number().int().min(0),
+  sourcesTotal: z.number().int().min(0),
+  lastReconcileAt: z.string().nullable(),
+  ageMinutes: z.number().int().nullable(),
+  openDriftsCount: z.number().int().min(0),
+});
+export type WorkBoardTrustHeader = z.infer<typeof WorkBoardTrustHeaderSchema>;
+
+export const ExternalWorkSnapshotItemSchema = z.object({
+  name: z.string(),
+  kind: z.string().optional(),
+  stage: z.string().optional(),
+  health: WorkItemHealthSchema.optional(),
+  summary: z.string(),
+  observedAt: z.string().optional(),
+});
+export type ExternalWorkSnapshotItem = z.infer<typeof ExternalWorkSnapshotItemSchema>;
+
+export const ExternalWorkSnapshotsPayloadSchema = z.object({
+  enabled: z.boolean(),
+  reachable: z.boolean(),
+  items: z.array(ExternalWorkSnapshotItemSchema),
+  error: z.string().nullable(),
+});
+export type ExternalWorkSnapshotsPayload = z.infer<typeof ExternalWorkSnapshotsPayloadSchema>;
+
+export const WorkDashboardResponseSchema = z.object({
+  trust: WorkBoardTrustHeaderSchema,
+  items: z.array(WorkItemSchema),
+  drifts: z.array(WorkDriftSchema),
+  lastRun: WorkReconcileRunSchema.nullable(),
+  externalSnapshots: ExternalWorkSnapshotsPayloadSchema.optional(),
+});
+export type WorkDashboardResponse = z.infer<typeof WorkDashboardResponseSchema>;
+
+/**
+ * ACL-filtered, prompt-safe progress projection passed into Pi Agent / Drafter.
+ */
+export const WorkProgressCardForPromptSchema = z.object({
+  workItemId: z.string(),
+  snapshotId: z.string().nullable(),
+  name: z.string(),
+  kind: WorkItemKindSchema,
+  stage: z.string(),
+  health: WorkItemHealthSchema,
+  visibilityApplied: WorkVisibilitySchema,
+  summary: z.string(),
+  ownerStatement: z.string(),
+  ownerEta: z.string(),
+  nextStep: z.string(),
+  blockers: z.array(z.string()),
+  evidenceRefs: z.array(WorkEvidenceRefSchema),
+  sourceCoverage: WorkSourceCoverageSchema,
+  observedAt: z.string(),
+  ageMinutes: z.number().int().min(0),
+  isStale: z.boolean(),
+  isBoardDegraded: z.boolean(),
+  onDemandProbeUsed: z.boolean(),
+  explicitMatch: z.boolean().default(false),
+});
+export type WorkProgressCardForPrompt = z.infer<typeof WorkProgressCardForPromptSchema>;
+
+export const CreateWorkItemRequestSchema = z.object({
+  name: z.string().min(1).max(120),
+  slug: z.string().min(1).max(80).optional(),
+  kind: WorkItemKindSchema.default("product"),
+  stage: z.string().min(1).max(40).optional(),
+  privacyDomain: PrivacyDomainSchema.default("work"),
+  visibility: WorkVisibilitySchema.default("team_internal"),
+  workspaceRoots: z.array(z.string().min(1)).default([]),
+  aliases: z.array(z.string().min(1)).default([]),
+  ownerStatement: z.string().max(1000).default(""),
+  ownerEta: z.string().max(120).default(""),
+  nextStep: z.string().max(400).default(""),
+  blockers: z.array(z.string().max(240)).default([]),
+  active: z.boolean().default(true),
+});
+export type CreateWorkItemRequest = z.infer<typeof CreateWorkItemRequestSchema>;
+
+export const UpdateWorkItemRequestSchema = CreateWorkItemRequestSchema.partial().extend({
+  health: WorkItemHealthSchema.optional(),
+  expectedUpdatedAt: z.string().optional(),
+});
+export type UpdateWorkItemRequest = z.infer<typeof UpdateWorkItemRequestSchema>;
+
+export const ReconcileWorkRequestSchema = z.object({
+  workItemId: z.string().min(1).optional(),
+  force: z.boolean().default(false),
+});
+export type ReconcileWorkRequest = z.infer<typeof ReconcileWorkRequestSchema>;
+
+export const PromoteWorkStatementRequestSchema = z.object({
+  statement: z.string().min(1).max(1000),
+  ownerEta: z.string().max(120).optional(),
+  actionId: z.string().min(1).optional(),
+});
+export type PromoteWorkStatementRequest = z.infer<typeof PromoteWorkStatementRequestSchema>;
 
 /**
  * Deterministically attaches the configured AI-assistant disclosure prefix/suffix
@@ -559,6 +828,7 @@ export const UpdateContactRequestSchema = z.object({
   tonePreset: TonePresetSchema.optional(),
   customInstructions: z.string().optional(),
   autoWhitelist: z.boolean().optional(),
+  allowedProjectIds: z.array(z.string()).optional(),
 });
 export type UpdateContactRequest = z.infer<typeof UpdateContactRequestSchema>;
 
@@ -602,6 +872,7 @@ export type ServerSseEvent =
   | { type: "message.created"; payload: Message }
   | { type: "channel.updated"; payload: Channel }
   | { type: "settings.updated"; payload: SystemSettings }
+  | { type: "work.updated"; payload: { workItemId?: string; reason: string; ts: string } }
   | { type: "kill_switch.updated"; payload: { enabled: boolean; cancelledBufferingCount: number } }
   | { type: "heartbeat"; payload: { ts: string } };
 
@@ -712,6 +983,7 @@ export const READONLY_AGENT_TOOL_NAMES = [
   "get_contact_profile",
   "search_memories",
   "search_style_feedback",
+  "query_work_dashboard",
 ] as const;
 
 export type ReadonlyAgentToolName = (typeof READONLY_AGENT_TOOL_NAMES)[number];

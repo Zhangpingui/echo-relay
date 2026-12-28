@@ -10,6 +10,7 @@ import type {
   ReplyMode,
   TonePreset,
   UpdateContactRequest,
+  WorkItem,
 } from "@echo-relay/shared";
 import {
   AlertTriangle,
@@ -34,6 +35,7 @@ import {
 interface ContactsViewProps {
   contacts: Contact[];
   channels: Channel[];
+  workItems?: WorkItem[];
   onContactUpdated: (updated: Contact) => void;
   onDraftCreated?: (action: PendingAction) => void;
   onGoToSettingsChannels?: () => void;
@@ -47,6 +49,7 @@ interface ContactDraftFields {
   tonePreset: TonePreset;
   disambiguationHint: string;
   customInstructions: string;
+  allowedProjectIds: string[];
 }
 
 type ChatTypeFilter = "all" | "direct" | "group";
@@ -133,6 +136,7 @@ function extractDraft(contact: Contact): ContactDraftFields {
     tonePreset: contact.tonePreset,
     disambiguationHint: contact.disambiguationHint,
     customInstructions: contact.customInstructions,
+    allowedProjectIds: [...(contact.allowedProjectIds ?? [])],
   };
 }
 
@@ -141,13 +145,16 @@ function isRowDirty(
   draft: ContactDraftFields | undefined,
 ): boolean {
   if (!draft) return false;
+  const origAllowed = [...(contact.allowedProjectIds ?? [])].sort().join(",");
+  const nextAllowed = [...draft.allowedProjectIds].sort().join(",");
   return (
     draft.relationTag !== contact.relationTag ||
     draft.replyMode !== contact.replyMode ||
     draft.autoWhitelist !== contact.autoWhitelist ||
     draft.tonePreset !== contact.tonePreset ||
     draft.disambiguationHint !== contact.disambiguationHint ||
-    draft.customInstructions !== contact.customInstructions
+    draft.customInstructions !== contact.customInstructions ||
+    nextAllowed !== origAllowed
   );
 }
 
@@ -164,6 +171,7 @@ function formatChannelSource(channel: Channel | undefined): string {
 export function ContactsView({
   contacts,
   channels,
+  workItems = [],
   onContactUpdated,
   onDraftCreated,
   onGoToSettingsChannels,
@@ -375,6 +383,7 @@ export function ContactsView({
       tonePreset: draft.tonePreset,
       disambiguationHint: draft.disambiguationHint,
       customInstructions: draft.customInstructions,
+      allowedProjectIds: draft.allowedProjectIds,
     };
     setSavingId(contact.id);
     try {
@@ -860,6 +869,61 @@ export function ContactsView({
                               允许白名单 L1 缓冲自动回复（需配合「自动托管」模式）
                             </span>
                           </label>
+
+                          {workItems.length > 0 && (() => {
+                            const contactChannel = channels.find((ch) => ch.id === contact.channelId);
+                            const domainItems = workItems.filter(
+                              (w) =>
+                                w.active &&
+                                w.visibility !== "private_only" &&
+                                (!contactChannel || w.privacyDomain === contactChannel.privacyDomain),
+                            );
+                            const canBindInternal =
+                              contact.chatType === "direct" &&
+                              (draft.relationTag === "colleague" || draft.relationTag === "boss");
+                            return (
+                              <div className="space-y-1.5 pt-1">
+                                <div className="text-[12px] text-neutral-500">
+                                  授权查看的工作大盘项目（仅限同隐私域的直聊同事/上级）
+                                </div>
+                                {!canBindInternal ? (
+                                  <div className="text-[11.5px] text-neutral-400">
+                                    群聊、外部客户、朋友或未分类联系人默认仅允许读取已签发的「对外安全口径」，不开放内部项目授权。
+                                  </div>
+                                ) : domainItems.length === 0 ? (
+                                  <div className="text-[11.5px] text-neutral-400">
+                                    当前隐私域暂无可授权的非私密项目。
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap gap-1.5">
+                                    {domainItems.map((w) => {
+                                      const checked = draft.allowedProjectIds.includes(w.id);
+                                      return (
+                                        <button
+                                          key={w.id}
+                                          type="button"
+                                          onClick={() => {
+                                            const next = checked
+                                              ? draft.allowedProjectIds.filter((id) => id !== w.id)
+                                              : [...draft.allowedProjectIds, w.id];
+                                            patchRowDraft(contact, { allowedProjectIds: next });
+                                          }}
+                                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] transition ${
+                                            checked
+                                              ? "border-neutral-900 bg-neutral-900 text-white"
+                                              : "border-black/[0.08] bg-neutral-50 text-neutral-600 hover:bg-neutral-100"
+                                          }`}
+                                        >
+                                          {checked && <Check className="h-3 w-3" />}
+                                          <span>{w.name}</span>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>

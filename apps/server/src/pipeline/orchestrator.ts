@@ -28,7 +28,12 @@ import type { EchoRelayRepository } from "../db/repository.js";
 import { DebounceAggregator, type DebouncedBatch } from "./debounce.js";
 import { computeEditDistanceRatio } from "./diff.js";
 import type { EventBus } from "./event-bus.js";
-import { evaluatePolicyGate, isWithinQuietHours } from "./policy-gate.js";
+import { evaluatePolicyGate, isWithinQuietHours, WORK_PROGRESS_QUERY_REGEX } from "./policy-gate.js";
+import {
+  detectSensitiveWorkspaceLeak,
+  probeAuthorizedStaleProjectsShallow,
+  reconcileWorkDashboard,
+} from "../work/reconciler.js";
 
 const TERMINAL_ACTION_STATUSES = new Set<ActionStatus>([
   "approved",
@@ -178,9 +183,14 @@ export class EchoRelayOrchestrator {
   private readonly awaitedBatchIds = new Set<string>();
   private readonly lastBatchAction = new Map<string, PendingAction>();
   private readonly dispatchingActionIds = new Set<string>();
+  private readonly refreshingActionIds = new Set<string>();
   private readonly contactInboundEpoch = new Map<string, number>();
   private readonly batchCaptureEpoch = new Map<string, number>();
   private readonly contactBatchChains = new Map<string, Promise<void>>();
+  private workScanTimer: ReturnType<typeof setInterval> | null = null;
+  private workScanInFlight = false;
+  private activeWorkScanPromise: Promise<void> | null = null;
+  private closing = false;
   private readonly drafter: (input: DraftReplyInput) => Promise<DraftReplyOutput>;
   private readonly polisher: (input: PolishDraftInput) => Promise<PolishDraftOutput>;
   private readonly nowProvider: () => Date;
@@ -753,6 +763,36 @@ export class EchoRelayOrchestrator {
       })
       .join("\n");
 
+    // Phase 6 (Option 2): Controlled <=1.5s git-metadata-only shallow probe ONLY for
+    // registered, contact-authorized stale/missing projects. Never touches file contents or .env!
+    const nowBeforeDraft = this.nowProvider();
+    let probedWorkItemIds = new Set<string>();
+    try {
+      const probeRes = await probeAuthorizedStaleProjectsShallow(this.repo, {
+        contact,
+        channel,
+        combinedText,
+        now: nowBeforeDraft,
+      });
+      probedWorkItemIds = probeRes.probedWorkItemIds;
+      if (probedWorkItemIds.size > 0) {
+        this.repo.createAuditLog({
+          eventType: "work_shallow_probe",
+          channelId: channel.id,
+          detail: {
+            contactId: contact.id,
+            probedWorkItemIds: Array.from(probedWorkItemIds),
+          },
+        });
+        this.eventBus.emit({
+          type: "work.updated",
+          payload: { reason: "shallow_probe", ts: nowBeforeDraft.toISOString() },
+        });
+      }
+    } catch {
+      // Shallow probe failure must never block normal reply drafting
+    }
+
     const draft = await this.drafter({
       channel,
       contact,
@@ -761,6 +801,7 @@ export class EchoRelayOrchestrator {
       profile,
       dataProvider: this.repo,
       maxTurns: MAX_AGENT_TURNS,
+      probedWorkItemIds,
       testOptions,
     });
 
@@ -776,6 +817,7 @@ export class EchoRelayOrchestrator {
     const recentOutboundCount = this.repo.countRecentOutbound(contact.id, 60 * 60 * 1000);
 
     const now = this.nowProvider();
+    const boardTrust = this.repo.buildWorkBoardTrustHeader(now);
     const decision = evaluatePolicyGate({
       messages,
       combinedText,
@@ -785,6 +827,8 @@ export class EchoRelayOrchestrator {
       settings,
       isAmbiguousTarget,
       recentOutboundCount,
+      probedWorkItemIds,
+      boardTrust,
       now,
     });
 
@@ -868,6 +912,7 @@ export class EchoRelayOrchestrator {
 
   private scheduleBufferTimer(actionId: string, delayMs: number): void {
     this.clearBufferTimer(actionId);
+    if (this.closing) return;
     const timer = setTimeout(() => {
       void this.autoSendBufferedAction(actionId);
     }, Math.max(0, delayMs));
@@ -1003,6 +1048,117 @@ export class EchoRelayOrchestrator {
         this.eventBus.emit({ type: "action.updated", payload: blocked });
       }
       return;
+    }
+
+    // P0-07: Revalidate outgoing draft leak safety & work-progress ACL/freshness/trust right before dispatch!
+    const leakPrecheck = detectSensitiveWorkspaceLeak(action.selectedDraft);
+    if (leakPrecheck.hit) {
+      const blocked = this.repo.updatePendingAction(action.id, {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: "L3",
+        policyHits: [
+          ...action.policyHits,
+          {
+            code: "WORKSPACE_LEAK_RISK",
+            severity: "L3",
+            reason: `发送前校验发现草稿包含受限敏感特征（${leakPrecheck.category ?? "SENSITIVE"}），已触发 L3 拦截`,
+            matchedText: `[REDACTED:${leakPrecheck.category ?? "LEAK"}]`,
+          },
+        ],
+        uncertaintyReason: "自动发送前防泄密复检命中，已降级拦截",
+      });
+      this.repo.createAuditLog({
+        eventType: "policy_block",
+        channelId: channel.id,
+        actionId: action.id,
+        detail: { code: "WORKSPACE_LEAK_RISK", stage: "auto_send_precheck" },
+      });
+      if (blocked) {
+        this.eventBus.emit({ type: "action.updated", payload: blocked });
+      }
+      return;
+    }
+
+    const workCitations = action.citations.filter((c) => c.sourceType === "work_progress");
+    if (workCitations.length > 0 || WORK_PROGRESS_QUERY_REGEX.test(action.triggerSummary)) {
+      const nowPrecheck = this.nowProvider();
+      const boardTrustPrecheck = this.repo.buildWorkBoardTrustHeader(nowPrecheck);
+      let workBlockCode: "STALE_WORK_STATE" | "WORK_BOARD_DEGRADED" | "ON_DEMAND_WORKSPACE_PROBE" | null = null;
+      let workBlockReason = "";
+
+      if (workCitations.length === 0) {
+        workBlockCode = "STALE_WORK_STATE";
+        workBlockReason = "发送前复检缺少有效工作大盘依据，已取消自动发并转为人工确认";
+      } else {
+        let allExternalSafe = true;
+        for (const cit of workCitations) {
+          const item = this.repo.getWorkItemById(cit.sourceId);
+          if (!item) {
+            workBlockCode = "STALE_WORK_STATE";
+            workBlockReason = "发送前复检发现引用的工作项目已删除或失效，已降级为人工确认";
+            break;
+          }
+          const access = this.repo.evaluateContactProjectAccess(contact, channel, item);
+          if (!access) {
+            workBlockCode = "WORK_BOARD_DEGRADED";
+            workBlockReason = `发送前复检发现项目「${item.name}」可见权限已收紧或取消授权，已阻断自动发`;
+            break;
+          }
+          if (access !== "external_safe") {
+            allExternalSafe = false;
+            const snap = item.currentSnapshot ?? null;
+            if (!snap) {
+              workBlockCode = "STALE_WORK_STATE";
+              workBlockReason = `发送前复检发现项目「${item.name}」快照已失效，已阻断自动发`;
+              break;
+            }
+            if (snap.sourceCoverage === "shallow_probe") {
+              workBlockCode = "ON_DEMAND_WORKSPACE_PROBE";
+              workBlockReason = `项目「${item.name}」快照来源为按需浅探，禁止自动直发`;
+              break;
+            }
+            const verifiedTs = snap.lastVerifiedAt ?? snap.observedAt;
+            const ageMin = (nowPrecheck.getTime() - Date.parse(verifiedTs)) / 60_000;
+            if (!Number.isFinite(ageMin) || ageMin > settings.workSoftTtlMinutes) {
+              workBlockCode = "STALE_WORK_STATE";
+              workBlockReason = `发送前复检发现项目「${item.name}」快照已过期，已阻断自动发`;
+              break;
+            }
+          }
+        }
+        if (!workBlockCode && !allExternalSafe && boardTrustPrecheck.trustDegraded) {
+          workBlockCode = "WORK_BOARD_DEGRADED";
+          workBlockReason = "发送前复检发现工作大盘可信度降级，已阻断自动发";
+        }
+      }
+
+      if (workBlockCode) {
+        const downgraded = this.repo.updatePendingAction(action.id, {
+          status: "pending",
+          bufferSendAt: null,
+          riskLevel: "L2",
+          policyHits: [
+            ...action.policyHits,
+            {
+              code: workBlockCode,
+              severity: "L2",
+              reason: workBlockReason,
+            },
+          ],
+          uncertaintyReason: workBlockReason,
+        });
+        this.repo.createAuditLog({
+          eventType: "policy_review",
+          channelId: channel.id,
+          actionId: action.id,
+          detail: { code: workBlockCode, stage: "auto_send_precheck", reason: workBlockReason },
+        });
+        if (downgraded) {
+          this.eventBus.emit({ type: "action.updated", payload: downgraded });
+        }
+        return;
+      }
     }
 
     const adapter = this.adapters.resolve(channel);
@@ -1145,6 +1301,16 @@ export class EchoRelayOrchestrator {
         400,
         "高危 L3 待办禁止直接发送，请前往完整工作台勾选二次确认 (l3Confirmed: true) 后再发",
         "L3_CONFIRMATION_REQUIRED",
+      );
+    }
+
+    // P0-07: Check final outgoing human-edited text for accidental workspace secret/path leaks
+    const finalLeakCheck = detectSensitiveWorkspaceLeak(req.finalText);
+    if (finalLeakCheck.hit && req.l3Confirmed !== true) {
+      throw new HttpStatusError(
+        400,
+        `发送内容包含受限敏感特征（${finalLeakCheck.category ?? "SENSITIVE"}），请脱敏或在工作台显式二次确认后再发送`,
+        "WORKSPACE_LEAK_RISK",
       );
     }
 
@@ -1316,6 +1482,16 @@ export class EchoRelayOrchestrator {
       const polishTag =
         req.polishTag?.trim() || (editDistanceRatio > 0 ? "manual_edit" : "accepted");
 
+      // P1-07: Record work-item provenance on style_feedback so work-derived replies never leak across contacts
+      const citedWorkItemIds = Array.from(
+        new Set(
+          action.citations
+            .filter((c) => c.sourceType === "work_progress")
+            .map((c) => c.sourceId)
+            .filter(Boolean),
+        ),
+      );
+
       const feedback = this.repo.createStyleFeedback({
         actionId: action.id,
         contactId: contact.id,
@@ -1326,6 +1502,7 @@ export class EchoRelayOrchestrator {
         polishTag,
         userInstruction: req.userInstruction?.trim() ?? "",
         editDistanceRatio,
+        workItemIds: citedWorkItemIds,
       });
 
       this.repo.createAuditLog({
@@ -1508,6 +1685,23 @@ export class EchoRelayOrchestrator {
       });
     }
 
+    // P0-07: Cancel any active L1 buffer timer immediately BEFORE polishing so edited drafts never auto-send unchecked
+    if (action.status === "buffering") {
+      this.clearBufferTimer(action.id);
+      const cancelled = this.repo.updatePendingActionIfStatus(action.id, ["buffering"], {
+        status: "pending",
+        bufferSendAt: null,
+        riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
+      });
+      if (!cancelled) {
+        throw new HttpStatusError(
+          409,
+          `Action '${actionId}' changed state before polishing could begin`,
+        );
+      }
+      this.eventBus.emit({ type: "action.updated", payload: cancelled });
+    }
+
     const result = await this.polisher({
       currentText: req.currentText,
       preset: req.preset,
@@ -1517,12 +1711,34 @@ export class EchoRelayOrchestrator {
       profile: resolved.profile,
     });
 
-    // Codex P1-4: Atomic CAS ensures late polish never overwrites a sending/approved/rejected action
+    // Codex P1-4 & P0-07: Revalidate polished text against leak safeguards and enforce pending status
     if (this.dispatchingActionIds.has(action.id)) {
       throw new HttpStatusError(409, `Action '${actionId}' is currently being dispatched`);
     }
+    const latestBeforeWrite = this.repo.getPendingActionById(action.id, false);
+    const polishLeak = detectSensitiveWorkspaceLeak(result.polishedText);
+    const nextPolicyHits = [...(latestBeforeWrite?.policyHits ?? action.policyHits)];
+    let nextRiskLevel = latestBeforeWrite?.riskLevel ?? action.riskLevel;
+    if (polishLeak.hit) {
+      nextRiskLevel = "L3";
+      if (!nextPolicyHits.some((h) => h.code === "WORKSPACE_LEAK_RISK")) {
+        nextPolicyHits.push({
+          code: "WORKSPACE_LEAK_RISK",
+          severity: "L3",
+          reason: `润色后文本命中敏感特征（${polishLeak.category ?? "SENSITIVE"}），已升级为 L3 拦截`,
+          matchedText: `[REDACTED:${polishLeak.category ?? "LEAK"}]`,
+        });
+      }
+    } else if (action.status === "buffering" && nextRiskLevel === "L1") {
+      nextRiskLevel = "L2";
+    }
+
     const updated = this.repo.updatePendingActionIfStatus(action.id, ["pending", "buffering"], {
       selectedDraft: result.polishedText,
+      status: "pending",
+      bufferSendAt: null,
+      riskLevel: nextRiskLevel,
+      policyHits: nextPolicyHits,
     });
     if (!updated) {
       throw new HttpStatusError(
@@ -1616,7 +1832,223 @@ export class EchoRelayOrchestrator {
     }
   }
 
+  startWorkReconcileScheduler(): void {
+    this.stopWorkReconcileScheduler();
+    const tick = async () => {
+      if (this.closing || this.workScanInFlight) return;
+      const settings = this.repo.getSettings();
+      if (!settings.workScanEnabled) return;
+      const now = this.nowProvider();
+      if (
+        settings.quietHoursEnabled &&
+        isWithinQuietHours(now, settings.quietHoursStart, settings.quietHoursEnd)
+      ) {
+        return;
+      }
+      // P1-10: Check full-board reconcile interval so single-item scans never postpone scheduled scans
+      const lastFullRun = this.repo.getLatestWorkReconcileRun("full");
+      if (lastFullRun) {
+        const ageMin = (now.getTime() - Date.parse(lastFullRun.finishedAt)) / 60_000;
+        if (Number.isFinite(ageMin) && ageMin < settings.workScanIntervalMinutes) {
+          return;
+        }
+      }
+      this.workScanInFlight = true;
+      const scanPromise = (async () => {
+        try {
+          if (this.closing) return;
+          const run = await reconcileWorkDashboard(this.repo, { now });
+          if (!this.closing && (run.changedItems > 0 || run.driftsOpen > 0)) {
+            this.eventBus.emit({
+              type: "work.updated",
+              payload: { reason: "scheduled_reconcile", ts: run.finishedAt },
+            });
+          }
+        } catch {
+          // Non-fatal background reconcile error
+        } finally {
+          this.workScanInFlight = false;
+          this.activeWorkScanPromise = null;
+        }
+      })();
+      this.activeWorkScanPromise = scanPromise;
+      await scanPromise;
+    };
+    this.workScanTimer = setInterval(() => {
+      void tick();
+    }, 60_000);
+    this.workScanTimer.unref?.();
+  }
+
+  stopWorkReconcileScheduler(): void {
+    if (this.workScanTimer) {
+      clearInterval(this.workScanTimer);
+      this.workScanTimer = null;
+    }
+  }
+
+  /**
+   * P0-08 & P1-12: Atomically claims refresh, cancels any L1 buffer timer before awaiting,
+   * reloads the original triggering batch, preserves unresolved L3 hard blocks, and commits via version-checked CAS.
+   */
+  async refreshWorkForAction(actionId: string): Promise<{
+    action: PendingAction;
+    reconciled: boolean;
+  }> {
+    if (this.dispatchingActionIds.has(actionId) || this.refreshingActionIds.has(actionId)) {
+      throw new HttpStatusError(
+        409,
+        `PendingAction '${actionId}' is currently being dispatched or refreshed`,
+      );
+    }
+
+    const existing = this.repo.getPendingActionById(actionId, true);
+    if (!existing) {
+      throw new HttpStatusError(404, `PendingAction '${actionId}' not found`);
+    }
+    if (existing.status !== "pending" && existing.status !== "buffering") {
+      throw new HttpStatusError(409, `PendingAction '${actionId}' is already '${existing.status}'`);
+    }
+
+    const channel = this.repo.getChannelById(existing.channelId);
+    const contact = this.repo.getContactById(existing.contactId);
+    if (!channel || !contact) {
+      throw new HttpStatusError(404, "Associated channel or contact not found");
+    }
+
+    // Cancel buffer timer and atomically park in 'pending' BEFORE any async await
+    this.clearBufferTimer(actionId);
+    const claimed = this.repo.updatePendingActionIfStatus(actionId, ["pending", "buffering"], {
+      status: "pending",
+      bufferSendAt: null,
+      riskLevel: existing.riskLevel === "L3" ? "L3" : "L2",
+    });
+    if (!claimed) {
+      throw new HttpStatusError(
+        409,
+        `PendingAction '${actionId}' changed state before refresh could claim it`,
+      );
+    }
+    const claimedUpdatedAt = claimed.updatedAt;
+    this.refreshingActionIds.add(actionId);
+
+    try {
+      // Strictly filter authorized items via centralized ACL
+      const authorizedItems = this.repo
+        .listWorkItems({ privacyDomain: channel.privacyDomain, activeOnly: true })
+        .filter((w) => {
+          const access = this.repo.evaluateContactProjectAccess(contact, channel, w);
+          return access === "team_internal" || access === "cross_dept_summary";
+        });
+
+      for (const item of authorizedItems.slice(0, 3)) {
+        await reconcileWorkDashboard(this.repo, {
+          workItemId: item.id,
+          force: true,
+          now: this.nowProvider(),
+        });
+      }
+
+      const settings = this.repo.getSettings();
+      const resolvedProfile = this.repo.resolveLlmProfileForDomain(
+        channel.llmProfileId,
+        channel.privacyDomain,
+      );
+
+      // P1-12: Reload the ORIGINAL triggering batch by ID so unsupported-media/injection blocks are never dropped!
+      const batchMsgs = claimed.triggerBatchId
+        ? this.repo.getMessagesByBatchId(claimed.triggerBatchId)
+        : [];
+      const incomingMsgs = batchMsgs.length > 0 ? batchMsgs : (claimed.recentMessages?.slice(-3) ?? []);
+
+      const draft = await this.drafter({
+        channel,
+        contact,
+        incomingMessages: incomingMsgs,
+        combinedText: claimed.triggerSummary,
+        profile: resolvedProfile.profile,
+        dataProvider: this.repo,
+        maxTurns: MAX_AGENT_TURNS,
+        probedWorkItemIds: new Set(authorizedItems.map((i) => i.id)),
+      });
+
+      const isAmbiguousTarget = this.repo.hasAmbiguousTarget(
+        channel.id,
+        contact.displayName,
+        contact.disambiguationHint,
+      );
+      const recentOutboundCount = this.repo.countRecentOutbound(contact.id, 60 * 60 * 1000);
+      const now = this.nowProvider();
+      const decision = evaluatePolicyGate({
+        messages: incomingMsgs,
+        combinedText: claimed.triggerSummary,
+        contact,
+        channel,
+        draft,
+        settings,
+        isAmbiguousTarget,
+        recentOutboundCount,
+        probedWorkItemIds: new Set(authorizedItems.map((i) => i.id)),
+        boardTrust: this.repo.buildWorkBoardTrustHeader(now),
+        now,
+      });
+
+      // P1-12: Preserve any unresolved L3 hard blocks from the original action
+      const preservedL3Hits = claimed.policyHits.filter(
+        (h) => h.severity === "L3" && !decision.policyHits.some((nh) => nh.code === h.code),
+      );
+      const mergedPolicyHits = [...preservedL3Hits, ...decision.policyHits];
+      const mergedRiskLevel =
+        decision.riskLevel === "L3" || preservedL3Hits.length > 0 ? "L3" : "L2";
+
+      if (this.dispatchingActionIds.has(actionId)) {
+        throw new HttpStatusError(
+          409,
+          `PendingAction '${actionId}' entered dispatch while refreshing`,
+        );
+      }
+
+      const candidates =
+        draft.draftCandidates.length > 0 ? draft.draftCandidates : claimed.draftCandidates;
+      const updated = this.repo.updatePendingActionIfStatus(
+        actionId,
+        ["pending"],
+        {
+          executionPath: draft.executionPath,
+          toolTrace: draft.toolTrace,
+          riskLevel: mergedRiskLevel,
+          status: "pending",
+          bufferSendAt: null,
+          confidence: draft.confidence,
+          uncertaintyReason: decision.uncertaintyReason || claimed.uncertaintyReason,
+          policyHits: mergedPolicyHits,
+          citations: draft.citations,
+          draftCandidates: candidates,
+          selectedDraft: candidates[0],
+        },
+        claimedUpdatedAt,
+      );
+      if (!updated) {
+        throw new HttpStatusError(
+          409,
+          `PendingAction '${actionId}' was modified concurrently during refresh`,
+        );
+      }
+
+      this.eventBus.emit({
+        type: "work.updated",
+        payload: { reason: "action_manual_refresh", ts: new Date().toISOString() },
+      });
+      this.eventBus.emit({ type: "action.updated", payload: updated });
+      return { action: updated, reconciled: authorizedItems.length > 0 };
+    } finally {
+      this.refreshingActionIds.delete(actionId);
+    }
+  }
+
   async shutdown(): Promise<void> {
+    this.closing = true;
+    this.stopWorkReconcileScheduler();
     for (const timer of this.bufferTimers.values()) {
       clearTimeout(timer);
     }
@@ -1625,5 +2057,12 @@ export class EchoRelayOrchestrator {
     while (this.contactBatchChains.size > 0) {
       await Promise.all(Array.from(this.contactBatchChains.values()));
     }
+    if (this.activeWorkScanPromise) {
+      await this.activeWorkScanPromise;
+    }
+    for (const timer of this.bufferTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.bufferTimers.clear();
   }
 }

@@ -17,6 +17,7 @@ import {
   ApproveActionRequestSchema,
   ChatTypeSchema,
   CreateMemoryRequestSchema,
+  CreateWorkItemRequestSchema,
   FeishuConnectRequestSchema,
   KillSwitchRequestSchema,
   LearningSuggestionStatusSchema,
@@ -25,6 +26,8 @@ import {
   OneBotConnectRequestSchema,
   OutboundSyncRequestSchema,
   PolishRequestSchema,
+  PromoteWorkStatementRequestSchema,
+  ReconcileWorkRequestSchema,
   RejectActionRequestSchema,
   RelationTagSchema,
   ReplyModeSchema,
@@ -36,6 +39,7 @@ import {
   UpdateContactRequestSchema,
   UpdateMemoryRequestSchema,
   UpdateSettingsRequestSchema,
+  UpdateWorkItemRequestSchema,
   WeComAppConnectRequestSchema,
   isLikelyWeComGroupName,
   isWeComSystemOrOaChat,
@@ -58,9 +62,18 @@ import {
 } from "./adapters/feishu-ws.js";
 import { OneBotV11Adapter } from "./adapters/onebot-v11.js";
 import { SimulatorAdapter } from "./adapters/simulator.js";
+import {
+  loadExternalReadonlySnapshots,
+  reconcileWorkDashboard,
+  WorkItemNotFoundError,
+} from "./work/reconciler.js";
 import { WeComAppAdapter, type WeComAppAdapterOptions } from "./adapters/wecom-app.js";
 import { openDatabase, seedDemoDataIfEmpty } from "./db/database.js";
-import { EchoRelayRepository } from "./db/repository.js";
+import {
+  EchoRelayRepository,
+  WorkItemConflictError,
+  WorkValidationError,
+} from "./db/repository.js";
 import { runOfflineReplayCalibration } from "./eval/replay.js";
 import {
   acceptLearningSuggestion,
@@ -428,11 +441,19 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   const desktopSessionToken = (
     options.desktopSessionToken ??
     process.env.ECHORELAY_DESKTOP_TOKEN ??
+    process.env.ECHORELAY_ADMIN_TOKEN ??
+    process.env.ECHORELAY_API_TOKEN ??
     ""
   ).trim();
   const nowProvider = options.orchestratorOptions?.nowProvider ?? (() => new Date());
 
-  // SEC-501 / P0-3: Enforce per-launch session auth in desktop mode & Origin checks on SSE/WS
+  const isLoopbackIp = (ip: string | undefined): boolean => {
+    const clean = (ip ?? "").trim().toLowerCase();
+    return clean === "127.0.0.1" || clean === "::1" || clean === "::ffff:127.0.0.1";
+  };
+
+  // SEC-501 / P0-3 / P0-01: Enforce session auth in desktop/admin mode, Origin checks,
+  // and loopback-only protection for work dashboard & scanner endpoints when unauthenticated
   app.addHook("onRequest", async (req, reply) => {
     const rawUrl = req.url ?? "";
     const pathname = rawUrl.split("?")[0] ?? "";
@@ -449,6 +470,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       });
     }
 
+    const isWorkSensitiveRoute =
+      pathname.startsWith("/api/v1/work/") ||
+      /^\/api\/v1\/actions\/[^/]+\/refresh-work$/.test(pathname);
+
     if (
       desktopSessionToken.length > 0 &&
       req.method !== "OPTIONS" &&
@@ -464,6 +489,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           errorCode: "UNAUTHORIZED",
         });
       }
+    } else if (
+      isWorkSensitiveRoute &&
+      req.method !== "OPTIONS" &&
+      !isLoopbackIp(req.ip)
+    ) {
+      return reply.code(403).send({
+        error: "Work dashboard APIs require loopback access or configured Bearer token",
+        errorCode: "WORK_API_LOOPBACK_ONLY",
+      });
     }
   });
 
@@ -496,6 +530,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         error: err.message,
         ...(err.errorCode ? { errorCode: err.errorCode } : {}),
       });
+    }
+    if (err instanceof WorkValidationError) {
+      return reply.code(400).send({ error: err.message, errorCode: "WORK_VALIDATION_ERROR" });
+    }
+    if (err instanceof WorkItemConflictError) {
+      return reply.code(409).send({ error: err.message, errorCode: "WORK_CONFLICT" });
+    }
+    if (err instanceof WorkItemNotFoundError) {
+      return reply.code(404).send({ error: err.message, errorCode: "WORK_ITEM_NOT_FOUND" });
     }
     const statusCode =
       typeof (err as { statusCode?: unknown }).statusCode === "number"
@@ -1694,6 +1737,186 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     }
     const ingested = await orchestrator.ingestMessage(normalized);
     return { ok: true, ignored: false, ...ingested };
+  });
+
+  // ── Phase 6: Core Work Dashboard & Live Work-Progress Memory APIs ───────────
+
+  app.get("/api/v1/work/dashboard", async () => {
+    const trust = repo.buildWorkBoardTrustHeader();
+    const items = repo.listWorkItems({ activeOnly: false });
+    const drifts = repo.listWorkDrifts();
+    const lastRun = repo.getLatestWorkReconcileRun();
+    const externalSnapshots = loadExternalReadonlySnapshots();
+    return {
+      trust,
+      items,
+      drifts,
+      lastRun,
+      externalSnapshots: externalSnapshots.enabled ? externalSnapshots : undefined,
+    };
+  });
+
+  app.get("/api/v1/work/items", async () => {
+    return { items: repo.listWorkItems({ activeOnly: false }) };
+  });
+
+  app.post("/api/v1/work/items", async (req, reply) => {
+    const parsed = CreateWorkItemRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid work item payload", details: parsed.error.issues });
+    }
+    const created = repo.createWorkItem(parsed.data);
+    repo.createAuditLog({
+      eventType: "work_item_created",
+      detail: { workItemId: created.id, name: created.name, visibility: created.visibility },
+    });
+    eventBus.emit({
+      type: "work.updated",
+      payload: { workItemId: created.id, reason: "item_created", ts: new Date().toISOString() },
+    });
+    return reply.code(201).send({ item: created });
+  });
+
+  app.patch<{ Params: { id: string } }>("/api/v1/work/items/:id", async (req, reply) => {
+    const parsed = UpdateWorkItemRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid work item patch payload", details: parsed.error.issues });
+    }
+    const updated = repo.updateWorkItem(req.params.id, parsed.data);
+    if (!updated) {
+      return reply.code(404).send({ error: `WorkItem '${req.params.id}' not found` });
+    }
+    eventBus.emit({
+      type: "work.updated",
+      payload: { workItemId: updated.id, reason: "item_updated", ts: new Date().toISOString() },
+    });
+    return { item: updated };
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/v1/work/items/:id", async (req, reply) => {
+    const deleted = repo.deleteWorkItem(req.params.id);
+    if (!deleted) {
+      return reply.code(404).send({ error: `WorkItem '${req.params.id}' not found` });
+    }
+    eventBus.emit({
+      type: "work.updated",
+      payload: { workItemId: req.params.id, reason: "item_deleted", ts: new Date().toISOString() },
+    });
+    return { deleted: true };
+  });
+
+  app.post<{ Params: { id: string } }>(
+    "/api/v1/work/items/:id/promote-statement",
+    async (req, reply) => {
+      const parsed = PromoteWorkStatementRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return reply
+          .code(400)
+          .send({ error: "Invalid promote statement payload", details: parsed.error.issues });
+      }
+      const targetItem = repo.getWorkItemById(req.params.id);
+      if (!targetItem) {
+        return reply.code(404).send({ error: `WorkItem '${req.params.id}' not found` });
+      }
+
+      // P1-14: Server-side eligibility verification when promoting from a specific action
+      if (parsed.data.actionId) {
+        const sourceAction = repo.getPendingActionById(parsed.data.actionId, false);
+        if (!sourceAction) {
+          return reply.code(404).send({ error: `Action '${parsed.data.actionId}' not found` });
+        }
+        const sourceChannel = repo.getChannelById(sourceAction.channelId);
+        const sourceContact = repo.getContactById(sourceAction.contactId);
+        if (!sourceChannel || sourceChannel.privacyDomain !== targetItem.privacyDomain) {
+          return reply.code(400).send({
+            error: "禁止将其他隐私域对话内容沉淀到该项目对外口径",
+            errorCode: "PROMOTE_DOMAIN_MISMATCH",
+          });
+        }
+        const citedThisItem = sourceAction.citations.some(
+          (c) => c.sourceType === "work_progress" && c.sourceId === targetItem.id,
+        );
+        const contactAuthorized = Boolean(
+          sourceContact &&
+            repo.evaluateContactProjectAccess(sourceContact, sourceChannel, targetItem) !== null,
+        );
+        if (!citedThisItem && !contactAuthorized) {
+          return reply.code(403).send({
+            error: "来源待办未引用或未授权该项目，禁止盲目沉淀对外口径",
+            errorCode: "PROMOTE_TARGET_NOT_ELIGIBLE",
+          });
+        }
+      }
+
+      const updated = repo.updateWorkItem(req.params.id, {
+        ownerStatement: parsed.data.statement,
+        ...(parsed.data.ownerEta !== undefined ? { ownerEta: parsed.data.ownerEta } : {}),
+      });
+      if (!updated) {
+        return reply.code(404).send({ error: `WorkItem '${req.params.id}' not found` });
+      }
+      repo.createAuditLog({
+        eventType: "work_statement_promoted",
+        actionId: parsed.data.actionId ?? null,
+        detail: { workItemId: updated.id, name: updated.name },
+      });
+      eventBus.emit({
+        type: "work.updated",
+        payload: { workItemId: updated.id, reason: "statement_promoted", ts: new Date().toISOString() },
+      });
+      return { item: updated };
+    },
+  );
+
+  app.post("/api/v1/work/reconcile", async (req, reply) => {
+    const parsed = ReconcileWorkRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid reconcile payload", details: parsed.error.issues });
+    }
+    const run = await reconcileWorkDashboard(repo, {
+      workItemId: parsed.data.workItemId,
+      force: parsed.data.force,
+    });
+    eventBus.emit({
+      type: "work.updated",
+      payload: {
+        workItemId: parsed.data.workItemId,
+        reason: "manual_reconcile",
+        ts: run.finishedAt,
+      },
+    });
+    return {
+      run,
+      trust: repo.buildWorkBoardTrustHeader(),
+      items: repo.listWorkItems({ activeOnly: false }),
+      drifts: repo.listWorkDrifts(),
+    };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/v1/work/drifts/:id/ack", async (req, reply) => {
+    const updated = repo.updateWorkDriftStatus(req.params.id, "acked");
+    if (!updated) {
+      return reply.code(404).send({ error: `WorkDrift '${req.params.id}' not found` });
+    }
+    return { drift: updated };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/v1/work/drifts/:id/resolve", async (req, reply) => {
+    const updated = repo.updateWorkDriftStatus(req.params.id, "resolved");
+    if (!updated) {
+      return reply.code(404).send({ error: `WorkDrift '${req.params.id}' not found` });
+    }
+    return { drift: updated };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/v1/actions/:id/refresh-work", async (req) => {
+    return orchestrator.refreshWorkForAction(req.params.id);
   });
 
   // ── Lifecycle Cleanup ───────────────────────────────────────────────────────

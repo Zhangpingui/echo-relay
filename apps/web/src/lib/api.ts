@@ -4,6 +4,7 @@ import type {
   Channel,
   Contact,
   CreateMemoryRequest,
+  CreateWorkItemRequest,
   FeishuConnectRequest,
   KillSwitchRequest,
   LearningSuggestion,
@@ -13,6 +14,8 @@ import type {
   OutboundSyncRequest,
   PendingAction,
   PolishRequest,
+  PromoteWorkStatementRequest,
+  ReconcileWorkRequest,
   RejectActionRequest,
   ReplayEvaluationReport,
   ServerSseEvent,
@@ -25,7 +28,13 @@ import type {
   UpdateContactRequest,
   UpdateMemoryRequest,
   UpdateSettingsRequest,
+  UpdateWorkItemRequest,
   WeComAppConnectRequest,
+  WorkBoardTrustHeader,
+  WorkDashboardResponse,
+  WorkDrift,
+  WorkItem,
+  WorkReconcileRun,
 } from "@echo-relay/shared";
 import { fetchDesktopRuntimeConfig } from "@/lib/desktop-bridge";
 
@@ -654,6 +663,93 @@ export function syncNativeOutbound(
   });
 }
 
+// ── Phase 6: Core Work Dashboard & Live Work-Progress Memory ──────────────────
+
+export function getWorkDashboard(): Promise<WorkDashboardResponse> {
+  return apiFetch<WorkDashboardResponse>("/api/v1/work/dashboard");
+}
+
+export function createWorkItem(
+  body: CreateWorkItemRequest,
+): Promise<{ item: WorkItem }> {
+  return apiFetch<{ item: WorkItem }>("/api/v1/work/items", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function updateWorkItem(
+  id: string,
+  body: UpdateWorkItemRequest,
+): Promise<{ item: WorkItem }> {
+  return apiFetch<{ item: WorkItem }>(
+    `/api/v1/work/items/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function deleteWorkItem(id: string): Promise<{ deleted: boolean }> {
+  return apiFetch<{ deleted: boolean }>(
+    `/api/v1/work/items/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+    },
+  );
+}
+
+export function reconcileWorkDashboardApi(
+  body: Partial<ReconcileWorkRequest> = {},
+): Promise<{
+  run: WorkReconcileRun;
+  trust: WorkBoardTrustHeader;
+  items: WorkItem[];
+  drifts: WorkDrift[];
+}> {
+  return apiFetch("/api/v1/work/reconcile", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function ackWorkDrift(id: string): Promise<{ drift: WorkDrift }> {
+  return apiFetch<{ drift: WorkDrift }>(
+    `/api/v1/work/drifts/${encodeURIComponent(id)}/ack`,
+    { method: "POST" },
+  );
+}
+
+export function resolveWorkDrift(id: string): Promise<{ drift: WorkDrift }> {
+  return apiFetch<{ drift: WorkDrift }>(
+    `/api/v1/work/drifts/${encodeURIComponent(id)}/resolve`,
+    { method: "POST" },
+  );
+}
+
+export function promoteWorkStatement(
+  workItemId: string,
+  body: PromoteWorkStatementRequest,
+): Promise<{ item: WorkItem }> {
+  return apiFetch<{ item: WorkItem }>(
+    `/api/v1/work/items/${encodeURIComponent(workItemId)}/promote-statement`,
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
+export function refreshWorkForAction(
+  actionId: string,
+): Promise<{ action: PendingAction; reconciled: boolean }> {
+  return apiFetch<{ action: PendingAction; reconciled: boolean }>(
+    `/api/v1/actions/${encodeURIComponent(actionId)}/refresh-work`,
+    { method: "POST" },
+  );
+}
+
 // ── Live SSE Subscription with Auto-Reconnect ──────────────────────────────────
 
 export type SseConnectionStatus = "connecting" | "connected" | "reconnecting" | "disconnected";
@@ -664,6 +760,7 @@ const KNOWN_SSE_EVENT_TYPES: ReadonlyArray<ServerSseEvent["type"]> = [
   "message.created",
   "channel.updated",
   "settings.updated",
+  "work.updated",
   "kill_switch.updated",
   "heartbeat",
 ];

@@ -10,6 +10,7 @@ import type {
   Citation,
   Contact,
   CreateMemoryRequest,
+  CreateWorkItemRequest,
   DesktopPrivacyMode,
   EmbeddingProfile,
   ExecutionPath,
@@ -38,7 +39,23 @@ import type {
   ToolTraceEntry,
   UpdateContactRequest,
   UpdateMemoryRequest,
+  UpdateWorkItemRequest,
+  WorkBoardTrustHeader,
+  WorkDrift,
+  WorkDriftSeverity,
+  WorkDriftStatus,
+  WorkEvidenceRef,
+  WorkItem,
+  WorkItemHealth,
+  WorkItemKind,
+  WorkProgressCardForPrompt,
+  WorkProgressSnapshot,
+  WorkReconcileRun,
+  WorkSourceCheck,
+  WorkSourceCoverage,
+  WorkVisibility,
 } from "@echo-relay/shared";
+import { WORK_ITEM_STAGES_BY_KIND } from "@echo-relay/shared";
 import {
   computeDeterministicEmbedding,
   cosineSimilarity,
@@ -53,6 +70,23 @@ import {
   DEFAULT_SYSTEM_SETTINGS,
 } from "./database.js";
 import { maskChannelForResponse } from "../utils/masking.js";
+import { isForbiddenWorkspaceRoot } from "../work/reconciler.js";
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
+
+export class WorkValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkValidationError";
+  }
+}
+
+export class WorkItemConflictError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "WorkItemConflictError";
+  }
+}
 
 const STOP_BIGRAMS = new Set([
   "一下",
@@ -334,6 +368,10 @@ function mapChannelRow(row: Record<string, unknown>): Channel {
 }
 
 function mapContactRow(row: Record<string, unknown>): Contact {
+  const allowedRaw = safeJsonParse<unknown[]>(
+    String(row.allowed_project_ids_json ?? "[]"),
+    [],
+  );
   return {
     id: String(row.id),
     channelId: String(row.channel_id),
@@ -346,6 +384,9 @@ function mapContactRow(row: Record<string, unknown>): Contact {
     tonePreset: String(row.tone_preset ?? "natural") as TonePreset,
     customInstructions: String(row.custom_instructions ?? ""),
     autoWhitelist: Number(row.auto_whitelist ?? 0) === 1,
+    allowedProjectIds: Array.isArray(allowedRaw)
+      ? allowedRaw.map((v) => String(v)).filter(Boolean)
+      : [],
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -420,6 +461,7 @@ function mapStyleFeedbackRow(row: Record<string, unknown>): StyleFeedback {
     polishTag: String(row.polish_tag ?? ""),
     userInstruction: String(row.user_instruction ?? ""),
     editDistanceRatio: Number(row.edit_distance_ratio ?? 0),
+    workItemIds: safeJsonParse<string[]>(String(row.work_item_ids_json ?? "[]"), []),
     createdAt: String(row.created_at),
   };
 }
@@ -501,9 +543,14 @@ export interface CreatePendingActionInput {
 }
 
 export interface UpdatePendingActionPatch {
+  executionPath?: ExecutionPath;
+  toolTrace?: ToolTraceEntry[];
   riskLevel?: RiskLevel;
+  confidence?: number;
   uncertaintyReason?: string;
   policyHits?: PolicyHit[];
+  citations?: Citation[];
+  draftCandidates?: string[];
   selectedDraft?: string;
   status?: ActionStatus;
   bufferSendAt?: string | null;
@@ -1133,42 +1180,68 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     limit: number = 5,
   ): Promise<StyleFeedback[]> {
     const safeLimit = Math.max(1, Math.min(limit, 20));
-    if (contactId) {
-      const rows = this.db
-        .prepare(
-          `
-          SELECT sf.*
-          FROM style_feedback sf
-          INNER JOIN contacts c ON c.id = sf.contact_id
-          INNER JOIN channels ch ON ch.id = c.channel_id
-          WHERE ch.privacy_domain = ?
-            AND (sf.contact_id = ? OR sf.relation_tag = ?)
-          ORDER BY CASE WHEN sf.contact_id = ? THEN 0 ELSE 1 END, sf.created_at DESC
-          LIMIT ?
-        `,
-        )
-        .all(privacyDomain, contactId, relationTag, contactId, safeLimit) as Record<
-        string,
-        unknown
-      >[];
-      return rows.map(mapStyleFeedbackRow);
-    }
+    const fetchLimit = safeLimit * 4;
+    const rows = (
+      contactId
+        ? this.db
+            .prepare(
+              `
+              SELECT sf.*
+              FROM style_feedback sf
+              INNER JOIN contacts c ON c.id = sf.contact_id
+              INNER JOIN channels ch ON ch.id = c.channel_id
+              WHERE ch.privacy_domain = ?
+                AND (sf.contact_id = ? OR sf.relation_tag = ?)
+              ORDER BY CASE WHEN sf.contact_id = ? THEN 0 ELSE 1 END, sf.created_at DESC
+              LIMIT ?
+            `,
+            )
+            .all(privacyDomain, contactId, relationTag, contactId, fetchLimit)
+        : this.db
+            .prepare(
+              `
+              SELECT sf.*
+              FROM style_feedback sf
+              INNER JOIN contacts c ON c.id = sf.contact_id
+              INNER JOIN channels ch ON ch.id = c.channel_id
+              WHERE ch.privacy_domain = ?
+                AND sf.relation_tag = ?
+              ORDER BY sf.created_at DESC
+              LIMIT ?
+            `,
+            )
+            .all(privacyDomain, relationTag, fetchLimit)
+    ) as Record<string, unknown>[];
 
-    const rows = this.db
-      .prepare(
-        `
-        SELECT sf.*
-        FROM style_feedback sf
-        INNER JOIN contacts c ON c.id = sf.contact_id
-        INNER JOIN channels ch ON ch.id = c.channel_id
-        WHERE ch.privacy_domain = ?
-          AND sf.relation_tag = ?
-        ORDER BY sf.created_at DESC
-        LIMIT ?
-      `,
-      )
-      .all(privacyDomain, relationTag, safeLimit) as Record<string, unknown>[];
-    return rows.map(mapStyleFeedbackRow);
+    const requestingContact = contactId ? this.getContactById(contactId) : null;
+    const requestingChannel = requestingContact
+      ? this.getChannelById(requestingContact.channelId)
+      : null;
+
+    // P1-07: Never leak work-derived style feedback across contacts or after project ACL revocation
+    const filtered: StyleFeedback[] = [];
+    for (const row of rows) {
+      const fb = mapStyleFeedbackRow(row);
+      if (fb.workItemIds.length > 0) {
+        if (!contactId || fb.contactId !== contactId) {
+          continue;
+        }
+        if (!requestingContact || !requestingChannel) {
+          continue;
+        }
+        const allStillAllowed = fb.workItemIds.every((wid) => {
+          const item = this.getWorkItemById(wid);
+          if (!item || !item.active) return false;
+          return this.evaluateContactProjectAccess(requestingContact, requestingChannel, item) !== null;
+        });
+        if (!allStillAllowed) {
+          continue;
+        }
+      }
+      filtered.push(fb);
+      if (filtered.length >= safeLimit) break;
+    }
+    return filtered;
   }
 
   // ── Safety, Atomic Claim & Recovery Queries ─────────────────────────────────
@@ -1522,6 +1595,27 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const existing = this.getContactById(id);
     if (!existing) return null;
 
+    let nextAllowedProjects = existing.allowedProjectIds;
+    if (patch.allowedProjectIds !== undefined) {
+      const channel = this.getChannelById(existing.channelId);
+      const deduped = Array.from(
+        new Set(patch.allowedProjectIds.map((s) => s.trim()).filter(Boolean)),
+      );
+      // P0-05: Reject non-existent or cross-domain project bindings
+      for (const projectId of deduped) {
+        const workItem = this.getWorkItemById(projectId);
+        if (!workItem) {
+          throw new WorkValidationError(`授权项目 '${projectId}' 不存在`);
+        }
+        if (channel && workItem.privacyDomain !== channel.privacyDomain) {
+          throw new WorkValidationError(
+            `禁止跨隐私域授权：项目「${workItem.name}」属于 ${workItem.privacyDomain} 域，而联系人通道属于 ${channel.privacyDomain} 域`,
+          );
+        }
+      }
+      nextAllowedProjects = deduped;
+    }
+
     const now = new Date().toISOString();
     this.db
       .prepare(
@@ -1534,6 +1628,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
             tone_preset = ?,
             custom_instructions = ?,
             auto_whitelist = ?,
+            allowed_project_ids_json = ?,
             updated_at = ?
         WHERE id = ?
       `,
@@ -1556,6 +1651,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
           : existing.autoWhitelist
             ? 1
             : 0,
+        JSON.stringify(nextAllowedProjects),
         now,
         id,
       );
@@ -1853,9 +1949,14 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       .prepare(
         `
         UPDATE pending_actions
-        SET risk_level = ?,
+        SET execution_path = ?,
+            tool_trace_json = ?,
+            risk_level = ?,
+            confidence = ?,
             uncertainty_reason = ?,
             policy_hits_json = ?,
+            citations_json = ?,
+            draft_candidates = ?,
             selected_draft = ?,
             status = ?,
             buffer_send_at = ?,
@@ -1866,11 +1967,16 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       `,
       )
       .run(
+        patch.executionPath ?? existing.executionPath,
+        JSON.stringify(patch.toolTrace ?? existing.toolTrace),
         patch.riskLevel ?? existing.riskLevel,
+        patch.confidence !== undefined ? patch.confidence : existing.confidence,
         patch.uncertaintyReason !== undefined
           ? patch.uncertaintyReason
           : existing.uncertaintyReason,
         JSON.stringify(patch.policyHits ?? existing.policyHits),
+        JSON.stringify(patch.citations ?? existing.citations),
+        JSON.stringify(patch.draftCandidates ?? existing.draftCandidates),
         patch.selectedDraft !== undefined ? patch.selectedDraft : existing.selectedDraft,
         patch.status ?? existing.status,
         patch.bufferSendAt !== undefined ? patch.bufferSendAt : existing.bufferSendAt,
@@ -1887,44 +1993,64 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     id: string,
     allowedStatuses: ActionStatus[],
     patch: UpdatePendingActionPatch,
+    expectedUpdatedAt?: string,
   ): PendingAction | null {
     if (allowedStatuses.length === 0) return null;
     const existing = this.getPendingActionById(id, false);
     if (!existing || !allowedStatuses.includes(existing.status)) return null;
+    if (expectedUpdatedAt !== undefined && existing.updatedAt !== expectedUpdatedAt) {
+      return null;
+    }
 
     const placeholders = allowedStatuses.map(() => "?").join(", ");
     const now = new Date().toISOString();
+    const versionClause = expectedUpdatedAt !== undefined ? " AND updated_at = ?" : "";
+    const params: Array<string | number | null> = [
+      patch.executionPath ?? existing.executionPath,
+      JSON.stringify(patch.toolTrace ?? existing.toolTrace),
+      patch.riskLevel ?? existing.riskLevel,
+      patch.confidence !== undefined ? patch.confidence : existing.confidence,
+      patch.uncertaintyReason !== undefined
+        ? patch.uncertaintyReason
+        : existing.uncertaintyReason,
+      JSON.stringify(patch.policyHits ?? existing.policyHits),
+      JSON.stringify(patch.citations ?? existing.citations),
+      JSON.stringify(patch.draftCandidates ?? existing.draftCandidates),
+      patch.selectedDraft !== undefined ? patch.selectedDraft : existing.selectedDraft,
+      patch.status ?? existing.status,
+      patch.bufferSendAt !== undefined ? patch.bufferSendAt : existing.bufferSendAt,
+      patch.finalSentText !== undefined ? patch.finalSentText : existing.finalSentText,
+      patch.externalSentId !== undefined ? patch.externalSentId : existing.externalSentId,
+      now,
+      id,
+      ...allowedStatuses,
+    ];
+    if (expectedUpdatedAt !== undefined) {
+      params.push(expectedUpdatedAt);
+    }
+
     const res = this.db
       .prepare(
         `
         UPDATE pending_actions
-        SET risk_level = ?,
+        SET execution_path = ?,
+            tool_trace_json = ?,
+            risk_level = ?,
+            confidence = ?,
             uncertainty_reason = ?,
             policy_hits_json = ?,
+            citations_json = ?,
+            draft_candidates = ?,
             selected_draft = ?,
             status = ?,
             buffer_send_at = ?,
             final_sent_text = ?,
             external_sent_id = ?,
             updated_at = ?
-        WHERE id = ? AND status IN (${placeholders})
+        WHERE id = ? AND status IN (${placeholders})${versionClause}
       `,
       )
-      .run(
-        patch.riskLevel ?? existing.riskLevel,
-        patch.uncertaintyReason !== undefined
-          ? patch.uncertaintyReason
-          : existing.uncertaintyReason,
-        JSON.stringify(patch.policyHits ?? existing.policyHits),
-        patch.selectedDraft !== undefined ? patch.selectedDraft : existing.selectedDraft,
-        patch.status ?? existing.status,
-        patch.bufferSendAt !== undefined ? patch.bufferSendAt : existing.bufferSendAt,
-        patch.finalSentText !== undefined ? patch.finalSentText : existing.finalSentText,
-        patch.externalSentId !== undefined ? patch.externalSentId : existing.externalSentId,
-        now,
-        id,
-        ...allowedStatuses,
-      );
+      .run(...params);
 
     if (Number(res.changes ?? 0) === 0) {
       return null;
@@ -2121,9 +2247,13 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     polishTag: string;
     userInstruction: string;
     editDistanceRatio: number;
+    workItemIds?: string[];
   }): StyleFeedback {
     const id = `fb_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
+    const workItemIds = Array.from(
+      new Set((input.workItemIds ?? []).map((s) => s.trim()).filter(Boolean)),
+    );
 
     this.db
       .prepare(
@@ -2131,8 +2261,8 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         INSERT INTO style_feedback (
           id, action_id, contact_id, relation_tag, incoming_text,
           ai_original_draft, human_final_text, polish_tag, user_instruction,
-          edit_distance_ratio, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          edit_distance_ratio, work_item_ids_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `,
       )
       .run(
@@ -2146,6 +2276,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         input.polishTag,
         input.userInstruction,
         input.editDistanceRatio,
+        JSON.stringify(workItemIds),
         now,
       );
 
@@ -2496,6 +2627,26 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         "desktop_suppress_in_focus",
         DEFAULT_SYSTEM_SETTINGS.desktopSuppressInFocus,
       ),
+      workScanEnabled: this.getSettingValue<boolean>(
+        "work_scan_enabled",
+        DEFAULT_SYSTEM_SETTINGS.workScanEnabled,
+      ),
+      workScanIntervalMinutes: this.getSettingValue<number>(
+        "work_scan_interval_minutes",
+        DEFAULT_SYSTEM_SETTINGS.workScanIntervalMinutes,
+      ),
+      workSoftTtlMinutes: this.getSettingValue<number>(
+        "work_soft_ttl_minutes",
+        DEFAULT_SYSTEM_SETTINGS.workSoftTtlMinutes,
+      ),
+      workHardTtlMinutes: this.getSettingValue<number>(
+        "work_hard_ttl_minutes",
+        DEFAULT_SYSTEM_SETTINGS.workHardTtlMinutes,
+      ),
+      workShallowProbeEnabled: this.getSettingValue<boolean>(
+        "work_shallow_probe_enabled",
+        DEFAULT_SYSTEM_SETTINGS.workShallowProbeEnabled,
+      ),
     };
   }
 
@@ -2575,6 +2726,21 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     if (patch.desktopSuppressInFocus !== undefined) {
       this.setSettingValue("desktop_suppress_in_focus", patch.desktopSuppressInFocus);
     }
+    if (patch.workScanEnabled !== undefined) {
+      this.setSettingValue("work_scan_enabled", patch.workScanEnabled);
+    }
+    if (patch.workScanIntervalMinutes !== undefined) {
+      this.setSettingValue("work_scan_interval_minutes", patch.workScanIntervalMinutes);
+    }
+    if (patch.workSoftTtlMinutes !== undefined) {
+      this.setSettingValue("work_soft_ttl_minutes", patch.workSoftTtlMinutes);
+    }
+    if (patch.workHardTtlMinutes !== undefined) {
+      this.setSettingValue("work_hard_ttl_minutes", patch.workHardTtlMinutes);
+    }
+    if (patch.workShallowProbeEnabled !== undefined) {
+      this.setSettingValue("work_shallow_probe_enabled", patch.workShallowProbeEnabled);
+    }
     return this.getSettings();
   }
 
@@ -2623,5 +2789,993 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       allowedDomains: [...DEFAULT_LLM_PROFILES[0].allowedDomains],
     };
     return { profile: immutableMockFallback, fellBack: true, requestedProfileId: profileId };
+  }
+
+  // ── Phase 6: Live Work-Progress Memory & Core Work Dashboard ────────────────
+
+  private mapWorkSnapshotRow(row: Record<string, unknown>): WorkProgressSnapshot {
+    return {
+      id: String(row.id),
+      workItemId: String(row.work_item_id),
+      version: Number(row.version ?? 1),
+      supersedesId: row.supersedes_id ? String(row.supersedes_id) : null,
+      isCurrent: Number(row.is_current ?? 0) === 1,
+      sourceCoverage: String(row.source_coverage ?? "full_reconcile") as WorkSourceCoverage,
+      fingerprint: String(row.fingerprint ?? ""),
+      autoSummary: String(row.auto_summary ?? ""),
+      externalSummary: String(row.external_summary ?? ""),
+      health: String(row.health ?? "green") as WorkItemHealth,
+      blockers: safeJsonParse<string[]>(String(row.blockers_json ?? "[]"), []),
+      evidenceRefs: safeJsonParse<WorkEvidenceRef[]>(String(row.evidence_refs_json ?? "[]"), []),
+      sourcesOk: Number(row.sources_ok ?? 0),
+      sourcesTotal: Number(row.sources_total ?? 0),
+      confidence: Number(row.confidence ?? 0.85),
+      observedAt: String(row.observed_at),
+      lastVerifiedAt: row.last_verified_at ? String(row.last_verified_at) : undefined,
+      createdAt: String(row.created_at),
+    };
+  }
+
+  private mapWorkItemRow(
+    row: Record<string, unknown>,
+    currentSnapshot?: WorkProgressSnapshot | null,
+  ): WorkItem {
+    return {
+      id: String(row.id),
+      slug: String(row.slug),
+      name: String(row.name),
+      kind: String(row.kind ?? "product") as WorkItemKind,
+      stage: String(row.stage ?? "在建"),
+      health: String(row.health ?? "green") as WorkItemHealth,
+      privacyDomain: String(row.privacy_domain ?? "work") as PrivacyDomain,
+      visibility: String(row.visibility ?? "team_internal") as WorkVisibility,
+      workspaceRoots: safeJsonParse<string[]>(String(row.workspace_roots_json ?? "[]"), []),
+      aliases: safeJsonParse<string[]>(String(row.aliases_json ?? "[]"), []),
+      ownerStatement: String(row.owner_statement ?? ""),
+      ownerEta: String(row.owner_eta ?? ""),
+      nextStep: String(row.next_step ?? ""),
+      blockers: safeJsonParse<string[]>(String(row.blockers_json ?? "[]"), []),
+      active: Number(row.active ?? 1) === 1,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      currentSnapshot: currentSnapshot ?? null,
+    };
+  }
+
+  private mapWorkDriftRow(row: Record<string, unknown>): WorkDrift {
+    return {
+      id: String(row.id),
+      workItemId: row.work_item_id ? String(row.work_item_id) : null,
+      driftType: String(row.drift_type),
+      severity: String(row.severity ?? "normal") as WorkDriftSeverity,
+      title: String(row.title),
+      detail: String(row.detail ?? ""),
+      status: String(row.status ?? "open") as WorkDriftStatus,
+      fingerprint: String(row.fingerprint),
+      firstSeenAt: String(row.first_seen_at),
+      lastSeenAt: String(row.last_seen_at),
+      resolvedAt: row.resolved_at ? String(row.resolved_at) : null,
+    };
+  }
+
+  private mapWorkReconcileRunRow(row: Record<string, unknown>): WorkReconcileRun {
+    return {
+      id: String(row.id),
+      scope: String(row.scope ?? "full") === "single" ? "single" : "full",
+      targetWorkItemId: row.target_work_item_id ? String(row.target_work_item_id) : null,
+      startedAt: String(row.started_at),
+      finishedAt: String(row.finished_at),
+      ok: Number(row.ok ?? 0) === 1,
+      sourcesTotal: Number(row.sources_total ?? 0),
+      sourcesOk: Number(row.sources_ok ?? 0),
+      sources: safeJsonParse<WorkSourceCheck[]>(String(row.sources_json ?? "[]"), []),
+      scannedItems: Number(row.scanned_items ?? 0),
+      changedItems: Number(row.changed_items ?? 0),
+      driftsOpen: Number(row.drifts_open ?? 0),
+      error: row.error ? String(row.error) : null,
+    };
+  }
+
+  /**
+   * P0-02: Validates and canonicalizes registered workspace roots.
+   * Rejects relative paths, forbidden system/credential directories, and symlink roots.
+   * Canonicalizes existing directories via `realpathSync` so approved canonical roots are persisted.
+   */
+  private sanitizeRegisteredWorkspaceRoots(roots: string[]): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of roots) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (!isAbsolute(trimmed)) {
+        throw new WorkValidationError(`工作目录必须为绝对路径：${trimmed}`);
+      }
+      const abs = resolve(trimmed);
+      if (isForbiddenWorkspaceRoot(abs)) {
+        throw new WorkValidationError(`禁止登记系统敏感或凭证目录：${abs}`);
+      }
+      let canonical = abs;
+      try {
+        const lst = lstatSync(abs);
+        if (lst.isSymbolicLink()) {
+          throw new WorkValidationError(`禁止登记符号链接目录：${abs}`);
+        }
+        if (!lst.isDirectory()) {
+          throw new WorkValidationError(`登记路径不是目录：${abs}`);
+        }
+        canonical = realpathSync(abs);
+        if (isForbiddenWorkspaceRoot(canonical)) {
+          throw new WorkValidationError(`禁止登记指向敏感目录的路径：${abs}`);
+        }
+      } catch (err) {
+        if (err instanceof WorkValidationError) throw err;
+        // Path may not currently exist on disk (e.g. unmounted volume / drift test); keep validated abs path
+      }
+      if (!seen.has(canonical)) {
+        seen.add(canonical);
+        out.push(canonical);
+      }
+    }
+    return out;
+  }
+
+  listWorkItems(options?: {
+    privacyDomain?: PrivacyDomain;
+    activeOnly?: boolean;
+  }): WorkItem[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (options?.privacyDomain) {
+      clauses.push("privacy_domain = ?");
+      params.push(options.privacyDomain);
+    }
+    if (options?.activeOnly) {
+      clauses.push("active = 1");
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(`SELECT * FROM work_items ${where} ORDER BY active DESC, updated_at DESC`)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    return rows.map((row) => {
+      const snap = this.getCurrentWorkSnapshot(String(row.id));
+      return this.mapWorkItemRow(row, snap);
+    });
+  }
+
+  getWorkItemById(id: string): WorkItem | null {
+    const row = this.db
+      .prepare("SELECT * FROM work_items WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return this.mapWorkItemRow(row, this.getCurrentWorkSnapshot(id));
+  }
+
+  getCurrentWorkSnapshot(workItemId: string): WorkProgressSnapshot | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM work_progress_snapshots WHERE work_item_id = ? AND is_current = 1 LIMIT 1",
+      )
+      .get(workItemId) as Record<string, unknown> | undefined;
+    return row ? this.mapWorkSnapshotRow(row) : null;
+  }
+
+  listWorkSnapshots(workItemId: string, limit: number = 10): WorkProgressSnapshot[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM work_progress_snapshots WHERE work_item_id = ? ORDER BY version DESC LIMIT ?",
+      )
+      .all(workItemId, Math.max(1, Math.min(50, limit))) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWorkSnapshotRow(r));
+  }
+
+  createWorkItem(input: CreateWorkItemRequest): WorkItem {
+    const id = `wk_${randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
+    const kind: WorkItemKind = input.kind ?? "product";
+    const allowedStages = WORK_ITEM_STAGES_BY_KIND[kind];
+    const stage =
+      input.stage && allowedStages.includes(input.stage)
+        ? input.stage
+        : allowedStages[1] ?? allowedStages[0];
+    const baseSlug = (input.slug ?? input.name)
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9\u4e00-\u9fa5_-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 56);
+    const slug = baseSlug ? `${baseSlug}-${id.slice(-4)}` : id;
+    const sanitizedRoots = this.sanitizeRegisteredWorkspaceRoots(input.workspaceRoots ?? []);
+
+    this.db
+      .prepare(
+        `
+        INSERT INTO work_items (
+          id, slug, name, kind, stage, health, privacy_domain, visibility,
+          workspace_roots_json, aliases_json, owner_statement, owner_eta,
+          next_step, blockers_json, active, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      )
+      .run(
+        id,
+        slug,
+        input.name.trim(),
+        kind,
+        stage,
+        "green",
+        input.privacyDomain ?? "work",
+        input.visibility ?? "team_internal",
+        JSON.stringify(sanitizedRoots),
+        JSON.stringify((input.aliases ?? []).map((s) => s.trim()).filter(Boolean)),
+        (input.ownerStatement ?? "").trim(),
+        (input.ownerEta ?? "").trim(),
+        (input.nextStep ?? "").trim(),
+        JSON.stringify((input.blockers ?? []).map((s) => s.trim()).filter(Boolean)),
+        input.active === false ? 0 : 1,
+        now,
+        now,
+      );
+
+    return this.getWorkItemById(id)!;
+  }
+
+  updateWorkItem(id: string, patch: UpdateWorkItemRequest): WorkItem | null {
+    const existing = this.getWorkItemById(id);
+    if (!existing) return null;
+
+    if (patch.expectedUpdatedAt !== undefined && patch.expectedUpdatedAt !== existing.updatedAt) {
+      throw new WorkItemConflictError(
+        `项目「${existing.name}」已被其他操作更新，请刷新后重试`,
+      );
+    }
+
+    const kind = patch.kind ?? existing.kind;
+    const allowedStages = WORK_ITEM_STAGES_BY_KIND[kind];
+    const stage =
+      patch.stage !== undefined
+        ? allowedStages.includes(patch.stage)
+          ? patch.stage
+          : existing.stage
+        : existing.stage;
+    const nextPrivacyDomain = patch.privacyDomain ?? existing.privacyDomain;
+    const domainChanged = nextPrivacyDomain !== existing.privacyDomain;
+    const nextRoots =
+      patch.workspaceRoots !== undefined
+        ? this.sanitizeRegisteredWorkspaceRoots(patch.workspaceRoots)
+        : existing.workspaceRoots;
+    const now = new Date().toISOString();
+
+    // P0-05: Domain changes atomically invalidate prior snapshots, drifts, and all contact ACL bindings
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (domainChanged) {
+        this.db.prepare("DELETE FROM work_progress_snapshots WHERE work_item_id = ?").run(id);
+        this.db.prepare("DELETE FROM work_drifts WHERE work_item_id = ?").run(id);
+
+        const contactRows = this.db
+          .prepare("SELECT id, allowed_project_ids_json FROM contacts")
+          .all() as Array<{ id: string; allowed_project_ids_json: string }>;
+        const updateContactAcl = this.db.prepare(
+          "UPDATE contacts SET allowed_project_ids_json = ?, updated_at = ? WHERE id = ?",
+        );
+        for (const row of contactRows) {
+          const ids = safeJsonParse<string[]>(String(row.allowed_project_ids_json ?? "[]"), []);
+          if (ids.includes(id)) {
+            const stripped = ids.filter((x) => x !== id);
+            updateContactAcl.run(JSON.stringify(stripped), now, row.id);
+          }
+        }
+      }
+
+      const res = this.db
+        .prepare(
+          `
+          UPDATE work_items
+          SET name = ?,
+              kind = ?,
+              stage = ?,
+              health = ?,
+              privacy_domain = ?,
+              visibility = ?,
+              workspace_roots_json = ?,
+              aliases_json = ?,
+              owner_statement = ?,
+              owner_eta = ?,
+              next_step = ?,
+              blockers_json = ?,
+              active = ?,
+              updated_at = ?
+          WHERE id = ?${patch.expectedUpdatedAt !== undefined ? " AND updated_at = ?" : ""}
+        `,
+        )
+        .run(
+          ...(patch.expectedUpdatedAt !== undefined
+            ? [
+                patch.name !== undefined ? patch.name.trim() : existing.name,
+                kind,
+                stage,
+                patch.health ?? existing.health,
+                nextPrivacyDomain,
+                patch.visibility ?? existing.visibility,
+                JSON.stringify(nextRoots),
+                JSON.stringify(
+                  patch.aliases !== undefined
+                    ? patch.aliases.map((s) => s.trim()).filter(Boolean)
+                    : existing.aliases,
+                ),
+                patch.ownerStatement !== undefined ? patch.ownerStatement.trim() : existing.ownerStatement,
+                patch.ownerEta !== undefined ? patch.ownerEta.trim() : existing.ownerEta,
+                patch.nextStep !== undefined ? patch.nextStep.trim() : existing.nextStep,
+                JSON.stringify(
+                  patch.blockers !== undefined
+                    ? patch.blockers.map((s) => s.trim()).filter(Boolean)
+                    : existing.blockers,
+                ),
+                patch.active !== undefined ? (patch.active ? 1 : 0) : existing.active ? 1 : 0,
+                now,
+                id,
+                patch.expectedUpdatedAt,
+              ]
+            : [
+                patch.name !== undefined ? patch.name.trim() : existing.name,
+                kind,
+                stage,
+                patch.health ?? existing.health,
+                nextPrivacyDomain,
+                patch.visibility ?? existing.visibility,
+                JSON.stringify(nextRoots),
+                JSON.stringify(
+                  patch.aliases !== undefined
+                    ? patch.aliases.map((s) => s.trim()).filter(Boolean)
+                    : existing.aliases,
+                ),
+                patch.ownerStatement !== undefined ? patch.ownerStatement.trim() : existing.ownerStatement,
+                patch.ownerEta !== undefined ? patch.ownerEta.trim() : existing.ownerEta,
+                patch.nextStep !== undefined ? patch.nextStep.trim() : existing.nextStep,
+                JSON.stringify(
+                  patch.blockers !== undefined
+                    ? patch.blockers.map((s) => s.trim()).filter(Boolean)
+                    : existing.blockers,
+                ),
+                patch.active !== undefined ? (patch.active ? 1 : 0) : existing.active ? 1 : 0,
+                now,
+                id,
+              ]),
+        );
+
+      if (Number(res.changes ?? 0) === 0 && patch.expectedUpdatedAt !== undefined) {
+        this.db.exec("ROLLBACK");
+        throw new WorkItemConflictError(
+          `项目「${existing.name}」已被并发更新，请刷新后重试`,
+        );
+      }
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    }
+
+    return this.getWorkItemById(id);
+  }
+
+  deleteWorkItem(id: string): boolean {
+    const now = new Date().toISOString();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const res = this.db.prepare("DELETE FROM work_items WHERE id = ?").run(id);
+      const deleted = Number(res.changes ?? 0) > 0;
+      if (deleted) {
+        // Clean dangling project references from contacts
+        const contactRows = this.db
+          .prepare("SELECT id, allowed_project_ids_json FROM contacts")
+          .all() as Array<{ id: string; allowed_project_ids_json: string }>;
+        const updateContactAcl = this.db.prepare(
+          "UPDATE contacts SET allowed_project_ids_json = ?, updated_at = ? WHERE id = ?",
+        );
+        for (const row of contactRows) {
+          const ids = safeJsonParse<string[]>(String(row.allowed_project_ids_json ?? "[]"), []);
+          if (ids.includes(id)) {
+            updateContactAcl.run(JSON.stringify(ids.filter((x) => x !== id)), now, row.id);
+          }
+        }
+      }
+      this.db.exec("COMMIT");
+      return deleted;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  /**
+   * P2-03: Updates verification freshness timestamp on an unchanged current snapshot
+   * without creating a redundant snapshot version.
+   */
+  touchWorkSnapshotVerifiedAt(snapshotId: string, verifiedAt: string): void {
+    this.db
+      .prepare(
+        "UPDATE work_progress_snapshots SET last_verified_at = ? WHERE id = ? AND is_current = 1",
+      )
+      .run(verifiedAt, snapshotId);
+  }
+
+  /**
+   * Atomically supersedes the current snapshot (`is_current=1` -> `0`) and inserts
+   * the new `is_current=1` snapshot. Never touches owner-locked fields (`ownerStatement`,
+   * `ownerEta`, `visibility`). Enforces config revision & monotonic `observedAt` inside
+   * `BEGIN IMMEDIATE` (P1-11).
+   */
+  commitWorkProgressSnapshot(input: {
+    workItemId: string;
+    sourceCoverage: WorkSourceCoverage;
+    fingerprint: string;
+    autoSummary: string;
+    externalSummary: string;
+    health: WorkItemHealth;
+    blockers: string[];
+    evidenceRefs: WorkEvidenceRef[];
+    sourcesOk: number;
+    sourcesTotal: number;
+    confidence: number;
+    observedAt?: string;
+    expectedItemUpdatedAt?: string;
+  }): WorkProgressSnapshot | null {
+    const now = new Date().toISOString();
+    const observedAt = input.observedAt ?? now;
+    const id = `wsnap_${randomUUID().slice(0, 12)}`;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const itemRow = this.db
+        .prepare("SELECT id, updated_at FROM work_items WHERE id = ? LIMIT 1")
+        .get(input.workItemId) as { id: string; updated_at: string } | undefined;
+      if (!itemRow) {
+        this.db.exec("ROLLBACK");
+        return null;
+      }
+      if (
+        input.expectedItemUpdatedAt !== undefined &&
+        itemRow.updated_at !== input.expectedItemUpdatedAt
+      ) {
+        this.db.exec("ROLLBACK");
+        return null;
+      }
+
+      const prev = this.db
+        .prepare(
+          "SELECT id, version, observed_at FROM work_progress_snapshots WHERE work_item_id = ? AND is_current = 1 LIMIT 1",
+        )
+        .get(input.workItemId) as { id: string; version: number; observed_at: string } | undefined;
+
+      // P1-11: Reject out-of-order older observations from overlapping scans
+      if (prev) {
+        const prevMs = Date.parse(prev.observed_at);
+        const nextMs = Date.parse(observedAt);
+        if (Number.isFinite(prevMs) && Number.isFinite(nextMs) && nextMs < prevMs) {
+          this.db.exec("ROLLBACK");
+          return null;
+        }
+      }
+
+      const maxVerRow = this.db
+        .prepare("SELECT MAX(version) as max_v FROM work_progress_snapshots WHERE work_item_id = ?")
+        .get(input.workItemId) as { max_v: number | null } | undefined;
+      const nextVersion = Number(maxVerRow?.max_v ?? 0) + 1;
+
+      if (prev) {
+        this.db
+          .prepare("UPDATE work_progress_snapshots SET is_current = 0 WHERE id = ?")
+          .run(prev.id);
+      }
+
+      this.db
+        .prepare(
+          `
+          INSERT INTO work_progress_snapshots (
+            id, work_item_id, version, supersedes_id, is_current,
+            source_coverage, fingerprint, auto_summary, external_summary,
+            health, blockers_json, evidence_refs_json,
+            sources_ok, sources_total, confidence, observed_at, last_verified_at, created_at
+          ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+        )
+        .run(
+          id,
+          input.workItemId,
+          nextVersion,
+          prev ? prev.id : null,
+          input.sourceCoverage,
+          input.fingerprint,
+          input.autoSummary,
+          input.externalSummary,
+          input.health,
+          JSON.stringify(input.blockers),
+          JSON.stringify(input.evidenceRefs),
+          input.sourcesOk,
+          input.sourcesTotal,
+          Math.max(0, Math.min(1, input.confidence)),
+          observedAt,
+          observedAt,
+          now,
+        );
+
+      // Update script-computed health on work_items without overwriting ownerStatement / ownerEta / visibility
+      this.db
+        .prepare("UPDATE work_items SET health = ?, updated_at = ? WHERE id = ?")
+        .run(input.health, now, input.workItemId);
+
+      this.db.exec("COMMIT");
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    }
+
+    return this.getCurrentWorkSnapshot(input.workItemId);
+  }
+
+  upsertWorkDrift(input: {
+    workItemId: string | null;
+    driftType: string;
+    severity: WorkDriftSeverity;
+    title: string;
+    detail: string;
+    fingerprint: string;
+  }): WorkDrift {
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare("SELECT * FROM work_drifts WHERE fingerprint = ?")
+      .get(input.fingerprint) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const existingStatus = String(existing.status);
+      // Acked drifts stay acked while the exact condition remains unchanged;
+      // previously resolved drifts reopen to 'open' if the condition recurs!
+      const nextStatus: WorkDriftStatus = existingStatus === "acked" ? "acked" : "open";
+      this.db
+        .prepare(
+          `
+          UPDATE work_drifts
+          SET severity = ?, title = ?, detail = ?, status = ?, last_seen_at = ?, resolved_at = NULL
+          WHERE id = ?
+        `,
+        )
+        .run(
+          input.severity,
+          input.title,
+          input.detail,
+          nextStatus,
+          now,
+          String(existing.id),
+        );
+      return this.getWorkDriftById(String(existing.id))!;
+    }
+
+    const id = `wdrf_${randomUUID().slice(0, 12)}`;
+    this.db
+      .prepare(
+        `
+        INSERT INTO work_drifts (
+          id, work_item_id, drift_type, severity, title, detail, status,
+          fingerprint, first_seen_at, last_seen_at, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, NULL)
+      `,
+      )
+      .run(
+        id,
+        input.workItemId,
+        input.driftType,
+        input.severity,
+        input.title,
+        input.detail,
+        input.fingerprint,
+        now,
+        now,
+      );
+    return this.getWorkDriftById(id)!;
+  }
+
+  autoConvergeWorkDrifts(activeFingerprints: Set<string>, scopedWorkItemId?: string): number {
+    const now = new Date().toISOString();
+    const rows = (
+      scopedWorkItemId
+        ? this.db
+            .prepare(
+              "SELECT id, fingerprint FROM work_drifts WHERE status IN ('open', 'acked') AND work_item_id = ?",
+            )
+            .all(scopedWorkItemId)
+        : this.db
+            .prepare("SELECT id, fingerprint FROM work_drifts WHERE status IN ('open', 'acked')")
+            .all()
+    ) as Array<{ id: string; fingerprint: string }>;
+
+    let resolvedCount = 0;
+    const stmt = this.db.prepare(
+      "UPDATE work_drifts SET status = 'resolved', resolved_at = ? WHERE id = ?",
+    );
+    for (const r of rows) {
+      if (!activeFingerprints.has(r.fingerprint)) {
+        stmt.run(now, r.id);
+        resolvedCount += 1;
+      }
+    }
+    return resolvedCount;
+  }
+
+  getWorkDriftById(id: string): WorkDrift | null {
+    const row = this.db
+      .prepare("SELECT * FROM work_drifts WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapWorkDriftRow(row) : null;
+  }
+
+  listWorkDrifts(status?: WorkDriftStatus): WorkDrift[] {
+    const rows = (
+      status
+        ? this.db
+            .prepare("SELECT * FROM work_drifts WHERE status = ? ORDER BY last_seen_at DESC")
+            .all(status)
+        : this.db
+            .prepare(
+              "SELECT * FROM work_drifts ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'acked' THEN 1 ELSE 2 END, last_seen_at DESC LIMIT 100",
+            )
+            .all()
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapWorkDriftRow(r));
+  }
+
+  updateWorkDriftStatus(id: string, status: "acked" | "resolved"): WorkDrift | null {
+    const existing = this.getWorkDriftById(id);
+    if (!existing) return null;
+    const now = new Date().toISOString();
+    this.db
+      .prepare("UPDATE work_drifts SET status = ?, resolved_at = ? WHERE id = ?")
+      .run(status, status === "resolved" ? now : null, id);
+    return this.getWorkDriftById(id);
+  }
+
+  recordWorkReconcileRun(input: {
+    scope?: "full" | "single";
+    targetWorkItemId?: string | null;
+    startedAt: string;
+    finishedAt: string;
+    ok: boolean;
+    sourcesTotal: number;
+    sourcesOk: number;
+    sources: WorkSourceCheck[];
+    scannedItems: number;
+    changedItems: number;
+    driftsOpen: number;
+    error: string | null;
+  }): WorkReconcileRun {
+    const id = `wrun_${randomUUID().slice(0, 12)}`;
+    const scope = input.scope ?? "full";
+    this.db
+      .prepare(
+        `
+        INSERT INTO work_reconcile_runs (
+          id, scope, target_work_item_id, started_at, finished_at, ok, sources_total, sources_ok,
+          sources_json, scanned_items, changed_items, drifts_open, error
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `,
+      )
+      .run(
+        id,
+        scope,
+        input.targetWorkItemId ?? null,
+        input.startedAt,
+        input.finishedAt,
+        input.ok ? 1 : 0,
+        input.sourcesTotal,
+        input.sourcesOk,
+        JSON.stringify(input.sources),
+        input.scannedItems,
+        input.changedItems,
+        input.driftsOpen,
+        input.error,
+      );
+    const row = this.db
+      .prepare("SELECT * FROM work_reconcile_runs WHERE id = ?")
+      .get(id) as Record<string, unknown>;
+    return this.mapWorkReconcileRunRow(row);
+  }
+
+  getLatestWorkReconcileRun(scope?: "full" | "single"): WorkReconcileRun | null {
+    const row = (
+      scope
+        ? this.db
+            .prepare(
+              "SELECT * FROM work_reconcile_runs WHERE scope = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            )
+            .get(scope)
+        : this.db
+            .prepare("SELECT * FROM work_reconcile_runs ORDER BY started_at DESC, rowid DESC LIMIT 1")
+            .get()
+    ) as Record<string, unknown> | undefined;
+    return row ? this.mapWorkReconcileRunRow(row) : null;
+  }
+
+  buildWorkBoardTrustHeader(now: Date = new Date()): WorkBoardTrustHeader {
+    const settings = this.getSettings();
+    // P1-10: Board-level trust strictly tracks full-board reconciliation runs
+    const lastRun = this.getLatestWorkReconcileRun("full");
+    const openDrifts = this.listWorkDrifts("open");
+    const reasons: string[] = [];
+
+    if (!lastRun) {
+      return {
+        trustDegraded: true,
+        reasons: ["尚未执行过全量工作大盘增量对账"],
+        sourcesOk: 0,
+        sourcesTotal: 0,
+        lastReconcileAt: null,
+        ageMinutes: null,
+        openDriftsCount: openDrifts.length,
+      };
+    }
+
+    const finishedMs = Date.parse(lastRun.finishedAt);
+    const ageMinutes = Number.isFinite(finishedMs)
+      ? Math.max(0, Math.floor((now.getTime() - finishedMs) / 60_000))
+      : null;
+
+    if (!lastRun.ok || lastRun.sourcesOk < lastRun.sourcesTotal) {
+      reasons.push(
+        `上轮对账源不完整（${lastRun.sourcesOk}/${lastRun.sourcesTotal} 可达）`,
+      );
+    }
+    if (ageMinutes !== null && ageMinutes > settings.workSoftTtlMinutes) {
+      reasons.push(
+        `大盘快照已陈旧 ${ageMinutes} 分钟（软阈值 ${settings.workSoftTtlMinutes} 分钟）`,
+      );
+    }
+    if (openDrifts.some((d) => d.severity === "critical" || d.severity === "high")) {
+      reasons.push(`存在未处理高优漂移（共 ${openDrifts.length} 条待处理）`);
+    }
+
+    return {
+      trustDegraded: reasons.length > 0,
+      reasons,
+      sourcesOk: lastRun.sourcesOk,
+      sourcesTotal: lastRun.sourcesTotal,
+      lastReconcileAt: lastRun.finishedAt,
+      ageMinutes,
+      openDriftsCount: openDrifts.length,
+    };
+  }
+
+  /**
+   * Centralized, strict 4-tier Audience ACL evaluation (P0-04, P1-01).
+   * Enforces `item.visibility` as a MAXIMUM ceiling:
+   * - `private_only`: NEVER visible in IM.
+   * - `external_safe`: visible ONLY when `ownerStatement` is non-empty, ALWAYS projected as `external_safe`.
+   * - `cross_dept_summary`: visible ONLY to direct colleague/boss in the same domain, NEVER upgraded to `team_internal` even if bound.
+   * - `team_internal`: visible ONLY to direct colleague/boss in the same domain AND explicitly bound in `allowedProjectIds`.
+   */
+  evaluateContactProjectAccess(
+    contact: Contact,
+    channel: Channel,
+    item: WorkItem,
+  ): WorkVisibility | null {
+    if (!item.active) return null;
+    if (contact.channelId !== channel.id) return null;
+    if (channel.privacyDomain !== item.privacyDomain) return null;
+    if (item.visibility === "private_only") return null;
+
+    if (item.visibility === "external_safe") {
+      return item.ownerStatement.trim().length > 0 ? "external_safe" : null;
+    }
+
+    const isDirectInternalColleague =
+      contact.chatType === "direct" &&
+      (contact.relationTag === "colleague" || contact.relationTag === "boss");
+    if (!isDirectInternalColleague) {
+      return null;
+    }
+
+    if (item.visibility === "cross_dept_summary") {
+      return "cross_dept_summary";
+    }
+
+    // item.visibility === "team_internal"
+    return contact.allowedProjectIds.includes(item.id) ? "team_internal" : null;
+  }
+
+  /**
+   * 4-Tier Audience ACL Projection for Pi Agent & Drafter (FR-605, SEC-601/603, P0-04, P1-03, P1-10).
+   * Closure-bound by caller to (privacyDomain, contact) so LLM arguments can never elevate access.
+   */
+  async queryWorkDashboard(
+    query: string,
+    privacyDomain: PrivacyDomain,
+    contactId: string,
+    limit: number = 5,
+    probedWorkItemIds?: Set<string>,
+    now: Date = new Date(),
+  ): Promise<WorkProgressCardForPrompt[]> {
+    const contact = this.getContactById(contactId);
+    if (!contact) return [];
+    const channel = this.getChannelById(contact.channelId);
+    if (!channel || channel.privacyDomain !== privacyDomain) return [];
+
+    const settings = this.getSettings();
+    const trust = this.buildWorkBoardTrustHeader(now);
+    const openHighDriftsByItem = new Set(
+      this.listWorkDrifts("open")
+        .filter((d) => (d.severity === "high" || d.severity === "critical") && d.workItemId)
+        .map((d) => d.workItemId!),
+    );
+    const items = this.listWorkItems({ privacyDomain, activeOnly: true });
+    if (items.length === 0) return [];
+
+    const normQuery = query.trim().toLowerCase();
+    const queryTokens = normQuery
+      .split(/[\s,，。？?!！、/：:;；\-_()（）【】\[\]]+/)
+      .filter((t) => t.length >= 2);
+
+    const scored: Array<{ card: WorkProgressCardForPrompt; score: number }> = [];
+
+    for (const item of items) {
+      const visibilityApplied = this.evaluateContactProjectAccess(contact, channel, item);
+      if (!visibilityApplied) continue;
+
+      const snap = item.currentSnapshot ?? null;
+      const observedAt = snap?.observedAt ?? item.updatedAt;
+      const effectiveVerifiedAt = snap?.lastVerifiedAt ?? observedAt;
+      const verifiedMs = Date.parse(effectiveVerifiedAt);
+      const ageMinutes = Number.isFinite(verifiedMs)
+        ? Math.max(0, Math.floor((now.getTime() - verifiedMs) / 60_000))
+        : 9999;
+      const isStale =
+        visibilityApplied === "external_safe"
+          ? false
+          : !snap || ageMinutes > settings.workSoftTtlMinutes;
+
+      // P0-04: Distinct, field-allowlisted projections per audience tier
+      let stage = "";
+      let summary = "";
+      let ownerStatement = "";
+      let ownerEta = "";
+      let nextStep = "";
+      let blockers: string[] = [];
+      let evidenceRefs: WorkEvidenceRef[] = [];
+
+      if (visibilityApplied === "external_safe") {
+        // Strictly ONLY ownerStatement; omit internal stage, unapproved ownerEta, blockers, nextStep, git refs
+        stage = "";
+        summary = item.ownerStatement.trim();
+        ownerStatement = item.ownerStatement.trim();
+        ownerEta = "";
+        nextStep = "";
+        blockers = [];
+        evidenceRefs = [
+          {
+            source: "owner",
+            refId: item.id,
+            label: "机主签发对外口径",
+            timestamp: item.updatedAt,
+          },
+        ];
+      } else if (visibilityApplied === "cross_dept_summary") {
+        stage = item.stage;
+        summary =
+          item.ownerStatement.trim() ||
+          snap?.externalSummary.trim() ||
+          `当前处于「${item.stage}」阶段`;
+        ownerStatement = item.ownerStatement.trim();
+        ownerEta = item.ownerEta.trim();
+        nextStep = item.nextStep.trim();
+        blockers = [];
+        evidenceRefs = [];
+      } else {
+        // team_internal
+        stage = item.stage;
+        summary =
+          item.ownerStatement.trim() ||
+          snap?.autoSummary.trim() ||
+          `当前处于「${item.stage}」阶段`;
+        ownerStatement = item.ownerStatement.trim();
+        ownerEta = item.ownerEta.trim();
+        nextStep = item.nextStep.trim();
+        blockers = item.blockers.length > 0 ? item.blockers : (snap?.blockers ?? []);
+        evidenceRefs = snap?.evidenceRefs ?? [];
+      }
+
+      // P1-03: Strict relevance matching — zero-relevance projects are NEVER returned for non-empty queries
+      const haystack = [
+        item.name,
+        item.slug,
+        ...item.aliases,
+        stage,
+        summary,
+        nextStep,
+      ]
+        .join(" ")
+        .toLowerCase();
+
+      let relevanceScore = 0;
+      let explicitMatch = false;
+      if (normQuery) {
+        if (normQuery.includes(item.name.toLowerCase()) || item.name.toLowerCase().includes(normQuery)) {
+          relevanceScore += 10;
+          explicitMatch = true;
+        }
+        if (item.slug.length >= 3 && normQuery.includes(item.slug.toLowerCase())) {
+          relevanceScore += 9;
+          explicitMatch = true;
+        }
+        for (const alias of item.aliases) {
+          const al = alias.trim().toLowerCase();
+          if (al.length >= 2 && normQuery.includes(al)) {
+            relevanceScore += 9;
+            explicitMatch = true;
+          }
+        }
+        for (const tok of queryTokens) {
+          if (haystack.includes(tok)) {
+            relevanceScore += 3;
+          }
+        }
+        if (relevanceScore === 0) {
+          continue;
+        }
+      } else {
+        relevanceScore = 1;
+      }
+
+      const itemSnapDegraded =
+        Boolean(snap && snap.sourcesTotal > 0 && snap.sourcesOk < snap.sourcesTotal) ||
+        openHighDriftsByItem.has(item.id);
+      const isBoardDegraded =
+        visibilityApplied === "external_safe" ? false : trust.trustDegraded || itemSnapDegraded;
+      const sourceCoverage: WorkSourceCoverage =
+        visibilityApplied === "external_safe"
+          ? "manual_owner"
+          : (snap?.sourceCoverage ?? "manual_owner");
+
+      const card: WorkProgressCardForPrompt = {
+        workItemId: item.id,
+        snapshotId: snap?.id ?? null,
+        name: item.name,
+        kind: item.kind,
+        stage,
+        health: item.health,
+        visibilityApplied,
+        summary,
+        ownerStatement,
+        ownerEta,
+        nextStep,
+        blockers,
+        evidenceRefs,
+        sourceCoverage,
+        observedAt,
+        ageMinutes,
+        isStale,
+        isBoardDegraded,
+        onDemandProbeUsed:
+          Boolean(probedWorkItemIds?.has(item.id)) || sourceCoverage === "shallow_probe",
+        explicitMatch,
+      };
+
+      const sortScore = relevanceScore + (contact.allowedProjectIds.includes(item.id) ? 2 : 0);
+      scored.push({ card, score: sortScore });
+    }
+
+    return scored
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return a.card.ageMinutes - b.card.ageMinutes;
+      })
+      .slice(0, Math.max(1, Math.min(10, limit)))
+      .map((s) => s.card);
   }
 }

@@ -2,6 +2,12 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  WORK_SCAN_INTERVAL_DEFAULT,
+  WORK_SCAN_INTERVAL_MAX,
+  WORK_SCAN_INTERVAL_MIN,
+  WORK_SOFT_TTL_DEFAULT,
+  WORK_SOFT_TTL_MAX,
+  WORK_SOFT_TTL_MIN,
   formatReplyWithDisclosure,
   type AuditLog,
   type Channel,
@@ -311,6 +317,18 @@ export function SettingsAuditView({
   const [desktopSuppressInFocus, setDesktopSuppressInFocus] = useState<boolean>(
     settings?.desktopSuppressInFocus ?? true,
   );
+  const [workScanEnabled, setWorkScanEnabled] = useState<boolean>(
+    settings?.workScanEnabled ?? true,
+  );
+  const [workShallowProbeEnabled, setWorkShallowProbeEnabled] = useState<boolean>(
+    settings?.workShallowProbeEnabled ?? true,
+  );
+  const [workScanIntervalMinutesInput, setWorkScanIntervalMinutesInput] = useState<string>(
+    String(settings?.workScanIntervalMinutes ?? WORK_SCAN_INTERVAL_DEFAULT),
+  );
+  const [workSoftTtlMinutesInput, setWorkSoftTtlMinutesInput] = useState<string>(
+    String(settings?.workSoftTtlMinutes ?? WORK_SOFT_TTL_DEFAULT),
+  );
   const [timingDirty, setTimingDirty] = useState<boolean>(false);
   const [savingTiming, setSavingTiming] = useState<boolean>(false);
 
@@ -406,6 +424,14 @@ export function SettingsAuditView({
     setDesktopNotifyL1(settings.desktopNotifyL1 ?? true);
     setDesktopNotifySound(settings.desktopNotifySound ?? false);
     setDesktopSuppressInFocus(settings.desktopSuppressInFocus ?? true);
+    setWorkScanEnabled(settings.workScanEnabled ?? true);
+    setWorkShallowProbeEnabled(settings.workShallowProbeEnabled ?? true);
+    setWorkScanIntervalMinutesInput(
+      String(settings.workScanIntervalMinutes ?? WORK_SCAN_INTERVAL_DEFAULT),
+    );
+    setWorkSoftTtlMinutesInput(
+      String(settings.workSoftTtlMinutes ?? WORK_SOFT_TTL_DEFAULT),
+    );
   }, [settings, timingDirty]);
 
   useEffect(() => {
@@ -908,11 +934,15 @@ export function SettingsAuditView({
     const parsedBuffer = Number(l1BufferSecondsInput.trim());
     const parsedThreshold = Number(l1ConfidenceThresholdInput.trim());
     const parsedMaxSends = Number(maxSendsPerContactPerHourInput.trim());
+    const parsedWorkScanInterval = Number(workScanIntervalMinutesInput.trim());
+    const parsedWorkSoftTtl = Number(workSoftTtlMinutesInput.trim());
     if (
       !Number.isFinite(parsedDebounce) ||
       !Number.isFinite(parsedBuffer) ||
       !Number.isFinite(parsedThreshold) ||
-      !Number.isFinite(parsedMaxSends)
+      !Number.isFinite(parsedMaxSends) ||
+      !Number.isFinite(parsedWorkScanInterval) ||
+      !Number.isFinite(parsedWorkSoftTtl)
     ) {
       onNotify("请输入合法数字", "error");
       return;
@@ -949,6 +979,16 @@ export function SettingsAuditView({
         desktopNotifyL1,
         desktopNotifySound,
         desktopSuppressInFocus,
+        workScanEnabled,
+        workShallowProbeEnabled,
+        workScanIntervalMinutes: Math.max(
+          WORK_SCAN_INTERVAL_MIN,
+          Math.min(WORK_SCAN_INTERVAL_MAX, Math.round(parsedWorkScanInterval)),
+        ),
+        workSoftTtlMinutes: Math.max(
+          WORK_SOFT_TTL_MIN,
+          Math.min(WORK_SOFT_TTL_MAX, Math.round(parsedWorkSoftTtl)),
+        ),
       });
       setTimingDirty(false);
       onSettingsUpdated(updated);
@@ -2403,6 +2443,73 @@ export function SettingsAuditView({
                   />
                   <span>轻提示音</span>
                 </label>
+              </div>
+            </div>
+
+            <div className="border-t border-black/[0.06] pt-4">
+              <div className="mb-3">
+                <h3 className="text-[13.5px] font-semibold text-neutral-900">
+                  工作进展记忆与按需浅探（Phase 6）
+                </h3>
+                <p className="mt-0.5 text-[12px] text-neutral-500">
+                  定时增量对账已登记的白名单项目目录；当对方询问进度且快照缺失/陈旧时，仅做 git 元数据只读浅探并强制转人工确认。
+                </p>
+              </div>
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex items-center gap-2.5 rounded-lg border border-black/[0.06] px-3 py-2 text-[12.5px] text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={workScanEnabled}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setWorkScanEnabled(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-neutral-300"
+                  />
+                  <span>启用后台定时增量扫描核心工作大盘</span>
+                </label>
+                <label className="flex items-center gap-2.5 rounded-lg border border-black/[0.06] px-3 py-2 text-[12.5px] text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={workShallowProbeEnabled}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setWorkShallowProbeEnabled(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-neutral-300"
+                  />
+                  <span>回复前允许对授权项目按需 git 浅探（强制 L2）</span>
+                </label>
+              </div>
+              <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div>
+                  <label className="mb-1 block text-[12px] text-neutral-500">扫描周期 (分钟)</label>
+                  <input
+                    type="number"
+                    min={WORK_SCAN_INTERVAL_MIN}
+                    max={WORK_SCAN_INTERVAL_MAX}
+                    value={workScanIntervalMinutesInput}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setWorkScanIntervalMinutesInput(e.target.value);
+                    }}
+                    className="workbench-input font-mono text-[13px]"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[12px] text-neutral-500">快照新鲜度 TTL (分钟)</label>
+                  <input
+                    type="number"
+                    min={WORK_SOFT_TTL_MIN}
+                    max={WORK_SOFT_TTL_MAX}
+                    value={workSoftTtlMinutesInput}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setWorkSoftTtlMinutesInput(e.target.value);
+                    }}
+                    className="workbench-input font-mono text-[13px]"
+                  />
+                </div>
               </div>
             </div>
           </section>

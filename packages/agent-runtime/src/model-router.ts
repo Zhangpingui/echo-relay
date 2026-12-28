@@ -29,8 +29,14 @@ import {
   type Memory,
   type Message,
   type StyleFeedback,
+  type WorkProgressCardForPrompt,
 } from "@echo-relay/shared";
-import { memoryToCitation, messageToCitation, styleFeedbackToCitation } from "./tools.js";
+import {
+  memoryToCitation,
+  messageToCitation,
+  styleFeedbackToCitation,
+  workProgressToCitation,
+} from "./tools.js";
 import type { PrefetchedContext, ReadonlyToolDetails } from "./types.js";
 
 const EMPTY_USAGE: Usage = {
@@ -314,6 +320,7 @@ function synthesizeMockDraftPayload(params: {
   historyMessages: Message[];
   recentMessages: Message[];
   styleFeedback: StyleFeedback[];
+  workProgressCards?: WorkProgressCardForPrompt[];
   incomingMessageIds: Set<string>;
   executionPath: ExecutionPath;
 }): {
@@ -330,6 +337,7 @@ function synthesizeMockDraftPayload(params: {
     historyMessages,
     recentMessages,
     styleFeedback,
+    workProgressCards = [],
     incomingMessageIds,
     executionPath,
   } = params;
@@ -355,7 +363,47 @@ function synthesizeMockDraftPayload(params: {
   for (const fb of styleFeedback.slice(0, 2)) {
     citations.push(styleFeedbackToCitation(fb));
   }
+  for (const card of workProgressCards.slice(0, 2)) {
+    citations.push(workProgressToCitation(card));
+  }
   const uniqueCitations = deduplicateCitations(citations);
+
+  // Case 1b: Grounded Work-Progress query hit
+  const isProgressQuery = /(?:进展|进度|做到哪|修完了吗|上线|发版|卡在哪|阻塞|排期|什么时候好|status|progress|eta)/i.test(
+    combinedText,
+  );
+  if (isProgressQuery && workProgressCards.length > 0 && !detectedNegativeEmotion) {
+    const topCard = workProgressCards[0];
+    // P0-04: External audience strictly receives ONLY owner-approved statement (never stage or unapproved ETA)
+    let core: string;
+    let conciseCore: string;
+    if (topCard.visibilityApplied === "external_safe") {
+      core = topCard.summary;
+      conciseCore = topCard.summary;
+    } else {
+      const baseText = topCard.summary;
+      const etaPart = topCard.ownerEta ? `，预计交付：${topCard.ownerEta}` : "";
+      core = `「${topCard.name}」目前处于${topCard.stage}：${baseText}${etaPart}`;
+      conciseCore = `${baseText}${etaPart}`;
+    }
+    const usedShallow = topCard.onDemandProbeUsed || topCard.sourceCoverage === "shallow_probe";
+    const confidence = topCard.isStale || usedShallow ? 0.78 : 0.91;
+    const uncertaintyReason = usedShallow
+      ? "基于按需浅探获取的 Git 元数据生成，建议人工确认后发出"
+      : topCard.isStale
+        ? `引用的工作大盘快照已过 ${topCard.ageMinutes} 分钟，请人工核对最新状态`
+        : "";
+    return {
+      draftCandidates: [
+        applyToneWrapper(core, contact, styleFeedback, "primary"),
+        applyToneWrapper(conciseCore, contact, styleFeedback, "concise"),
+      ],
+      confidence,
+      uncertaintyReason,
+      citations: uniqueCitations,
+      detectedNegativeEmotion: false,
+    };
+  }
 
   // Case 1: Negative emotion -> de-escalate & lower confidence
   if (detectedNegativeEmotion) {
@@ -560,6 +608,7 @@ function collectToolResultsFromTranscript(context: TranscriptContext): {
   historyMessages: Message[];
   recentMessages: Message[];
   styleFeedback: StyleFeedback[];
+  workProgressCards: WorkProgressCardForPrompt[];
   contactProfile: Contact | null;
 } {
   const calledToolNames = new Set<string>();
@@ -567,6 +616,7 @@ function collectToolResultsFromTranscript(context: TranscriptContext): {
   const historyMessages: Message[] = [];
   const recentMessages: Message[] = [];
   const styleFeedback: StyleFeedback[] = [];
+  const workProgressCards: WorkProgressCardForPrompt[] = [];
   let contactProfile: Contact | null = null;
 
   for (const msg of context.messages) {
@@ -589,6 +639,9 @@ function collectToolResultsFromTranscript(context: TranscriptContext): {
     if (Array.isArray(details.styleFeedback)) {
       styleFeedback.push(...details.styleFeedback);
     }
+    if (Array.isArray(details.workProgressCards)) {
+      workProgressCards.push(...details.workProgressCards);
+    }
     if (details.contactProfile) {
       contactProfile = details.contactProfile;
     }
@@ -600,6 +653,7 @@ function collectToolResultsFromTranscript(context: TranscriptContext): {
     historyMessages,
     recentMessages,
     styleFeedback,
+    workProgressCards,
     contactProfile,
   };
 }
@@ -627,6 +681,7 @@ function createMockStreamFn(runtimeCtx: MockStreamRuntimeContext): StreamFn {
             historyMessages: pref?.historyHits ?? [],
             recentMessages: pref?.recentThread ?? [],
             styleFeedback: pref?.styleFeedback ?? [],
+            workProgressCards: pref?.workProgressCards ?? [],
             incomingMessageIds: runtimeCtx.incomingMessageIds,
             executionPath: "workflow",
           });
@@ -688,6 +743,19 @@ function createMockStreamFn(runtimeCtx: MockStreamRuntimeContext): StreamFn {
               }),
             );
           }
+          if (
+            availableToolNames.has("query_work_dashboard") &&
+            /(?:进展|进度|做到哪|修完了吗|上线|发版|卡在哪|阻塞|排期|什么时候好|status|progress|eta)/i.test(
+              runtimeCtx.combinedText,
+            )
+          ) {
+            calls.push(
+              fauxToolCall("query_work_dashboard", {
+                query: extractSearchQuery(runtimeCtx.combinedText, "memory") || runtimeCtx.combinedText.slice(0, 32),
+                limit: 4,
+              }),
+            );
+          }
           if (calls.length > 0) {
             const msg = buildMockAssistantMessage(model, calls, "toolUse");
             emitAssistantMessage(stream, msg);
@@ -719,6 +787,7 @@ function createMockStreamFn(runtimeCtx: MockStreamRuntimeContext): StreamFn {
           historyMessages: gathered.historyMessages,
           recentMessages: gathered.recentMessages,
           styleFeedback: gathered.styleFeedback,
+          workProgressCards: gathered.workProgressCards,
           incomingMessageIds: runtimeCtx.incomingMessageIds,
           executionPath: "pi_agent_readonly",
         });

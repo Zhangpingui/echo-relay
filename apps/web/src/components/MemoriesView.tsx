@@ -8,7 +8,9 @@ import type {
   Memory,
   MemoryType,
   StyleFeedback,
+  WorkDashboardResponse,
 } from "@echo-relay/shared";
+import { WorkDashboardPanel } from "@/components/WorkDashboardPanel";
 import {
   Check,
   Loader2,
@@ -44,6 +46,11 @@ interface MemoriesViewProps {
   feedback: StyleFeedback[];
   suggestions: LearningSuggestion[];
   contacts: Contact[];
+  workDashboard: WorkDashboardResponse | null;
+  workDashboardLoading?: boolean;
+  workDashboardError?: string | null;
+  onWorkDashboardChanged: (next: WorkDashboardResponse) => void;
+  onRefreshWorkDashboard: () => Promise<void>;
   onMemoryCreated: (memory: Memory) => void;
   onMemoryUpdated: (memory: Memory) => void;
   onMemoryDeleted: (memoryId: string) => void;
@@ -52,7 +59,7 @@ interface MemoriesViewProps {
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
 
-type MemorySubTab = "memories" | "feedback" | "suggestions";
+type MemorySubTab = "work" | "memories" | "feedback" | "suggestions";
 
 const MEMORY_TYPES: MemoryType[] = ["rule", "faq", "fact", "persona"];
 
@@ -61,6 +68,11 @@ export function MemoriesView({
   feedback,
   suggestions,
   contacts,
+  workDashboard,
+  workDashboardLoading = false,
+  workDashboardError = null,
+  onWorkDashboardChanged,
+  onRefreshWorkDashboard,
   onMemoryCreated,
   onMemoryUpdated,
   onMemoryDeleted,
@@ -68,7 +80,7 @@ export function MemoriesView({
   onSuggestionsUpdated,
   onNotify,
 }: MemoriesViewProps) {
-  const [subTab, setSubTab] = useState<MemorySubTab>("memories");
+  const [subTab, setSubTab] = useState<MemorySubTab>("work");
 
   // Create form state
   const [memoryType, setMemoryType] = useState<MemoryType>("faq");
@@ -343,6 +355,23 @@ export function MemoriesView({
           <button
             type="button"
             role="tab"
+            aria-selected={subTab === "work"}
+            onClick={() => setSubTab("work")}
+            className={`-mb-px inline-flex items-center gap-1.5 border-b-2 pb-3 text-[13.5px] transition-colors ${
+              subTab === "work"
+                ? "border-neutral-950 font-medium text-neutral-950"
+                : "border-transparent text-neutral-500 hover:text-neutral-900"
+            }`}
+          >
+            <span>工作大盘</span>
+            <span className="font-mono tabular-nums text-[11.5px] text-neutral-400">
+              {workDashboard?.items.length ?? 0}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            role="tab"
             aria-selected={subTab === "memories"}
             onClick={() => setSubTab("memories")}
             className={`-mb-px inline-flex items-center gap-1.5 border-b-2 pb-3 text-[13.5px] transition-colors ${
@@ -404,6 +433,18 @@ export function MemoriesView({
           </p>
         )}
       </div>
+
+      {/* SUB-TAB 0: CORE WORK DASHBOARD (Phase 6) */}
+      {subTab === "work" && (
+        <WorkDashboardPanel
+          dashboard={workDashboard}
+          loading={workDashboardLoading}
+          loadError={workDashboardError}
+          onDashboardChanged={onWorkDashboardChanged}
+          onRefreshDashboard={onRefreshWorkDashboard}
+          onNotify={onNotify}
+        />
+      )}
 
       {/* SUB-TAB 1: MEMORIES */}
       {subTab === "memories" && (

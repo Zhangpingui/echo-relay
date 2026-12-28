@@ -8,6 +8,7 @@ import {
   type PendingAction,
   type PolishPreset,
   type SystemSettings,
+  type WorkItem,
 } from "@echo-relay/shared";
 import {
   AlertOctagon,
@@ -22,6 +23,7 @@ import {
   KeyRound,
   Loader2,
   MessageSquare,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Square,
@@ -33,6 +35,8 @@ import {
   cancelBufferAction,
   getAction,
   polishAction,
+  promoteWorkStatement,
+  refreshWorkForAction,
   rejectAction,
 } from "@/lib/api";
 import {
@@ -49,6 +53,8 @@ interface WorkbenchViewProps {
   contacts: Contact[];
   channels: Channel[];
   settings: SystemSettings | null;
+  workItems?: WorkItem[];
+  onRefreshWorkDashboard?: () => Promise<void>;
   l1BufferSeconds: number;
   selectedActionId: string | null;
   fallbackActionId: string | null;
@@ -94,6 +100,8 @@ export function WorkbenchView({
   contacts,
   channels,
   settings,
+  workItems = [],
+  onRefreshWorkDashboard,
   l1BufferSeconds,
   selectedActionId,
   fallbackActionId,
@@ -110,6 +118,14 @@ export function WorkbenchView({
   const [editorMap, setEditorMap] = useState<Record<string, ActionEditorState>>(
     {},
   );
+  const [refreshingWorkActionId, setRefreshingWorkActionId] = useState<string | null>(null);
+  const [promotePrompt, setPromotePrompt] = useState<{
+    actionId: string;
+    candidates: Array<{ id: string; name: string }>;
+    selectedWorkItemId: string;
+    text: string;
+  } | null>(null);
+  const [promotingWork, setPromotingWork] = useState<boolean>(false);
   const [customInstructionByActionId, setCustomInstructionByActionId] =
     useState<Record<string, string>>({});
 
@@ -208,6 +224,7 @@ export function WorkbenchView({
 
   // Expand reasoning automatically ONLY for L3 / failed & auto-scroll to newest message like native IM
   useEffect(() => {
+    setPromotePrompt((curr) => (curr && curr.actionId === selectedAction?.id ? curr : null));
     if (selectedAction) {
       setReasoningOpen(
         selectedAction.riskLevel === "L3" || selectedAction.status === "failed",
@@ -470,6 +487,52 @@ export function WorkbenchView({
         diffPct > 0 ? `已发出，已记录风格偏好 (${diffPct}%)` : "已发出",
         "success",
       );
+
+      // Phase 6 / P1-14: Bind statement promotion strictly to cited/same-domain projects of this action
+      const contactForAction =
+        contacts.find((c) => c.id === action.contactId) ?? action.contact;
+      const channelForAction =
+        channels.find((ch) => ch.id === action.channelId) ?? action.channel;
+      const citedWorkIds = new Set(
+        action.citations
+          .filter((c) => c.sourceType === "work_progress")
+          .map((c) => c.sourceId),
+      );
+      const citedCandidates = workItems.filter(
+        (w) =>
+          w.active &&
+          citedWorkIds.has(w.id) &&
+          (!channelForAction || w.privacyDomain === channelForAction.privacyDomain),
+      );
+      const fallbackAuthorized =
+        citedCandidates.length === 0 &&
+        contactForAction?.chatType === "direct" &&
+        (contactForAction.relationTag === "colleague" || contactForAction.relationTag === "boss")
+          ? workItems.filter(
+              (w) =>
+                w.active &&
+                w.visibility !== "private_only" &&
+                contactForAction.allowedProjectIds?.includes(w.id) &&
+                (!channelForAction || w.privacyDomain === channelForAction.privacyDomain) &&
+                (action.triggerSummary.toLowerCase().includes(w.name.toLowerCase()) ||
+                  w.aliases.some(
+                    (a) =>
+                      a.trim().length >= 2 &&
+                      action.triggerSummary.toLowerCase().includes(a.trim().toLowerCase()),
+                  )),
+            )
+          : [];
+      const candidates = (citedCandidates.length > 0 ? citedCandidates : fallbackAuthorized).map(
+        (w) => ({ id: w.id, name: w.name }),
+      );
+      if (candidates.length > 0 && finalText.trim().length >= 4) {
+        setPromotePrompt({
+          actionId: action.id,
+          candidates,
+          selectedWorkItemId: candidates.length === 1 ? candidates[0].id : "",
+          text: finalText.trim(),
+        });
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "发送失败", "error");
     } finally {
@@ -955,6 +1018,141 @@ export function WorkbenchView({
                   <ChevronRight className="h-3.5 w-3.5 opacity-60" strokeWidth={1.75} />
                 )}
               </button>
+
+              {selectedIsEditable &&
+                selectedContact &&
+                (selectedContact.allowedProjectIds?.length ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    disabled={refreshingWorkActionId === selectedAction.id}
+                    onClick={async () => {
+                      setRefreshingWorkActionId(selectedAction.id);
+                      try {
+                        const res = await refreshWorkForAction(selectedAction.id);
+                        onActionUpdated(res.action);
+                        setEditorMap((prev) => {
+                          const existing = prev[selectedAction.id];
+                          const prevText = existing?.text ?? selectedAction.selectedDraft;
+                          const nextText =
+                            res.action.selectedDraft ||
+                            res.action.draftCandidates[0] ||
+                            prevText;
+                          return {
+                            ...prev,
+                            [selectedAction.id]: {
+                              text: nextText,
+                              undoStack:
+                                prevText && prevText !== nextText
+                                  ? [
+                                      ...(existing?.undoStack ?? []),
+                                      {
+                                        text: prevText,
+                                        lastPolishTag: existing?.lastPolishTag,
+                                        lastInstruction: existing?.lastInstruction,
+                                      },
+                                    ].slice(-10)
+                                  : existing?.undoStack ?? [],
+                              activeCandidateIdx: 0,
+                              userEdited: false,
+                            },
+                          };
+                        });
+                        await onRefreshWorkDashboard?.();
+                        onNotify(
+                          res.reconciled
+                            ? "已刷新授权项目最新进度并重拟草稿"
+                            : "已重拟草稿（当前联系人暂无可刷新的白名单项目）",
+                          "success",
+                        );
+                      } catch (err) {
+                        onNotify(
+                          err instanceof Error ? err.message : "刷新项目进度失败",
+                          "error",
+                        );
+                      } finally {
+                        setRefreshingWorkActionId(null);
+                      }
+                    }}
+                    className="ml-2 inline-flex items-center gap-1 rounded-full border border-black/[0.08] bg-white px-2.5 py-1 text-[11.5px] text-neutral-600 transition hover:bg-neutral-50 hover:text-neutral-900 disabled:opacity-50"
+                    title="立即对已授权的白名单项目做一次增量对账并重拟本条回复"
+                  >
+                    {refreshingWorkActionId === selectedAction.id ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    <span>刷新项目进度</span>
+                  </button>
+                )}
+
+              {promotePrompt && promotePrompt.actionId === selectedAction.id && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-[12px] text-emerald-900">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="min-w-0 truncate">
+                      {promotePrompt.candidates.length === 1
+                        ? `同步刚才发出的内容为「${promotePrompt.candidates[0].name}」对外口径？`
+                        : "选择要同步刚才内容为对外口径的项目："}
+                    </span>
+                    {promotePrompt.candidates.length > 1 && (
+                      <select
+                        value={promotePrompt.selectedWorkItemId}
+                        onChange={(e) =>
+                          setPromotePrompt((curr) =>
+                            curr ? { ...curr, selectedWorkItemId: e.target.value } : null,
+                          )
+                        }
+                        className="rounded border border-emerald-300 bg-white px-2 py-0.5 text-[11.5px] text-emerald-950"
+                      >
+                        <option value="">请选择项目...</option>
+                        {promotePrompt.candidates.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={promotingWork || !promotePrompt.selectedWorkItemId}
+                      onClick={async () => {
+                        const target = promotePrompt.candidates.find(
+                          (c) => c.id === promotePrompt.selectedWorkItemId,
+                        );
+                        if (!target) return;
+                        setPromotingWork(true);
+                        try {
+                          await promoteWorkStatement(target.id, {
+                            statement: promotePrompt.text,
+                            actionId: promotePrompt.actionId,
+                          });
+                          await onRefreshWorkDashboard?.();
+                          onNotify(`已更新「${target.name}」对外口径`, "success");
+                          setPromotePrompt(null);
+                        } catch (err) {
+                          onNotify(
+                            err instanceof Error ? err.message : "同步口径失败",
+                            "error",
+                          );
+                        } finally {
+                          setPromotingWork(false);
+                        }
+                      }}
+                      className="rounded-md bg-emerald-700 px-2.5 py-0.5 text-[11.5px] font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {promotingWork ? "同步中..." : "一键同步"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPromotePrompt(null)}
+                      className="rounded-md px-2 py-0.5 text-[11.5px] text-emerald-700 hover:bg-emerald-100"
+                    >
+                      不用
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {reasoningOpen && (
                 <div

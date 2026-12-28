@@ -9,8 +9,9 @@ import {
   type ReadonlyAgentToolName,
   type RelationTag,
   type StyleFeedback,
+  type WorkProgressCardForPrompt,
 } from "@echo-relay/shared";
-import { escapeUntrustedTagMarkers, fenceUntrustedMessage } from "./fencing.js";
+import { escapeUntrustedTagMarkers, fenceUntrustedMessage, fenceWorkspaceFact } from "./fencing.js";
 import type { ReadonlyDataProvider, ReadonlyToolDetails } from "./types.js";
 
 const READONLY_TOOL_NAME_SET = new Set<string>(READONLY_AGENT_TOOL_NAMES);
@@ -64,6 +65,78 @@ export function styleFeedbackToCitation(fb: StyleFeedback): Citation {
   };
 }
 
+export function workProgressToCitation(card: WorkProgressCardForPrompt): Citation {
+  const freshLabel = card.isStale ? `${card.ageMinutes}分钟前(已陈旧)` : `${card.ageMinutes}分钟前`;
+  const title =
+    card.visibilityApplied === "external_safe"
+      ? `工作大盘 · ${card.name}（对外安全口径 · ${freshLabel}）`
+      : `工作大盘 · ${card.name}（${card.stage} · ${freshLabel}）`;
+  return {
+    sourceType: "work_progress",
+    sourceId: card.workItemId,
+    title,
+    excerpt: truncate(card.summary, 160),
+    timestamp: card.observedAt,
+  };
+}
+
+export function formatWorkProgressCardForPrompt(card: WorkProgressCardForPrompt): string {
+  // P0-04: Strict allowlisted projection by audience visibility tier
+  if (card.visibilityApplied === "external_safe") {
+    const extLines = [
+      `项目：${neutralizeFenceInToolText(card.name)}（visibility=external_safe, age=${card.ageMinutes}m${card.isStale ? " [STALE]" : ""}）`,
+      `机主签发对外口径：${neutralizeFenceInToolText(card.summary)}`,
+      "约束：仅允许复述上述机主签发对外口径，严禁补充内部阶段、未签发排期、阻塞或仓库细节。",
+    ];
+    return fenceWorkspaceFact(extLines.join("\n"), {
+      project: card.name,
+      observedAt: card.observedAt,
+      visibility: card.visibilityApplied,
+    });
+  }
+
+  if (card.visibilityApplied === "cross_dept_summary") {
+    const crossLines = [
+      `项目：${neutralizeFenceInToolText(card.name)}（stage=${neutralizeFenceInToolText(card.stage)}, visibility=cross_dept_summary, age=${card.ageMinutes}m${card.isStale ? " [STALE]" : ""}）`,
+      `跨部门摘要：${neutralizeFenceInToolText(card.summary)}`,
+    ];
+    if (card.ownerEta) {
+      crossLines.push(`机主确认ETA：${neutralizeFenceInToolText(card.ownerEta)}`);
+    } else {
+      crossLines.push("机主确认ETA：未锁定（严禁编造具体上线或交付时间）");
+    }
+    if (card.nextStep) {
+      crossLines.push(`下一步：${neutralizeFenceInToolText(card.nextStep)}`);
+    }
+    return fenceWorkspaceFact(crossLines.join("\n"), {
+      project: card.name,
+      observedAt: card.observedAt,
+      visibility: card.visibilityApplied,
+    });
+  }
+
+  const lines = [
+    `项目：${neutralizeFenceInToolText(card.name)}（stage=${neutralizeFenceInToolText(card.stage)}, health=${card.health}, visibility=${card.visibilityApplied}, coverage=${card.sourceCoverage}, age=${card.ageMinutes}m${card.isStale ? " [STALE]" : ""}${card.onDemandProbeUsed || card.sourceCoverage === "shallow_probe" ? " [SHALLOW_PROBE]" : ""}）`,
+    `摘要：${neutralizeFenceInToolText(card.summary)}`,
+  ];
+  if (card.ownerEta) {
+    lines.push(`机主确认ETA：${neutralizeFenceInToolText(card.ownerEta)}`);
+  } else {
+    lines.push("机主确认ETA：未锁定（严禁编造具体上线或交付时间）");
+  }
+  if (card.nextStep) {
+    lines.push(`下一步：${neutralizeFenceInToolText(card.nextStep)}`);
+  }
+  if (card.blockers.length > 0) {
+    lines.push(`阻塞项：${neutralizeFenceInToolText(card.blockers.join("；"))}`);
+  }
+  return fenceWorkspaceFact(lines.join("\n"), {
+    project: card.name,
+    observedAt: card.observedAt,
+    visibility: card.visibilityApplied,
+  });
+}
+
 export function isReadonlyAgentToolName(name: string): name is ReadonlyAgentToolName {
   return READONLY_TOOL_NAME_SET.has(name);
 }
@@ -88,12 +161,15 @@ export function assertReadonlyToolsOnly(tools: Array<{ name: string }>): void {
 }
 
 /**
- * Constructs the exact 5 read-only Pi Agent tools scoped strictly to `privacyDomain`
- * (the privacy domain is closure-bound and never overridable by LLM tool arguments).
+ * Constructs the exact 6 read-only Pi Agent tools scoped strictly to `privacyDomain`
+ * and (for work dashboard ACL) closure-bound to `boundContactId` so LLM arguments can never
+ * elevate access or read another colleague's authorized projects.
  */
 export function createReadonlyAgentTools(
   dataProvider: ReadonlyDataProvider,
   privacyDomain: PrivacyDomain,
+  boundContactId?: string,
+  probedWorkItemIds?: Set<string>,
 ): AgentTool<any>[] {
   const getRecentThreadTool: AgentTool<any, ReadonlyToolDetails> = {
     name: "get_recent_thread",
@@ -380,12 +456,73 @@ export function createReadonlyAgentTools(
     },
   };
 
+  const queryWorkDashboardTool: AgentTool<any, ReadonlyToolDetails> = {
+    name: "query_work_dashboard",
+    label: "查询核心工作大盘进展",
+    description:
+      "Read-only: Query ACL-filtered live project progress cards from the Core Work Dashboard strictly within the current privacy domain and contact authorization.",
+    parameters: {
+      type: "object",
+      properties: {
+        query: {
+          type: "string",
+          description: "Project name, alias, or work progress keywords.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 8,
+          description: "Max number of authorized project cards to return (default 4).",
+        },
+      },
+      required: ["query"],
+    },
+    async execute(_toolCallId, params): Promise<AgentToolResult<ReadonlyToolDetails>> {
+      const query = String(params?.query ?? "").trim();
+      const limit = Math.max(1, Math.min(8, Number(params?.limit ?? 4) || 4));
+      const contactId = boundContactId ?? "";
+      const cards =
+        contactId && dataProvider.queryWorkDashboard
+          ? await dataProvider.queryWorkDashboard(
+              query,
+              privacyDomain,
+              contactId,
+              limit,
+              probedWorkItemIds,
+            )
+          : [];
+      const citations = cards.map(workProgressToCitation);
+      const summary = `工作大盘检索「${truncate(query, 28)}」命中 ${cards.length} 个已授权项目`;
+      const safeQuery = neutralizeFenceInToolText(query);
+      const text =
+        cards.length === 0
+          ? `未在当前隐私域（${privacyDomain}）检索到当前联系人有权查看的「${safeQuery}」工作大盘进展。请勿编造项目状态，建议给出诚实核实草稿。`
+          : [
+              `工作大盘已授权项目进展（共 ${cards.length} 项，均已按受众 ACL 脱敏裁剪）：`,
+              ...cards.map(formatWorkProgressCardForPrompt),
+            ].join("\n\n");
+
+      return {
+        content: [{ type: "text", text }],
+        details: {
+          toolName: "query_work_dashboard",
+          privacyDomain,
+          resultCount: cards.length,
+          summary,
+          citations,
+          workProgressCards: cards,
+        },
+      };
+    },
+  };
+
   const tools: AgentTool<any>[] = [
     getRecentThreadTool,
     searchChatHistoryTool,
     getContactProfileTool,
     searchMemoriesTool,
     searchStyleFeedbackTool,
+    queryWorkDashboardTool,
   ];
 
   // Static invariant verification before returning tools.
