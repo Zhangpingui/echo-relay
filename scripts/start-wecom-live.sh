@@ -35,7 +35,7 @@ TRANSPORT="${WECOM_TRANSPORT:-native_ax}"
 if [[ "$TRANSPORT" == "external_cli" ]]; then
   WECOM_BIN="${WECOM_BIN:-$HOME/.local/bin/wecom}"
   if [[ ! -x "$WECOM_BIN" ]]; then
-    echo "❌ 未找到外部企微 CLI: $WECOM_BIN（可省略 WECOM_TRANSPORT 直接使用开源内置 native_ax 模式）"
+    echo "❌ 未找到外部企微 CLI: ${WECOM_BIN}（可省略 WECOM_TRANSPORT 直接使用开源内置 native_ax 模式）"
     exit 1
   fi
   echo "🔍 正在通过外部 CLI 检测企业微信与 macOS 辅助功能权限..."
@@ -93,7 +93,7 @@ fi
 
 echo ""
 echo "✅ AX 权限已就绪！正在启动【EchoRelay 开源企业微信本机桥】..."
-echo "   - 传输引擎: $TRANSPORT（零外部私有依赖 · 断线自动重连）"
+echo "   - 传输引擎: ${TRANSPORT}（零外部私有依赖 · 断线自动重连）"
 echo "   - 实时接入: ${ECHORELAY_SERVER_URL:-ws://127.0.0.1:4100/ws/bridge/wecom-local}"
 echo "   - 自动屏蔽 OA / 推送 / 广播号，默认受人工审批与熔断保护"
 echo "   - 按 Ctrl+C 随时停止"
