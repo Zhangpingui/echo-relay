@@ -1044,8 +1044,18 @@ export function WorkbenchView({
           {!selectedIsEditable && (
             <div className="rounded-xl bg-[#fafaf9] px-4 py-3 text-[13px] text-neutral-600 ring-1 ring-black/[0.05]">
               <div className="flex items-center justify-between gap-2 text-[12px] text-neutral-400">
-                <span className="inline-flex items-center gap-1.5 font-medium text-neutral-600">
-                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" strokeWidth={1.75} />
+                <span
+                  className={`inline-flex items-center gap-1.5 font-medium ${
+                    selectedAction.status === "failed"
+                      ? "text-rose-600"
+                      : "text-neutral-600"
+                  }`}
+                >
+                  {selectedAction.status === "failed" ? (
+                    <AlertOctagon className="h-3.5 w-3.5 text-rose-600" strokeWidth={1.75} />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" strokeWidth={1.75} />
+                  )}
                   {ACTION_STATUS_META[selectedAction.status].label}
                 </span>
                 <span className="font-mono tabular-nums">

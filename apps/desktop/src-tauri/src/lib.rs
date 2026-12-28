@@ -388,16 +388,15 @@ fn toggle_kill_switch_async(api_base: String, token: String) {
 }
 
 #[cfg(target_os = "macos")]
-fn toggle_wecom_bridge_macos(app: &AppHandle, state: &AppState) {
+fn start_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
     let mut guard = state.wecom_proc.lock().unwrap();
-    if let Some(mut proc) = guard.take() {
-        proc.shutdown();
-        return;
+    if guard.is_some() {
+        return true;
     }
 
     let node_bin = resolve_node_binary(app);
     let Some(bridge_script) = resolve_resource_file(app, "wecom/wecom-bridge.mjs") else {
-        return;
+        return false;
     };
     let ax_bin = resolve_resource_file(app, "wecom/wecom-ax");
     let ws_url = format!(
@@ -405,17 +404,14 @@ fn toggle_wecom_bridge_macos(app: &AppHandle, state: &AppState) {
         state.api_base_url.replace("http://", "ws://")
     );
     // Codex P1-3: Anchor WeCom bridge state DB inside writable OS app_data_dir
-    let wecom_state_db = app
-        .path()
-        .app_data_dir()
-        .ok()
-        .map(|dir| {
-            let _ = std::fs::create_dir_all(&dir);
-            dir.join("wecom_ax_state.db")
-        });
+    let wecom_state_db = app.path().app_data_dir().ok().map(|dir| {
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join("wecom_ax_state.db")
+    });
 
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&bridge_script)
+        .env("ECHORELAY_RUN_WECOM_BRIDGE_CLI", "true")
         .env("ECHORELAY_SERVER_URL", ws_url)
         .env("ECHORELAY_BRIDGE_TOKEN", &state.bridge_token)
         .env("ECHORELAY_EXIT_ON_PARENT_EOF", "true")
@@ -439,7 +435,21 @@ fn toggle_wecom_bridge_macos(app: &AppHandle, state: &AppState) {
             child,
             _stdin_keepalive: stdin_keepalive,
         });
+        return true;
     }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn toggle_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
+    {
+        let mut guard = state.wecom_proc.lock().unwrap();
+        if let Some(mut proc) = guard.take() {
+            proc.shutdown();
+            return false;
+        }
+    }
+    start_wecom_bridge_macos(app, state)
 }
 
 fn spawn_tray_watcher(app: AppHandle, state: Arc<AppState>) {
@@ -709,14 +719,30 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "退出 EchoRelay", true, None::<&str>)?;
 
             #[cfg(target_os = "macos")]
-            let menu = {
-                let wecom_toggle = MenuItem::with_id(
+            let wecom_toggle_item = {
+                let auto_start =
+                    std::env::var("ECHORELAY_AUTO_START_WECOM").unwrap_or_default() != "false"
+                        && std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE").is_err();
+                let running = if auto_start {
+                    start_wecom_bridge_macos(app.handle(), &state)
+                } else {
+                    false
+                };
+                MenuItem::with_id(
                     app,
                     "wecom_toggle",
-                    "启动 / 停止企业微信本机桥",
+                    if running {
+                        "企业微信本机桥：运行中（点击停止）"
+                    } else {
+                        "企业微信本机桥：已停止（点击启动）"
+                    },
                     true,
                     None::<&str>,
-                )?;
+                )?
+            };
+
+            #[cfg(target_os = "macos")]
+            let menu = {
                 let wecom_ax = MenuItem::with_id(
                     app,
                     "wecom_ax",
@@ -740,7 +766,7 @@ pub fn run() {
                         &privacy_full,
                         &kill_switch,
                         &sep_mac,
-                        &wecom_toggle,
+                        &wecom_toggle_item,
                         &wecom_ax,
                         &sep3,
                         &quit,
@@ -825,7 +851,14 @@ pub fn run() {
                             state_ref.api_token.clone(),
                         ),
                         #[cfg(target_os = "macos")]
-                        "wecom_toggle" => toggle_wecom_bridge_macos(app, &state_ref),
+                        "wecom_toggle" => {
+                            let running = toggle_wecom_bridge_macos(app, &state_ref);
+                            let _ = wecom_toggle_item.set_text(if running {
+                                "企业微信本机桥：运行中（点击停止）"
+                            } else {
+                                "企业微信本机桥：已停止（点击启动）"
+                            });
+                        }
                         #[cfg(target_os = "macos")]
                         "wecom_ax" => {
                             let _ = open_accessibility_settings();

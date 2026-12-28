@@ -1145,7 +1145,10 @@ async function runCli(): Promise<void> {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (
+  process.env.ECHORELAY_RUN_WECOM_BRIDGE_CLI === "true" ||
+  (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+) {
   runCli().catch((err) => {
     console.error("[WeComLocalBridge] Fatal error:", err);
     process.exit(1);
