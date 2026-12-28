@@ -42,3 +42,42 @@ jobs:
 
       - name: Run preflight doctor
         run: npm run doctor
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build production Docker image
+        run: docker build -t echo-relay:ci .
+
+      - name: Smoke-test Docker container (server :4100 + web :3100)
+        run: |
+          docker run -d --name echo-relay-ci \
+            -p 4100:4100 -p 3100:3100 \
+            -e ECHORELAY_SEED_DEMO=false \
+            echo-relay:ci
+
+          ok=0
+          for i in $(seq 1 30); do
+            s_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4100/api/v1/channels || echo 000)
+            w_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3100 || echo 000)
+            if [ "$s_code" = "200" ] && [ "$w_code" = "200" ]; then
+              ok=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ok" != "1" ]; then
+            echo "Docker smoke test failed (server=$s_code web=$w_code)"
+            docker logs echo-relay-ci
+            docker rm -f echo-relay-ci || true
+            exit 1
+          fi
+
+          contacts=$(curl -s http://127.0.0.1:4100/api/v1/contacts)
+          echo "Docker contacts payload: $contacts"
+          echo "$contacts" | grep -q '"contacts":\[\]'
+          docker rm -f echo-relay-ci

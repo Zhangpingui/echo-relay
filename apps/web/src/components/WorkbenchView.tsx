@@ -11,13 +11,17 @@ import {
 } from "@echo-relay/shared";
 import {
   AlertOctagon,
+  ArrowRight,
   ArrowUp,
+  BookOpen,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
   Inbox,
+  KeyRound,
   Loader2,
+  MessageSquare,
   ShieldAlert,
   Sparkles,
   Square,
@@ -52,6 +56,9 @@ interface WorkbenchViewProps {
   onActionUpdated: (action: PendingAction) => void;
   onApprovedSuccess: () => void;
   onGoToContacts?: () => void;
+  onGoToSettingsModels?: () => void;
+  onGoToSettingsChannels?: () => void;
+  onGoToMemories?: () => void;
   onOpenSimulator: () => void;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
@@ -94,6 +101,9 @@ export function WorkbenchView({
   onActionUpdated,
   onApprovedSuccess,
   onGoToContacts,
+  onGoToSettingsModels,
+  onGoToSettingsChannels,
+  onGoToMemories,
   onOpenSimulator,
   onNotify,
 }: WorkbenchViewProps) {
@@ -533,6 +543,150 @@ export function WorkbenchView({
   }, [selectedAction, selectedEditor?.text, settings]);
 
   if (!selectedAction || !selectedEditor) {
+    const isFreshSetup = contacts.length === 0 && actions.length === 0;
+    if (isFreshSetup) {
+      const hasRealModel =
+        Boolean(
+          settings?.llmProfiles.some(
+            (p) => p.provider !== "mock" && Boolean(p.apiKey?.trim()),
+          ),
+        ) ||
+        channels.some(
+          (ch) => ch.llmProfileId && ch.llmProfileId !== "default",
+        );
+      const hasRealChannelOnline = channels.some(
+        (ch) => ch.platform !== "simulator" && ch.status === "online",
+      );
+
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center bg-white px-6 py-10">
+          <div className="w-full max-w-[520px]">
+            <div className="mb-6">
+              <div className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-[11.5px] font-medium text-neutral-600">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                本机自托管 · 干净空库已就绪
+              </div>
+              <h2 className="mt-3 text-[18px] font-semibold tracking-tight text-neutral-950">
+                欢迎使用 EchoRelay
+              </h2>
+              <p className="mt-1 text-[13px] leading-relaxed text-neutral-500">
+                完成下面两步配置即可开始接收并审核真实 IM 消息。API Key、聊天记录与风控规则全部仅保存在你的本机 SQLite。
+              </p>
+            </div>
+
+            <div className="divide-y divide-neutral-100 rounded-xl border border-neutral-200/90 bg-white">
+              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                <div className="flex min-w-0 items-start gap-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-neutral-100 text-neutral-700">
+                    <KeyRound className="h-4 w-4" strokeWidth={1.7} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13.5px] font-medium text-neutral-900">
+                        1. 配置大模型 API Key
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          hasRealModel
+                            ? "bg-emerald-50 text-emerald-700"
+                            : "bg-neutral-100 text-neutral-500"
+                        }`}
+                      >
+                        {hasRealModel ? "已配置" : "当前 Mock 模式"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[12px] text-neutral-500">
+                      支持 DeepSeek、阿里云百炼、硅基流动、OpenAI 或本机 Ollama。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onGoToSettingsModels}
+                  className="btn-secondary shrink-0 text-[12px]"
+                >
+                  去配置
+                  <ArrowRight className="ml-1 h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                <div className="flex min-w-0 items-start gap-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-neutral-100 text-neutral-700">
+                    <MessageSquare className="h-4 w-4" strokeWidth={1.7} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13.5px] font-medium text-neutral-900">
+                        2. 连接飞书或企业微信
+                      </span>
+                      <span
+                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                          hasRealChannelOnline
+                            ? "bg-emerald-50 text-emerald-700"
+                            : "bg-neutral-100 text-neutral-500"
+                        }`}
+                      >
+                        {hasRealChannelOnline ? "已在线" : "待接入"}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[12px] text-neutral-500">
+                      飞书官方长连接全平台免公网即连；macOS 可额外直连企业微信本机桥。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onGoToSettingsChannels}
+                  className="btn-secondary shrink-0 text-[12px]"
+                >
+                  去连接
+                  <ArrowRight className="ml-1 h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 px-4 py-3.5">
+                <div className="flex min-w-0 items-start gap-3">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-neutral-100 text-neutral-700">
+                    <BookOpen className="h-4 w-4" strokeWidth={1.7} />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13.5px] font-medium text-neutral-900">
+                        3. 录入个人常识与回复红线（可选）
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[12px] text-neutral-500">
+                      先写好请假、排期、常用文档链接等规则，拟稿会自动检索引用。
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={onGoToMemories}
+                  className="btn-secondary shrink-0 text-[12px]"
+                >
+                  记忆库
+                  <ArrowRight className="ml-1 h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-4 flex items-center justify-between text-[12px] text-neutral-400">
+              <span>暂不接真实 IM 也可以先用本地仿真测试体验审批和风控流程。</span>
+              <button
+                type="button"
+                onClick={onOpenSimulator}
+                className="shrink-0 font-medium text-neutral-600 underline decoration-neutral-300 underline-offset-4 hover:text-neutral-900"
+              >
+                打开仿真测试
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="flex flex-1 flex-col items-center justify-center bg-white px-6 text-center">
         <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-neutral-100 text-neutral-400">

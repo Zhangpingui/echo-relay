@@ -1090,6 +1090,16 @@ async function runCli(): Promise<void> {
   const pollWatermark = new Date().toISOString();
   const transportMode = (process.env.WECOM_TRANSPORT ?? "native_ax").trim().toLowerCase();
 
+  if (transportMode === "native_ax" && process.platform !== "darwin") {
+    console.error(
+      "[WeComLocalBridge] The built-in desktop WeCom AX engine currently supports macOS only (Apple AXUIElement).\n" +
+        "当前内置企业微信桌面桥仅支持 macOS（依赖系统辅助功能 AXUIElement）。\n" +
+        "• Windows / Linux 用户请直接在工作台「设置 → 消息通道」接入【飞书官方长连接】或【企业微信官方自建应用】。\n" +
+        "• Windows 企微 UI Automation 只读探测脚本：powershell -ExecutionPolicy Bypass -File .\\bridges\\wecom-local-bridge\\native\\wecom-uia-inspect.ps1 -Mode status",
+    );
+    process.exit(1);
+  }
+
   const transport: WeComTransport =
     transportMode === "external_cli"
       ? new LocalCliWeComTransport({ dryRun, enableLivePoll })

@@ -807,6 +807,16 @@ export function EchoRelayApp() {
                 onActionUpdated={upsertAction}
                 onApprovedSuccess={() => void refreshFeedbackAndAudit()}
                 onGoToContacts={() => setActiveTab("contacts")}
+                onGoToSettingsModels={() => {
+                  setPendingSettingsSubTab("models");
+                  setPendingFocusApiKey(true);
+                  setActiveTab("settings");
+                }}
+                onGoToSettingsChannels={() => {
+                  setPendingSettingsSubTab("channels");
+                  setActiveTab("settings");
+                }}
+                onGoToMemories={() => setActiveTab("memories")}
                 onOpenSimulator={() => setSimulatorOpen(true)}
                 onNotify={notify}
               />
