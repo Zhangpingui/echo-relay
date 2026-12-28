@@ -1872,6 +1872,59 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     },
   );
 
+  app.post("/api/v1/work/pick-folder", async () => {
+    try {
+      if (process.platform === "darwin") {
+        const script = [
+          'set picked to choose folder with prompt "选择要登记的本地项目目录（按住 ⌘ 可多选）" with multiple selections allowed',
+          'set out to ""',
+          "repeat with f in picked",
+          "  set out to out & POSIX path of f & linefeed",
+          "end repeat",
+          "return out",
+        ].join("\n");
+        const { stdout } = await execFileAsync("/usr/bin/osascript", ["-e", script], {
+          timeout: 120_000,
+        });
+        const paths = stdout
+          .split(/\r?\n/)
+          .map((line) => {
+            const t = line.trim();
+            return t.length > 1 ? t.replace(/\/+$/, "") : t;
+          })
+          .filter(Boolean);
+        return { paths, cancelled: paths.length === 0 };
+      }
+      if (process.platform === "win32") {
+        const ps =
+          "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要登记的本地项目目录'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+        const { stdout } = await execFileAsync(
+          "powershell",
+          ["-NoProfile", "-STA", "-Command", ps],
+          { timeout: 120_000 },
+        );
+        const paths = stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        return { paths, cancelled: paths.length === 0 };
+      }
+      const { stdout } = await execFileAsync(
+        "zenity",
+        ["--file-selection", "--directory", "--multiple", "--separator=\n"],
+        { timeout: 120_000 },
+      );
+      const paths = stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      return { paths, cancelled: paths.length === 0 };
+    } catch {
+      // User cancelled OS dialog or headless environment without GUI picker
+      return { paths: [], cancelled: true };
+    }
+  });
+
   app.post("/api/v1/work/reconcile", async (req, reply) => {
     const parsed = ReconcileWorkRequestSchema.safeParse(req.body ?? {});
     if (!parsed.success) {

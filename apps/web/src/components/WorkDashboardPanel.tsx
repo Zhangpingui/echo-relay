@@ -13,6 +13,7 @@ import {
   Check,
   CheckCircle2,
   FolderGit2,
+  FolderOpen,
   Loader2,
   Plus,
   RefreshCw,
@@ -25,10 +26,12 @@ import {
   ackWorkDrift,
   createWorkItem,
   deleteWorkItem,
+  pickWorkFoldersViaApi,
   reconcileWorkDashboardApi,
   resolveWorkDrift,
   updateWorkItem,
 } from "@/lib/api";
+import { isTauriDesktop, pickWorkspaceFoldersDesktop } from "@/lib/desktop-bridge";
 import {
   WORK_HEALTH_META,
   WORK_KIND_LABELS,
@@ -86,6 +89,7 @@ export function WorkDashboardPanel({
 }: WorkDashboardPanelProps) {
   const [reconcilingAll, setReconcilingAll] = useState(false);
   const [reconcilingItemId, setReconcilingItemId] = useState<string | null>(null);
+  const [pickingFolderFor, setPickingFolderFor] = useState<string | null>(null);
   const [showCreateForm, setShowCreateForm] = useState(false);
 
   // New project form
@@ -134,6 +138,65 @@ export function WorkDashboardPanel({
       d.workspaceRootsText !== orig.workspaceRootsText ||
       d.aliasesText !== orig.aliasesText
     );
+  };
+
+  const parsePathLines = (raw: string): string[] =>
+    Array.from(
+      new Set(
+        raw
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    );
+
+  const pickFoldersNative = async (targetKey: string): Promise<string[]> => {
+    setPickingFolderFor(targetKey);
+    try {
+      let picked: string[] = [];
+      if (isTauriDesktop()) {
+        const res = await pickWorkspaceFoldersDesktop();
+        if (Array.isArray(res)) {
+          picked = res;
+        } else {
+          const fallback = await pickWorkFoldersViaApi();
+          picked = fallback.paths ?? [];
+        }
+      } else {
+        const res = await pickWorkFoldersViaApi();
+        picked = res.paths ?? [];
+      }
+      return picked.map((p) => p.trim()).filter(Boolean);
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : "打开文件夹选择器失败，可直接粘贴绝对路径",
+        "error",
+      );
+      return [];
+    } finally {
+      setPickingFolderFor(null);
+    }
+  };
+
+  const handlePickFoldersForCreate = async () => {
+    const picked = await pickFoldersNative("create");
+    if (picked.length === 0) return;
+    const merged = Array.from(new Set([...parsePathLines(workspaceRoot), ...picked]));
+    setWorkspaceRoot(merged.join("\n"));
+    if (!name.trim() && picked.length === 1) {
+      const folderName = picked[0].split(/[\\/]/).filter(Boolean).pop() ?? "";
+      if (folderName) setName(folderName);
+    }
+    onNotify(`已添加 ${picked.length} 个本地目录`, "success");
+  };
+
+  const handlePickFoldersForItem = async (item: WorkItem) => {
+    const picked = await pickFoldersNative(item.id);
+    if (picked.length === 0) return;
+    const current = parsePathLines(getDraft(item).workspaceRootsText);
+    const merged = Array.from(new Set([...current, ...picked]));
+    patchDraft(item, { workspaceRootsText: merged.join("\n") });
+    onNotify(`已添加 ${picked.length} 个本地目录，点击「保存」生效`, "info");
   };
 
   const handleReconcile = async (workItemId?: string, force: boolean = false) => {
@@ -427,14 +490,57 @@ export function WorkDashboardPanel({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-[11.5px] text-neutral-500">
-                本地白名单 Git 目录（可选，支持一行一个绝对路径）
-              </label>
+              <div className="mb-1 flex items-center justify-between gap-2">
+                <label className="text-[11.5px] text-neutral-500">
+                  本地白名单目录（支持 Git 仓库或普通项目文件夹）
+                </label>
+                <button
+                  type="button"
+                  disabled={pickingFolderFor === "create"}
+                  onClick={() => void handlePickFoldersForCreate()}
+                  className="inline-flex items-center gap-1 rounded-md border border-black/[0.12] bg-white px-2.5 py-0.5 text-[11.5px] font-medium text-neutral-800 transition hover:bg-neutral-100 disabled:opacity-50"
+                >
+                  {pickingFolderFor === "create" ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <FolderOpen className="h-3 w-3" />
+                  )}
+                  <span>选择文件夹</span>
+                </button>
+              </div>
+              {parsePathLines(workspaceRoot).length > 0 && (
+                <div className="mb-1.5 flex flex-wrap gap-1.5">
+                  {parsePathLines(workspaceRoot).map((dir) => {
+                    const base = dir.split(/[\\/]/).filter(Boolean).pop() ?? dir;
+                    return (
+                      <span
+                        key={dir}
+                        title={dir}
+                        className="inline-flex max-w-full items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-0.5 font-mono text-[11px] text-neutral-700"
+                      >
+                        <FolderOpen className="h-3 w-3 shrink-0 text-neutral-400" />
+                        <span className="truncate">{base}</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next = parsePathLines(workspaceRoot).filter((p) => p !== dir);
+                            setWorkspaceRoot(next.join("\n"));
+                          }}
+                          className="ml-0.5 text-neutral-400 hover:text-rose-600"
+                          title="移除目录"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
               <textarea
                 rows={2}
                 value={workspaceRoot}
                 onChange={(e) => setWorkspaceRoot(e.target.value)}
-                placeholder={"/path/to/your/project\n/path/to/another/repo"}
+                placeholder={"点击右上角「选择文件夹」，或手动粘贴绝对路径（一行一个）"}
                 className="workbench-input py-1.5 font-mono text-[12px]"
               />
             </div>
@@ -709,14 +815,59 @@ export function WorkDashboardPanel({
                     />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="mb-1 block text-[11px] text-neutral-400">
-                      已登记白名单目录（一行一个绝对路径）
-                    </label>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-[11px] text-neutral-400">
+                        已登记白名单目录（支持 Git 仓库或普通项目文件夹，一行一个绝对路径）
+                      </label>
+                      <button
+                        type="button"
+                        disabled={pickingFolderFor === item.id}
+                        onClick={() => void handlePickFoldersForItem(item)}
+                        className="inline-flex items-center gap-1 rounded-md border border-black/[0.1] bg-white px-2 py-0.5 text-[11px] font-medium text-neutral-700 transition hover:bg-neutral-100 disabled:opacity-50"
+                      >
+                        {pickingFolderFor === item.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <FolderOpen className="h-3 w-3" />
+                        )}
+                        <span>添加本地目录</span>
+                      </button>
+                    </div>
+                    {parsePathLines(d.workspaceRootsText).length > 0 && (
+                      <div className="mb-1.5 flex flex-wrap gap-1.5">
+                        {parsePathLines(d.workspaceRootsText).map((dir) => {
+                          const base = dir.split(/[\\/]/).filter(Boolean).pop() ?? dir;
+                          return (
+                            <span
+                              key={dir}
+                              title={dir}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-black/[0.08] bg-neutral-50 px-2 py-0.5 font-mono text-[11px] text-neutral-700"
+                            >
+                              <FolderOpen className="h-3 w-3 shrink-0 text-neutral-400" />
+                              <span className="truncate">{base}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = parsePathLines(d.workspaceRootsText).filter(
+                                    (p) => p !== dir,
+                                  );
+                                  patchDraft(item, { workspaceRootsText: next.join("\n") });
+                                }}
+                                className="ml-0.5 text-neutral-400 hover:text-rose-600"
+                                title="移除目录"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          );
+                        })}
+                      </div>
+                    )}
                     <textarea
                       rows={2}
                       value={d.workspaceRootsText}
                       onChange={(e) => patchDraft(item, { workspaceRootsText: e.target.value })}
-                      placeholder="/path/to/your/project"
+                      placeholder="点击右上角「添加本地目录」，或手动粘贴绝对路径"
                       className="workbench-input py-1 font-mono text-[11.5px]"
                     />
                   </div>

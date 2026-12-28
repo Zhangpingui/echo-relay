@@ -112,3 +112,11 @@ export async function openExternalSafeUrl(rawUrl: string): Promise<void> {
 export async function openMacAccessibilitySettings(): Promise<void> {
   await invokeDesktop("open_accessibility_settings");
 }
+
+/**
+ * Opens the native OS folder picker (Finder on macOS, Explorer on Windows, Zenity on Linux)
+ * and returns selected absolute directory paths.
+ */
+export async function pickWorkspaceFoldersDesktop(): Promise<string[] | null> {
+  return invokeDesktop<string[]>("pick_workspace_folders");
+}

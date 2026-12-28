@@ -700,6 +700,13 @@ export function deleteWorkItem(id: string): Promise<{ deleted: boolean }> {
   );
 }
 
+export function pickWorkFoldersViaApi(): Promise<{ paths: string[]; cancelled: boolean }> {
+  return apiFetch<{ paths: string[]; cancelled: boolean }>(
+    "/api/v1/work/pick-folder",
+    { method: "POST" },
+  );
+}
+
 export function reconcileWorkDashboardApi(
   body: Partial<ReconcileWorkRequest> = {},
 ): Promise<{

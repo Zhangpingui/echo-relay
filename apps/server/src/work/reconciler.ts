@@ -6,6 +6,7 @@ import {
   fstatSync,
   lstatSync,
   openSync,
+  readdirSync,
   readSync,
   realpathSync,
   statSync,
@@ -28,10 +29,21 @@ import type { EchoRelayRepository } from "../db/repository.js";
 
 const execFileAsync = promisify(execFile);
 
-const ALLOWLISTED_STATUS_DOCS = ["STATUS.md", "PROGRESS.md", "TODO.md"] as const;
+const ALLOWLISTED_STATUS_DOCS = ["STATUS.md", "PROGRESS.md", "TODO.md", "README.md"] as const;
 const MAX_STATUS_DOC_BYTES = 2048;
 const MAX_EXTERNAL_SNAPSHOT_BYTES = 256 * 1024;
 const PERSISTENT_DIRTY_THRESHOLD_MS = 6 * 60 * 60_000;
+const SKIPPED_SCAN_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".next",
+  "dist",
+  "build",
+  "target",
+  ".venv",
+  "__pycache__",
+  ".cache",
+]);
 
 const FORBIDDEN_ROOT_PREFIXES: ReadonlyArray<RegExp> = [
   /^\/(?:etc|private\/etc|proc|sys|dev|boot|root)(?:\/|$)/i,
@@ -437,6 +449,66 @@ interface StatusDocSample {
   excerpt: string;
 }
 
+interface RecentFileMetadataSample {
+  relPath: string;
+  mtimeIso: string;
+  mtimeMs: number;
+}
+
+/**
+ * Safely collects ONLY file metadata (relative path + mtime, depth <= 2, max 150 entries)
+ * for ordinary non-Git project folders (e.g. R&D / document workspaces).
+ * Strictly skips symlinks, dotfiles, forbidden filenames, and NEVER reads arbitrary file contents.
+ */
+export function collectRecentDirectoryActivity(
+  realRoot: string,
+  maxDepth: number = 2,
+  maxEntries: number = 150,
+): RecentFileMetadataSample[] {
+  const results: RecentFileMetadataSample[] = [];
+  let visited = 0;
+
+  const walk = (dirPath: string, relPrefix: string, depth: number): void => {
+    if (depth > maxDepth || visited >= maxEntries) return;
+    let entries: string[];
+    try {
+      entries = readdirSync(dirPath);
+    } catch {
+      return;
+    }
+
+    for (const name of entries) {
+      if (visited >= maxEntries) break;
+      if (!name || name.startsWith(".") || SKIPPED_SCAN_DIRS.has(name)) continue;
+      const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+      if (isForbiddenWorkspaceFilename(relPath)) continue;
+
+      const fullPath = join(dirPath, name);
+      let lst: ReturnType<typeof lstatSync>;
+      try {
+        lst = lstatSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (lst.isSymbolicLink()) continue;
+      visited += 1;
+
+      if (lst.isDirectory()) {
+        walk(fullPath, relPath, depth + 1);
+      } else if (lst.isFile()) {
+        results.push({
+          relPath: redactWorkspaceText(relPath, 80),
+          mtimeIso: lst.mtime.toISOString(),
+          mtimeMs: lst.mtimeMs,
+        });
+      }
+    }
+  };
+
+  walk(realRoot, "", 0);
+  return results.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, 6);
+}
+
 /**
  * Descriptor-based O_NOFOLLOW bounded read (P0-02):
  * Rejects symlinks, non-regular files, and caps reads strictly at `maxBytes`.
@@ -651,6 +723,7 @@ function buildAutoSummaries(params: {
   item: WorkItem;
   gitSamples: GitMetadataSample[];
   docSamples: StatusDocSample[];
+  recentFiles?: RecentFileMetadataSample[];
 }): { autoSummary: string; externalSummary: string; evidenceRefs: WorkEvidenceRef[] } {
   const parts: string[] = [];
   const evidenceRefs: WorkEvidenceRef[] = [];
@@ -694,6 +767,23 @@ function buildAutoSummaries(params: {
     });
   }
 
+  const recentFiles = params.recentFiles ?? [];
+  if (recentFiles.length > 0) {
+    const topFiles = recentFiles
+      .slice(0, 3)
+      .map((f) => `${f.relPath} (${f.mtimeIso.slice(5, 16).replace("T", " ")})`)
+      .join("、");
+    parts.push(`目录近期更新文件：${topFiles}`);
+    for (const f of recentFiles.slice(0, 3)) {
+      evidenceRefs.push({
+        source: "doc",
+        refId: f.relPath,
+        label: `文件更新·${f.relPath.slice(0, 44)}`,
+        timestamp: f.mtimeIso,
+      });
+    }
+  }
+
   if (params.item.nextStep.trim()) {
     parts.push(`下一步：${params.item.nextStep.trim()}`);
   }
@@ -702,8 +792,11 @@ function buildAutoSummaries(params: {
   const externalParts = [`项目当前处于「${params.item.stage}」阶段`];
   if (params.item.nextStep.trim()) {
     externalParts.push(`近期计划：${params.item.nextStep.trim()}`);
-  } else if (params.gitSamples.some((g) => g.commits.length > 0)) {
-    externalParts.push("近期有持续开发推进");
+  } else if (
+    params.gitSamples.some((g) => g.commits.length > 0) ||
+    recentFiles.length > 0
+  ) {
+    externalParts.push("近期有持续推进与资料更新");
   }
   const externalSummary = redactWorkspaceText(externalParts.join("，"), 180);
 
@@ -762,6 +855,7 @@ export async function reconcileWorkDashboard(
       const expectedUpdatedAt = item.updatedAt;
       const gitSamples: GitMetadataSample[] = [];
       const docSamples: StatusDocSample[] = [];
+      const recentFiles: RecentFileMetadataSample[] = [];
       let failedRootCount = 0;
       let hasPersistentDirty = false;
       let latestActivityMs: number | null = null;
@@ -847,17 +941,24 @@ export async function reconcileWorkDashboard(
           }
         }
 
-        if (!gSample.isGitRepo && docRes.samples.length === 0) {
-          const fp = `non_git_workspace:${item.id}:${createHash("sha256").update(rawRoot).digest("hex").slice(0, 10)}`;
-          activeDriftFingerprints.add(fp);
-          repo.upsertWorkDrift({
-            workItemId: item.id,
-            driftType: "non_git_workspace",
-            severity: "normal",
-            title: `项目「${item.name}」目录无 Git 或 STATUS.md`,
-            detail: "该登记目录未发现 .git 仓库，也未放置 STATUS.md / TODO.md，无法自动感知进展",
-            fingerprint: fp,
-          });
+        if (!gSample.isGitRepo) {
+          const dirRecent = collectRecentDirectoryActivity(resolvedRoot.realRoot);
+          recentFiles.push(...dirRecent);
+          for (const f of dirRecent) {
+            latestActivityMs = latestActivityMs === null ? f.mtimeMs : Math.max(latestActivityMs, f.mtimeMs);
+          }
+          if (docRes.samples.length === 0 && dirRecent.length === 0) {
+            const fp = `non_git_workspace:${item.id}:${createHash("sha256").update(rawRoot).digest("hex").slice(0, 10)}`;
+            activeDriftFingerprints.add(fp);
+            repo.upsertWorkDrift({
+              workItemId: item.id,
+              driftType: "non_git_workspace",
+              severity: "normal",
+              title: `项目「${item.name}」目录暂无可感知文件`,
+              detail: "该登记目录未发现 .git 仓库、STATUS.md 或普通项目文件，暂无法自动感知进展",
+              fingerprint: fp,
+            });
+          }
         }
       }
 
@@ -876,6 +977,7 @@ export async function reconcileWorkDashboard(
               err: g.error ? "err" : "",
             })),
             docs: docSamples.map((d) => ({ f: d.filename, h: d.hash })),
+            files: recentFiles.slice(0, 6).map((f) => ({ p: f.relPath, t: f.mtimeIso })),
           }),
         )
         .digest("hex")
@@ -925,6 +1027,7 @@ export async function reconcileWorkDashboard(
         item,
         gitSamples,
         docSamples,
+        recentFiles,
       });
 
       const itemSourcesTotal = Math.max(1, item.workspaceRoots.length);
@@ -1078,6 +1181,7 @@ export async function probeAuthorizedStaleProjectsShallow(
       }
 
       const gitSamples: GitMetadataSample[] = [];
+      const recentFiles: RecentFileMetadataSample[] = [];
       for (const rawRoot of freshItem.workspaceRoots.slice(0, 2)) {
         const remaining = deadlineMs - Date.now();
         if (remaining <= 40) break;
@@ -1086,16 +1190,19 @@ export async function probeAuthorizedStaleProjectsShallow(
         const gSample = await collectGitMetadataOnly(resolvedRoot.realRoot, remaining);
         if (gSample.isGitRepo && !gSample.error) {
           gitSamples.push(gSample);
+        } else if (!gSample.isGitRepo) {
+          recentFiles.push(...collectRecentDirectoryActivity(resolvedRoot.realRoot, 2, 100));
         }
       }
 
-      if (gitSamples.length === 0) return;
+      if (gitSamples.length === 0 && recentFiles.length === 0) return;
 
       const existingSnap = freshItem.currentSnapshot ?? null;
       const { autoSummary, externalSummary, evidenceRefs } = buildAutoSummaries({
         item: freshItem,
         gitSamples,
         docSamples: [],
+        recentFiles,
       });
 
       const fingerprint = createHash("sha256")
@@ -1103,6 +1210,7 @@ export async function probeAuthorizedStaleProjectsShallow(
           JSON.stringify({
             probe: true,
             git: gitSamples.map((g) => ({ b: g.branch, h: g.headSha, d: g.dirtyHash })),
+            files: recentFiles.slice(0, 6).map((f) => ({ p: f.relPath, t: f.mtimeIso })),
           }),
         )
         .digest("hex")

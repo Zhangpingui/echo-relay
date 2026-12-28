@@ -649,6 +649,86 @@ fn open_accessibility_settings(app: AppHandle) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+async fn pick_workspace_folders() -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let script = concat!(
+                "set picked to choose folder with prompt \"选择要登记的本地项目目录（按住 ⌘ 可多选）\" with multiple selections allowed\n",
+                "set out to \"\"\n",
+                "repeat with f in picked\n",
+                "  set out to out & POSIX path of f & linefeed\n",
+                "end repeat\n",
+                "return out"
+            );
+            let output = Command::new("/usr/bin/osascript")
+                .args(["-e", script])
+                .output()
+                .map_err(|e| format!("无法拉起系统文件夹选择器: {}", e))?;
+            if !output.status.success() {
+                // User cancelled dialog (-128) -> return empty list cleanly
+                return Ok(Vec::new());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let paths = stdout
+                .lines()
+                .map(|l| {
+                    let trimmed = l.trim();
+                    if trimmed.len() > 1 {
+                        trimmed.trim_end_matches('/').to_string()
+                    } else {
+                        trimmed.to_string()
+                    }
+                })
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>();
+            return Ok(paths);
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要登记的本地项目目录'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-STA", "-Command", ps_script]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let output = cmd
+                .output()
+                .map_err(|e| format!("无法拉起文件夹选择器: {}", e))?;
+            if !output.status.success() {
+                return Ok(Vec::new());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let paths = stdout
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>();
+            return Ok(paths);
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let output = Command::new("zenity")
+                .args(["--file-selection", "--directory", "--multiple", "--separator=\n"])
+                .output()
+                .map_err(|e| format!("无法拉起文件夹选择器 (zenity): {}", e))?;
+            if !output.status.success() {
+                return Ok(Vec::new());
+            }
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let paths = stdout
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect::<Vec<_>>();
+            Ok(paths)
+        }
+    })
+    .await
+    .map_err(|e| format!("文件夹选择任务异常: {}", e))?
+}
+
 fn shutdown_all_children(state: &AppState) {
     state.quitting.store(true, Ordering::Relaxed);
     if let Ok(mut guard) = state.wecom_proc.lock() {
@@ -937,6 +1017,7 @@ pub fn run() {
             open_main_window,
             open_external_url,
             open_accessibility_settings,
+            pick_workspace_folders,
         ])
         .build(tauri::generate_context!())
         .expect("Failed to build EchoRelay Tauri application");

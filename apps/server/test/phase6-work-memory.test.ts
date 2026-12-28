@@ -1177,4 +1177,43 @@ describe("Phase 6 Codex Security & Concurrency Regressions (P0-01..08, P1-01..14
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it("supports ordinary non-Git document project folders via safe filename/mtime metadata while skipping .env secrets", async () => {
+    const docDir = mkdtempSync(join(tmpdir(), "echorelay-non-git-docs-"));
+    writeFileSync(join(docDir, "方案评审_v2.docx"), "binary-placeholder", "utf8");
+    writeFileSync(join(docDir, ".env"), "SECRET_KEY=sk-never-include-1234567890", "utf8");
+    const server = await buildServer({ dbPath: ":memory:", seedDemoData: false, logger: false });
+    try {
+      const item = server.repo.createWorkItem({
+        name: "文档研究项目",
+        kind: "business",
+        stage: "推进中",
+        privacyDomain: "work",
+        visibility: "team_internal",
+        workspaceRoots: [docDir],
+        aliases: ["研究项目"],
+        ownerStatement: "",
+        ownerEta: "",
+        nextStep: "",
+        blockers: [],
+        active: true,
+      });
+
+      const run = await reconcileWorkDashboard(server.repo);
+      assert.equal(run.ok, true);
+      assert.equal(run.changedItems, 1);
+      const snap = server.repo.getCurrentWorkSnapshot(item.id)!;
+      assert.ok(snap.autoSummary.includes("方案评审_v2.docx"));
+      assert.ok(!snap.autoSummary.includes(".env"));
+      assert.ok(!snap.autoSummary.includes("sk-never-include"));
+      // Non-empty document folder should NOT raise non_git_workspace drift
+      assert.equal(
+        server.repo.listWorkDrifts("open").filter((d) => d.driftType === "non_git_workspace").length,
+        0,
+      );
+    } finally {
+      await server.close();
+      rmSync(docDir, { recursive: true, force: true });
+    }
+  });
 });
