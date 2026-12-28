@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { homedir } from "node:os";
@@ -44,6 +45,8 @@ import {
   type MsgType,
   type ServerSseEvent,
   type SystemSettings,
+  type TraySummary,
+  type TraySummaryItem,
 } from "@echo-relay/shared";
 import { ChannelAdapterRegistry } from "./adapters/base.js";
 import { BridgeGateway } from "./adapters/bridge-gateway.js";
@@ -70,12 +73,14 @@ import {
   HttpStatusError,
   type OrchestratorOptions,
 } from "./pipeline/orchestrator.js";
+import { isWithinQuietHours } from "./pipeline/policy-gate.js";
 import { maskChannelForResponse, preserveMaskedChannelSecrets } from "./utils/masking.js";
 
 export interface BuildServerOptions {
   dbPath?: string;
   seedDemoData?: boolean;
   bridgeToken?: string;
+  desktopSessionToken?: string;
   onebotToken?: string;
   onebotDelayRangeMs?: [number, number];
   onebotMaxSendsPerMinute?: number;
@@ -115,7 +120,17 @@ const DEFAULT_ALLOWED_ORIGINS = [
   "http://127.0.0.1:3100",
   "http://localhost:3000",
   "http://127.0.0.1:3000",
+  "tauri://localhost",
+  "http://tauri.localhost",
+  "https://tauri.localhost",
 ];
+
+function safeBearerEquals(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
 
 const CreateContactRequestSchema = z.object({
   channelId: z.string().min(1),
@@ -410,7 +425,49 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     },
   );
 
-  // P1-6: Restrict CORS to explicit localhost / env allowlist
+  const desktopSessionToken = (
+    options.desktopSessionToken ??
+    process.env.ECHORELAY_DESKTOP_TOKEN ??
+    ""
+  ).trim();
+  const nowProvider = options.orchestratorOptions?.nowProvider ?? (() => new Date());
+
+  // SEC-501 / P0-3: Enforce per-launch session auth in desktop mode & Origin checks on SSE/WS
+  app.addHook("onRequest", async (req, reply) => {
+    const rawUrl = req.url ?? "";
+    const pathname = rawUrl.split("?")[0] ?? "";
+    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : null;
+
+    if (
+      originHeader &&
+      (pathname === "/api/v1/events/stream" || pathname.startsWith("/ws/")) &&
+      !allowedOrigins.has(originHeader)
+    ) {
+      return reply.code(403).send({
+        error: "Origin not allowed",
+        errorCode: "FORBIDDEN_ORIGIN",
+      });
+    }
+
+    if (
+      desktopSessionToken.length > 0 &&
+      req.method !== "OPTIONS" &&
+      pathname.startsWith("/api/v1/") &&
+      pathname !== "/api/v1/health"
+    ) {
+      const authHeader =
+        typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+      const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!token || !safeBearerEquals(token, desktopSessionToken)) {
+        return reply.code(401).send({
+          error: "Desktop session authorization required",
+          errorCode: "UNAUTHORIZED",
+        });
+      }
+    }
+  });
+
+  // P1-6: Restrict CORS to explicit localhost / Tauri / env allowlist
   await app.register(cors, {
     origin: (origin, cb) => {
       if (!origin) {
@@ -424,6 +481,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       cb(null, false);
     },
     methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   });
   await app.register(websocket);
 
@@ -434,7 +492,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof HttpStatusError) {
-      return reply.code(err.statusCode).send({ error: err.message });
+      return reply.code(err.statusCode).send({
+        error: err.message,
+        ...(err.errorCode ? { errorCode: err.errorCode } : {}),
+      });
     }
     const statusCode =
       typeof (err as { statusCode?: unknown }).statusCode === "number"
@@ -457,6 +518,140 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       channelsOnline: channels.filter((c) => c.status === "online").length,
       totalChannels: channels.length,
       timestamp: new Date().toISOString(),
+    };
+  });
+
+  // ── Phase 5 Desktop Tray & Floating Overlay Summary (FR-50.1, SEC-502) ──────
+
+  app.get<{
+    Querystring: { limit?: string; includeDrafts?: string };
+  }>("/api/v1/tray/summary", async (req): Promise<TraySummary> => {
+    const settings = repo.getSettings();
+    const rawLimit = req.query.limit ? Number(req.query.limit) : 10;
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(30, Math.floor(rawLimit))) : 10;
+    const includeDrafts = req.query.includeDrafts === "true";
+
+    const counts = repo.getActivePendingActionCounts();
+    const { totalActiveCount, l1BufferingCount, l2PendingCount, l3PendingCount } = counts;
+    const activeActions = repo.listPendingActions(
+      { statuses: ["pending", "buffering"], limit: Math.max(limit * 3, 100) },
+      true,
+    );
+
+    // Priority: L3 highest -> L1 soonest countdown -> L2 newest
+    const sorted = [...activeActions].sort((a, b) => {
+      const rank = (x: typeof a): number =>
+        x.riskLevel === "L3" ? 0 : x.status === "buffering" ? 1 : 2;
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 1) {
+        const ta = a.bufferSendAt ? Date.parse(a.bufferSendAt) : Number.MAX_SAFE_INTEGER;
+        const tb = b.bufferSendAt ? Date.parse(b.bufferSendAt) : Number.MAX_SAFE_INTEGER;
+        return ta - tb;
+      }
+      return Date.parse(b.createdAt) - Date.parse(a.createdAt);
+    });
+
+    const now = nowProvider();
+    const inQuietHours =
+      settings.quietHoursEnabled &&
+      isWithinQuietHours(now, settings.quietHoursStart, settings.quietHoursEnd);
+
+    const hasPopupEligibleAction =
+      l3PendingCount > 0 || l2PendingCount > 0 || (settings.desktopNotifyL1 && l1BufferingCount > 0);
+    const suppressedByFocusOrQuiet =
+      settings.desktopSuppressInFocus && (settings.presenceMode === "focus" || inQuietHours);
+    const shouldPopupOverlay =
+      settings.desktopOverlayEnabled &&
+      !settings.globalKillSwitch &&
+      totalActiveCount > 0 &&
+      hasPopupEligibleAction &&
+      !suppressedByFocusOrQuiet;
+
+    const privacyMode = settings.desktopPrivacyMode;
+    const items: TraySummaryItem[] = sorted.slice(0, limit).map((a) => {
+      const rawSnippet = (a.triggerSummary || "").replace(/\s+/g, " ").trim().slice(0, 120);
+      const rawContactName = a.contact?.displayName ?? "未知联系人";
+      const platform = a.channel?.platform ?? "simulator";
+      const chatType = a.contact?.chatType ?? "direct";
+      const policyHitLabels = a.policyHits.map((h) => h.reason || h.code);
+      const disclosureTag = settings.replyDisclosureEnabled
+        ? (settings.replyDisclosureTag || null)
+        : null;
+
+      // Server-side redaction for collapsed tray / floating pill polls (SEC-502 / P0-5)
+      if (!includeDrafts && privacyMode === "count_only") {
+        return {
+          actionId: a.id,
+          contactId: a.contactId,
+          contactName: "新待办消息",
+          platform,
+          chatType,
+          riskLevel: a.riskLevel,
+          status: a.status,
+          incomingSnippet: "",
+          selectedDraft: "",
+          bufferSendAt: a.bufferSendAt,
+          disclosureTag: null,
+          policyHitLabels: a.riskLevel === "L3" ? ["命中高危风控规则"] : [],
+          redacted: true,
+          createdAt: a.createdAt,
+        };
+      }
+      if (!includeDrafts && privacyMode === "sender_only") {
+        return {
+          actionId: a.id,
+          contactId: a.contactId,
+          contactName: rawContactName,
+          platform,
+          chatType,
+          riskLevel: a.riskLevel,
+          status: a.status,
+          incomingSnippet: "",
+          selectedDraft: "",
+          bufferSendAt: a.bufferSendAt,
+          disclosureTag,
+          policyHitLabels: a.riskLevel === "L3" ? policyHitLabels : [],
+          redacted: true,
+          createdAt: a.createdAt,
+        };
+      }
+      return {
+        actionId: a.id,
+        contactId: a.contactId,
+        contactName: rawContactName,
+        platform,
+        chatType,
+        riskLevel: a.riskLevel,
+        status: a.status,
+        incomingSnippet: rawSnippet,
+        selectedDraft: a.selectedDraft,
+        bufferSendAt: a.bufferSendAt,
+        disclosureTag,
+        policyHitLabels,
+        redacted: false,
+        createdAt: a.createdAt,
+      };
+    });
+
+    return {
+      totalActiveCount,
+      l1BufferingCount,
+      l2PendingCount,
+      l3PendingCount,
+      globalKillSwitch: settings.globalKillSwitch,
+      presenceMode: settings.presenceMode,
+      inQuietHours,
+      desktopOverlayEnabled: settings.desktopOverlayEnabled,
+      desktopOverlayPinIdle: settings.desktopOverlayPinIdle,
+      desktopPrivacyMode: settings.desktopPrivacyMode,
+      desktopNotifyL1: settings.desktopNotifyL1,
+      desktopNotifySound: settings.desktopNotifySound,
+      desktopSuppressInFocus: settings.desktopSuppressInFocus,
+      shouldPopupOverlay,
+      items,
+      generatedAt: now.toISOString(),
     };
   });
 
@@ -1328,7 +1523,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       orchestrator.setKillSwitch(patch.globalKillSwitch, "settings_patch");
     }
     const settings = repo.updateSettings(patch);
-    return { settings: maskSettingsForResponse(settings) };
+    const masked = maskSettingsForResponse(settings);
+    eventBus.emit({ type: "settings.updated", payload: masked });
+    return { settings: masked };
   });
 
   app.post("/api/v1/settings/test-llm", async (req, reply) => {

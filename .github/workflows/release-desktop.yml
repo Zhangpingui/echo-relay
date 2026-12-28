@@ -1,0 +1,68 @@
+name: EchoRelay Desktop Release (macOS & Windows)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            artifact_name: EchoRelay-macOS
+          - os: windows-latest
+            artifact_name: EchoRelay-Windows
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build static web export & Node 24 sidecar
+        run: |
+          npm --workspace=@echo-relay/shared run build
+          npm --workspace=@echo-relay/agent-runtime run build
+          npm run desktop:web
+          npm run desktop:prepare
+
+      - name: Build Tauri 2 Desktop Installer (macOS)
+        if: matrix.os == 'macos-latest'
+        working-directory: apps/desktop
+        run: |
+          npx -y @tauri-apps/cli@2 build --bundles app
+          mkdir -p src-tauri/target/release/bundle/dmg
+          hdiutil create -volname "EchoRelay" \
+            -srcfolder src-tauri/target/release/bundle/macos/EchoRelay.app \
+            -ov -format UDZO \
+            src-tauri/target/release/bundle/dmg/EchoRelay_0.4.0_macos.dmg
+
+      - name: Build Tauri 2 Desktop Installer (Windows)
+        if: matrix.os == 'windows-latest'
+        working-directory: apps/desktop
+        run: npx -y @tauri-apps/cli@2 build --bundles nsis,msi
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
+            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
+          if-no-files-found: error

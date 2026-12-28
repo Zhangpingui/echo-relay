@@ -27,6 +27,7 @@ import {
   getLearningSuggestions,
   getMemories,
   getSettings,
+  initializeRuntimeApiConfig,
   setKillSwitch,
   subscribeEvents,
   updateSettings,
@@ -74,6 +75,20 @@ function mergeAction(
         ? next.recentMessages
         : prev.recentMessages,
   };
+}
+
+function isLocalNowInQuietHours(startHHMM: string, endHHMM: string): boolean {
+  const parseMin = (hhmm: string): number | null => {
+    const m = hhmm.match(/^(\d{2}):(\d{2})$/);
+    if (!m) return null;
+    return Number(m[1]) * 60 + Number(m[2]);
+  };
+  const s = parseMin(startHHMM);
+  const e = parseMin(endHHMM);
+  if (s === null || e === null || s === e) return false;
+  const now = new Date();
+  const curr = now.getHours() * 60 + now.getMinutes();
+  return s < e ? curr >= s && curr < e : curr >= s || curr < e;
 }
 
 export function EchoRelayApp() {
@@ -161,6 +176,9 @@ export function EchoRelayApp() {
         getSettings(),
       ]);
 
+      actionsRef.current = actionsRes.actions;
+      contactsRef.current = contactsRes.contacts;
+      settingsRef.current = settingsRes.settings;
       setActions(actionsRes.actions);
       setContacts(contactsRes.contacts);
       setMemories(memoriesRes.memories);
@@ -170,6 +188,7 @@ export function EchoRelayApp() {
       setAuditLogs(logsRes.logs);
       setSettings(settingsRes.settings);
       setConnectionError(null);
+      return actionsRes.actions;
     } catch (err) {
       hadDisconnectOrErrorRef.current = true;
       const msg =
@@ -177,6 +196,7 @@ export function EchoRelayApp() {
           ? err.message
           : `无法加载后端数据 (${API_BASE_URL})`;
       setConnectionError(msg);
+      return [] as PendingAction[];
     } finally {
       setInitialLoading(false);
       setRefreshing(false);
@@ -338,10 +358,58 @@ export function EchoRelayApp() {
     [upsertAction, upsertContact],
   );
 
-  // Initial fetch
+  // Initial fetch & URL ?action=<id> deep-link + Tauri open-action listener
   useEffect(() => {
-    void loadAllData();
+    const applyDeepLink = (
+      targetId: string | null,
+      loadedActions?: PendingAction[],
+    ) => {
+      if (!targetId) return;
+      const list = loadedActions ?? actionsRef.current;
+      setActiveTab("workbench");
+      setSelectedActionId(targetId);
+      const found = list.find((a) => a.id === targetId);
+      if (found && !isQueueOpenAction(found.status)) {
+        setQueueFilter("processed");
+      } else {
+        setQueueFilter("all_active");
+      }
+    };
+
+    const initialActionId =
+      typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("action")
+        : null;
+
+    void initializeRuntimeApiConfig()
+      .then(() => loadAllData())
+      .then((loadedActions) => {
+        if (initialActionId) {
+          applyDeepLink(initialActionId, loadedActions);
+        }
+      });
+
+    const onDesktopOpenAction = (ev: Event) => {
+      const actionId = (ev as CustomEvent<{ actionId?: string | null }>).detail
+        ?.actionId;
+      if (actionId) {
+        applyDeepLink(actionId);
+      } else {
+        setActiveTab("workbench");
+      }
+    };
+    window.addEventListener("echorelay:open-action", onDesktopOpenAction);
+    return () => {
+      window.removeEventListener("echorelay:open-action", onDesktopOpenAction);
+    };
   }, [loadAllData]);
+
+  // Dynamic browser tab unread count badge: "(N) EchoRelay"
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const openCount = actions.filter((a) => isQueueOpenAction(a.status)).length;
+    document.title = openCount > 0 ? `(${openCount}) EchoRelay` : "EchoRelay";
+  }, [actions]);
 
   // Live SSE stream subscription
   useEffect(() => {
@@ -376,6 +444,59 @@ export function EchoRelayApp() {
             });
             void hydrateActionIfNeeded(event.payload);
             void refreshAuditLogs();
+
+            // Browser Web Notification fallback when tab is hidden & permission granted
+            const currSettings = settingsRef.current;
+            const inQuietNow = Boolean(
+              currSettings?.quietHoursEnabled &&
+                isLocalNowInQuietHours(
+                  currSettings.quietHoursStart,
+                  currSettings.quietHoursEnd,
+                ),
+            );
+            if (
+              typeof window !== "undefined" &&
+              typeof Notification !== "undefined" &&
+              document.hidden &&
+              Notification.permission === "granted" &&
+              (currSettings?.desktopOverlayEnabled ?? true) &&
+              !(
+                (currSettings?.desktopSuppressInFocus ?? true) &&
+                (currSettings?.presenceMode === "focus" || inQuietNow)
+              ) &&
+              !(
+                event.payload.status === "buffering" &&
+                currSettings?.desktopNotifyL1 === false
+              )
+            ) {
+              const privacy = currSettings?.desktopPrivacyMode ?? "sender_only";
+              const sender =
+                event.payload.contact?.displayName ?? "新待确认联系人";
+              const title =
+                privacy === "count_only"
+                  ? "EchoRelay · 收到新待确认消息"
+                  : event.payload.riskLevel === "L3"
+                    ? `EchoRelay · 高危拦截 (${sender})`
+                    : `EchoRelay · ${sender}`;
+              const body =
+                privacy === "full"
+                  ? event.payload.triggerSummary.slice(0, 100)
+                  : "点击查看并确认 AI 回复草稿";
+              try {
+                const n = new Notification(title, {
+                  body,
+                  tag: `echorelay-${event.payload.id}`,
+                });
+                n.onclick = () => {
+                  window.focus();
+                  setActiveTab("workbench");
+                  setSelectedActionId(event.payload.id);
+                  n.close();
+                };
+              } catch {
+                // Ignore Notification errors on restricted contexts
+              }
+            }
             break;
           }
           case "action.updated": {
@@ -404,6 +525,10 @@ export function EchoRelayApp() {
           }
           case "channel.updated": {
             upsertChannel(event.payload);
+            break;
+          }
+          case "settings.updated": {
+            setSettings(event.payload);
             break;
           }
           case "kill_switch.updated": {

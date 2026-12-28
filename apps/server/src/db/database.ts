@@ -59,6 +59,12 @@ export const DEFAULT_SYSTEM_SETTINGS: SystemSettings = {
   groupReplyPolicy: "mention_or_keyword",
   ownerAliases: ["我", "本人"],
   groupTriggerKeywords: ["帮我看下", "帮忙看", "有空吗", "进度如何", "确认一下", "链接发"],
+  desktopOverlayEnabled: true,
+  desktopOverlayPinIdle: false,
+  desktopPrivacyMode: "sender_only",
+  desktopNotifyL1: true,
+  desktopNotifySound: false,
+  desktopSuppressInFocus: true,
 };
 
 export function openDatabase(dbPath: string = ":memory:"): DatabaseSync {
@@ -393,6 +399,12 @@ export function ensureBaseFixtures(db: DatabaseSync): void {
     ["group_reply_policy", DEFAULT_SYSTEM_SETTINGS.groupReplyPolicy],
     ["owner_aliases", DEFAULT_SYSTEM_SETTINGS.ownerAliases],
     ["group_trigger_keywords", DEFAULT_SYSTEM_SETTINGS.groupTriggerKeywords],
+    ["desktop_overlay_enabled", DEFAULT_SYSTEM_SETTINGS.desktopOverlayEnabled],
+    ["desktop_overlay_pin_idle", DEFAULT_SYSTEM_SETTINGS.desktopOverlayPinIdle],
+    ["desktop_privacy_mode", DEFAULT_SYSTEM_SETTINGS.desktopPrivacyMode],
+    ["desktop_notify_l1", DEFAULT_SYSTEM_SETTINGS.desktopNotifyL1],
+    ["desktop_notify_sound", DEFAULT_SYSTEM_SETTINGS.desktopNotifySound],
+    ["desktop_suppress_in_focus", DEFAULT_SYSTEM_SETTINGS.desktopSuppressInFocus],
   ];
 
   for (const [key, val] of defaults) {

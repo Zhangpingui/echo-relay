@@ -27,6 +27,7 @@
 | **Phase 2** | 混合向量 RRF 检索与时间衰减 + 修改 Diff 自动提炼建议 + 离线回放阈值标定 | [phase-2/PRD.md](./phase-2/PRD.md) | [phase-2/TEST-SPEC.md](./phase-2/TEST-SPEC.md) | **已完成 · 全量测试通过** |
 | **Phase 3** | OneBot v11（QQ）适配器 + 个人微信只读物理隔离桥 + Setup Wizard + Docker 一键部署 | [phase-3/PRD.md](./phase-3/PRD.md) | [phase-3/TEST-SPEC.md](./phase-3/TEST-SPEC.md) | **已完成 · 全量测试通过** |
 | **Phase 4** | 日常实战加固：群聊防插嘴、原生回复自动消待办+被动学习、办公/离开/静默时段、真实 RAG 降噪与 LLM 一键测通 | [phase-4/PRD.md](./phase-4/PRD.md) | [phase-4/TEST-SPEC.md](./phase-4/TEST-SPEC.md) | **已完成 · 全量测试通过** |
+| **Phase 5** | Tauri 2 一体化桌面端、桌面悬浮小图标与免切窗快捷审批（静态前端 + Node 24 Sidecar + `/overlay` + 跨平台打包） | [phase-5/PRD.md](./phase-5/PRD.md) | [phase-5/TEST-SPEC.md](./phase-5/TEST-SPEC.md) | **开发中 · 已冻结 v1.0 规格** |
 
 ---
 

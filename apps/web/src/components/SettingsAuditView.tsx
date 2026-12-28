@@ -5,6 +5,7 @@ import {
   formatReplyWithDisclosure,
   type AuditLog,
   type Channel,
+  type DesktopPrivacyMode,
   type GroupReplyPolicy,
   type LlmProfile,
   type PrivacyDomain,
@@ -293,6 +294,23 @@ export function SettingsAuditView({
   const [quietHoursEnd, setQuietHoursEnd] = useState<string>(
     settings?.quietHoursEnd ?? "08:30",
   );
+  const [desktopOverlayEnabled, setDesktopOverlayEnabled] = useState<boolean>(
+    settings?.desktopOverlayEnabled ?? true,
+  );
+  const [desktopOverlayPinIdle, setDesktopOverlayPinIdle] = useState<boolean>(
+    settings?.desktopOverlayPinIdle ?? false,
+  );
+  const [desktopPrivacyMode, setDesktopPrivacyMode] =
+    useState<DesktopPrivacyMode>(settings?.desktopPrivacyMode ?? "sender_only");
+  const [desktopNotifyL1, setDesktopNotifyL1] = useState<boolean>(
+    settings?.desktopNotifyL1 ?? true,
+  );
+  const [desktopNotifySound, setDesktopNotifySound] = useState<boolean>(
+    settings?.desktopNotifySound ?? false,
+  );
+  const [desktopSuppressInFocus, setDesktopSuppressInFocus] = useState<boolean>(
+    settings?.desktopSuppressInFocus ?? true,
+  );
   const [timingDirty, setTimingDirty] = useState<boolean>(false);
   const [savingTiming, setSavingTiming] = useState<boolean>(false);
 
@@ -382,6 +400,12 @@ export function SettingsAuditView({
     setQuietHoursEnabled(settings.quietHoursEnabled ?? false);
     setQuietHoursStart(settings.quietHoursStart ?? "22:30");
     setQuietHoursEnd(settings.quietHoursEnd ?? "08:30");
+    setDesktopOverlayEnabled(settings.desktopOverlayEnabled ?? true);
+    setDesktopOverlayPinIdle(settings.desktopOverlayPinIdle ?? false);
+    setDesktopPrivacyMode(settings.desktopPrivacyMode ?? "sender_only");
+    setDesktopNotifyL1(settings.desktopNotifyL1 ?? true);
+    setDesktopNotifySound(settings.desktopNotifySound ?? false);
+    setDesktopSuppressInFocus(settings.desktopSuppressInFocus ?? true);
   }, [settings, timingDirty]);
 
   useEffect(() => {
@@ -919,6 +943,12 @@ export function SettingsAuditView({
         quietHoursEnabled,
         quietHoursStart: quietHoursStart.trim(),
         quietHoursEnd: quietHoursEnd.trim(),
+        desktopOverlayEnabled,
+        desktopOverlayPinIdle,
+        desktopPrivacyMode,
+        desktopNotifyL1,
+        desktopNotifySound,
+        desktopSuppressInFocus,
       });
       setTimingDirty(false);
       onSettingsUpdated(updated);
@@ -2239,6 +2269,140 @@ export function SettingsAuditView({
                   }}
                   className="workbench-input font-mono text-[13px]"
                 />
+              </div>
+            </div>
+            <div className="border-t border-black/[0.06] pt-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-[13.5px] font-semibold text-neutral-900">
+                    桌面悬浮小图标与快捷审批提醒
+                  </h3>
+                  <p className="mt-0.5 text-[12px] text-neutral-500">
+                    来消息时在桌面右上角弹出非抢焦小图标，点开直接审批，无需切回主窗口；L3 高危仍强制回到主工作台复核。
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  {typeof window !== "undefined" &&
+                    typeof Notification !== "undefined" &&
+                    Notification.permission !== "granted" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void Notification.requestPermission().then((perm) => {
+                            onNotify(
+                              perm === "granted"
+                                ? "已开启浏览器系统通知提醒"
+                                : "浏览器通知权限未授予",
+                              perm === "granted" ? "success" : "info",
+                            );
+                          });
+                        }}
+                        className="btn-secondary text-[12px]"
+                      >
+                        开启浏览器通知
+                      </button>
+                    )}
+                  <a
+                    href="/overlay?mode=card"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn-ghost text-[12px]"
+                  >
+                    预览迷你审批卡 ↗
+                  </a>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <label className="flex items-center gap-2.5 rounded-lg border border-black/[0.06] px-3 py-2 text-[12.5px] text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={desktopOverlayEnabled}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setDesktopOverlayEnabled(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-neutral-300"
+                  />
+                  <span>新消息弹出桌面悬浮小图标</span>
+                </label>
+                <label className="flex items-center gap-2.5 rounded-lg border border-black/[0.06] px-3 py-2 text-[12.5px] text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={desktopOverlayPinIdle}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setDesktopOverlayPinIdle(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-neutral-300"
+                  />
+                  <span>无待办时也在屏幕边缘常驻小图标</span>
+                </label>
+                <label className="flex items-center gap-2.5 rounded-lg border border-black/[0.06] px-3 py-2 text-[12.5px] text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={desktopNotifyL1}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setDesktopNotifyL1(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-neutral-300"
+                  />
+                  <span>L1 白名单倒计时期间弹出可拦下胶囊</span>
+                </label>
+                <label className="flex items-center gap-2.5 rounded-lg border border-black/[0.06] px-3 py-2 text-[12.5px] text-neutral-700">
+                  <input
+                    type="checkbox"
+                    checked={desktopSuppressInFocus}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setDesktopSuppressInFocus(e.target.checked);
+                    }}
+                    className="h-4 w-4 rounded border-neutral-300"
+                  />
+                  <span>专注模式或静默时段仅亮托盘红点不弹窗</span>
+                </label>
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2 text-[12px] text-neutral-600">
+                  <span className="text-neutral-500">未展开浮标防窥模式：</span>
+                  {(
+                    [
+                      { v: "sender_only", label: "仅发件人（推荐）" },
+                      { v: "count_only", label: "仅红点数字" },
+                      { v: "full", label: "显示正文摘要" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.v}
+                      type="button"
+                      onClick={() => {
+                        setTimingDirty(true);
+                        setDesktopPrivacyMode(opt.v);
+                      }}
+                      className={`rounded-full px-2.5 py-1 text-[11.5px] font-medium transition ${
+                        desktopPrivacyMode === opt.v
+                          ? "bg-neutral-900 text-white"
+                          : "border border-black/[0.08] bg-white text-neutral-600 hover:bg-neutral-50"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2 text-[12px] text-neutral-600">
+                  <input
+                    type="checkbox"
+                    checked={desktopNotifySound}
+                    onChange={(e) => {
+                      setTimingDirty(true);
+                      setDesktopNotifySound(e.target.checked);
+                    }}
+                    className="h-3.5 w-3.5 rounded border-neutral-300"
+                  />
+                  <span>轻提示音</span>
+                </label>
               </div>
             </div>
           </section>

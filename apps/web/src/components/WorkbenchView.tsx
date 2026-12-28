@@ -454,6 +454,8 @@ export function WorkbenchView({
         finalText,
         polishTag: polishTag || undefined,
         userInstruction: editor.lastInstruction || undefined,
+        l3Confirmed:
+          action.riskLevel === "L3" ? Boolean(l3ConfirmedMap[action.id]) : undefined,
       });
       onActionUpdated(res.action);
 

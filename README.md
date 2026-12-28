@@ -83,6 +83,22 @@ powershell -ExecutionPolicy Bypass -File .\bridges\wecom-local-bridge\native\wec
 powershell -ExecutionPolicy Bypass -File .\bridges\wecom-local-bridge\native\wecom-uia-inspect.ps1 -Mode inspect -Depth 4
 ```
 
+### 桌面端一键安装包（Tauri 2 · macOS / Windows，内置悬浮小图标）
+
+EchoRelay 提供基于 **Tauri 2** 的一体化桌面端（`apps/desktop`），将静态前端、单文件后端与 Node 24 Sidecar（以及 macOS `wecom-ax`）打进单个安装包，**普通用户无需安装 Node.js 或打开终端**：
+
+- **来信非抢焦悬浮小图标**：收到新待办时在屏幕右上角滑出迷你胶囊（默认防窥仅露发件人，不抢当前打字焦点），点击原地展开迷你审批卡（`/overlay`）完成润色、修改、发送或拦下 L1 倒计时；L3 高危消息由前后端双硬闸禁止小窗直接发送，强制跳主窗口二次确认。
+- **系统托盘常驻**：支持直接切换「离开托管 / 办公 / 专注」、防窥模式、全局熔断与（macOS）企业微信本机桥。
+- **本地自行打包桌面安装包**（需本机已装 Rust 工具链）：
+
+```bash
+npm run desktop:web       # 静态导出前端到 apps/web/out
+npm run desktop:prepare   # 打包单文件后端与 Node 24 Sidecar
+cd apps/desktop && npx @tauri-apps/cli@2 build
+```
+
+> 仓库已配置 [release-desktop.yml](./.github/workflows/release-desktop.yml)，推 `v*` Tag 或手动触发 Actions 即可自动产出 macOS `.dmg` 与 Windows `.exe`/`.msi`。开源未购买商业签名证书的安装包在首次打开时可能触发系统安全提示（macOS 右键“打开”/系统设置放行，Windows SmartScreen 点“仍要运行”）。
+
 ### Docker Compose 启动
 
 ```bash
@@ -92,6 +108,7 @@ docker compose up -d --build
 
 ## 日常实用功能
 
+- **桌面悬浮小图标与快捷审批**：桌面端来消息自动弹出不抢焦点的悬浮胶囊，原地完成确认/润色/拦下/忽略；纯浏览器模式下也提供 `/overlay` 迷你审批页、标签页未读角标与浏览器系统通知保底。
 - **联系人按应用分组**：联系人页按「企业微信 / 飞书」分栏与分组展示，支持按私聊/群聊、托管模式筛选，并可对单个联系人直接点「拟草稿」生成回复。
 - **群聊防插嘴**：支持仅 `@我`、`@我 + 关键词 + 近期追问`、全量三种策略；无关闲聊只进历史检索库，不生成待办也不消耗模型。
 - **原生端回流消单**：如果你自己在手机或桌面 IM 里先手回了消息，工作台对应的待办和倒计时会自动结束，并把你的手回内容记成风格样本。
@@ -122,7 +139,8 @@ npm run doctor         # 本机环境、数据库与服务体检
 │   └── agent-runtime/                 # 基于 @earendil-works/pi-ai & pi-agent-core 的受控只读运行时
 ├── apps/
 │   ├── server/                        # Fastify API、SSE、WS 网关、SQLite 存储、检索与风控硬闸
-│   └── web/                           # Next.js 15 工作台（收件箱、分应用联系人、记忆库、设置中心）
+│   ├── web/                           # Next.js 15 工作台（收件箱、/overlay 迷你审批卡、分应用联系人、记忆库、设置中心）
+│   └── desktop/                       # Tauri 2 一体化桌面端（系统托盘、非抢焦悬浮小图标、Node 24 Sidecar 监管）
 └── bridges/
     ├── wecom-local-bridge/            # 开源 macOS 企业微信原生桥（内置 Swift AXUIElement 引擎 + SQLite 指纹库 + OA 过滤）
     └── wechat-isolated-bridge/        # 个人微信只读物理隔离桥（禁止自动外发）

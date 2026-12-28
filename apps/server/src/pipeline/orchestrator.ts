@@ -164,6 +164,7 @@ export class HttpStatusError extends Error {
   constructor(
     public readonly statusCode: number,
     message: string,
+    public readonly errorCode?: string,
   ) {
     super(message);
     this.name = "HttpStatusError";
@@ -1138,6 +1139,15 @@ export class EchoRelayOrchestrator {
       );
     }
 
+    // SEC-501: High-risk L3 actions require explicit human secondary confirmation
+    if (action.riskLevel === "L3" && req.l3Confirmed !== true) {
+      throw new HttpStatusError(
+        400,
+        "高危 L3 待办禁止直接发送，请前往完整工作台勾选二次确认 (l3Confirmed: true) 后再发",
+        "L3_CONFIRMATION_REQUIRED",
+      );
+    }
+
     const channel = this.repo.getChannelById(action.channelId);
     const contact = this.repo.getContactById(action.contactId);
     if (!channel || !contact) {
@@ -1383,15 +1393,21 @@ export class EchoRelayOrchestrator {
     }
 
     this.clearBufferTimer(action.id);
-    // P1-5: Downgrade riskLevel from L1 -> L2 so the action appears cleanly in L2 manual review queues
-    const updated = this.repo.updatePendingAction(action.id, {
+    // P1-5 & Codex P1-4: Atomic CAS ('buffering' -> 'pending') + L1 -> L2 downgrade
+    const updated = this.repo.updatePendingActionIfStatus(action.id, ["buffering"], {
       status: "pending",
       riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
       bufferSendAt: null,
       uncertaintyReason: action.uncertaintyReason
         ? `${action.uncertaintyReason}；机主已撤回缓冲改为人工确认`
         : "机主在缓冲倒计时内撤回，已转为人工确认",
-    })!;
+    });
+    if (!updated) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' is no longer buffering and cannot be cancelled`,
+      );
+    }
 
     this.repo.createAuditLog({
       eventType: "buffer_cancelled",
@@ -1422,11 +1438,18 @@ export class EchoRelayOrchestrator {
     }
 
     this.clearBufferTimer(action.id);
-    const updated = this.repo.updatePendingAction(action.id, {
+    // Codex P1-4: Atomic CAS so concurrent dispatch/reject cannot overwrite terminal states
+    const updated = this.repo.updatePendingActionIfStatus(action.id, ["pending", "buffering"], {
       status: "rejected",
       bufferSendAt: null,
       uncertaintyReason: reason?.trim() || action.uncertaintyReason,
-    })!;
+    });
+    if (!updated) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' is already dispatching or in a terminal state`,
+      );
+    }
 
     this.repo.createAuditLog({
       eventType: "action_rejected",
@@ -1494,10 +1517,19 @@ export class EchoRelayOrchestrator {
       profile: resolved.profile,
     });
 
-    // Preserve original draftCandidates[0] and citations untouched; only update selectedDraft
-    const updated = this.repo.updatePendingAction(action.id, {
+    // Codex P1-4: Atomic CAS ensures late polish never overwrites a sending/approved/rejected action
+    if (this.dispatchingActionIds.has(action.id)) {
+      throw new HttpStatusError(409, `Action '${actionId}' is currently being dispatched`);
+    }
+    const updated = this.repo.updatePendingActionIfStatus(action.id, ["pending", "buffering"], {
       selectedDraft: result.polishedText,
-    })!;
+    });
+    if (!updated) {
+      throw new HttpStatusError(
+        409,
+        `Action '${actionId}' changed state while polishing and cannot be updated`,
+      );
+    }
 
     this.repo.createAuditLog({
       eventType: "draft_polished",

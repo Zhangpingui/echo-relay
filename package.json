@@ -20,6 +20,8 @@
     "bridge:wecom": "npm --workspace=@echo-relay/wecom-local-bridge run dev",
     "bridge:wechat": "npm --workspace=@echo-relay/wechat-isolated-bridge run dev",
     "eval:replay": "npm --workspace=@echo-relay/server run eval:replay",
+    "desktop:prepare": "node scripts/prepare-desktop-sidecar.mjs",
+    "desktop:web": "node -e \"process.env.ECHORELAY_STATIC_EXPORT='true'; require('node:child_process').execSync('npm --workspace=@echo-relay/web run build', { stdio: 'inherit' })\"",
     "build": "npm --workspace=@echo-relay/shared run build && npm --workspace=@echo-relay/agent-runtime run build && npm --workspace=@echo-relay/server run build && npm --workspace=@echo-relay/wecom-local-bridge run build && npm --workspace=@echo-relay/wechat-isolated-bridge run build && npm --workspace=@echo-relay/web run build",
     "typecheck": "npm --workspace=@echo-relay/shared run typecheck && npm --workspace=@echo-relay/agent-runtime run typecheck && npm --workspace=@echo-relay/server run typecheck && npm --workspace=@echo-relay/wecom-local-bridge run typecheck && npm --workspace=@echo-relay/wechat-isolated-bridge run typecheck && npm --workspace=@echo-relay/web run typecheck",
     "test": "npm --workspace=@echo-relay/agent-runtime run test && npm --workspace=@echo-relay/server run test && npm --workspace=@echo-relay/wecom-local-bridge run test && npm --workspace=@echo-relay/wechat-isolated-bridge run test",

@@ -81,3 +81,57 @@ jobs:
           echo "Docker contacts payload: $contacts"
           echo "$contacts" | grep -q '"contacts":\[\]'
           docker rm -f echo-relay-ci
+
+  desktop-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install Linux Tauri system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build static web export & Node 24 sidecar bundles
+        run: |
+          npm --workspace=@echo-relay/shared run build
+          npm --workspace=@echo-relay/agent-runtime run build
+          npm run desktop:web
+          test -f apps/web/out/index.html
+          test -f apps/web/out/overlay/index.html
+          npm run desktop:prepare
+
+      - name: Verify zero-node_modules standalone sidecar startup & auth
+        run: |
+          TMP_RUN=$(mktemp -d)
+          cp apps/desktop/src-tauri/resources/server/server.mjs "$TMP_RUN/server.mjs"
+          TOKEN="ci-desktop-token-9911"
+          (cd "$TMP_RUN" && ECHORELAY_DESKTOP_MODE=true ECHORELAY_DESKTOP_TOKEN="$TOKEN" ECHORELAY_ALLOW_DYNAMIC_PORT=true ECHORELAY_DB_PATH="$TMP_RUN/test.db" PORT=0 node "$TMP_RUN/server.mjs" > "$TMP_RUN/srv.log" 2>&1) &
+          SPID=$!
+          for i in $(seq 1 25); do
+            if grep -q "ECHORELAY_READY" "$TMP_RUN/srv.log" 2>/dev/null; then break; fi
+            sleep 0.3
+          done
+          cat "$TMP_RUN/srv.log"
+          PORT_OUT=$(grep "ECHORELAY_READY" "$TMP_RUN/srv.log" | sed -E 's/.*"port":([0-9]+).*/\1/')
+          UNAUTH=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PORT_OUT/api/v1/tray/summary")
+          AUTH=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT_OUT/api/v1/tray/summary")
+          kill $SPID || true
+          wait $SPID || true
+          rm -rf "$TMP_RUN"
+          echo "UNAUTH=$UNAUTH AUTH=$AUTH"
+          test "$UNAUTH" = "401" && test "$AUTH" = "200"
+
+      - name: Run Rust Tauri 2 unit tests
+        working-directory: apps/desktop/src-tauri
+        run: cargo test

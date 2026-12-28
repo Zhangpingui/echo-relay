@@ -318,6 +318,13 @@ export type ReplyDisclosureMode = z.infer<typeof ReplyDisclosureModeSchema>;
 export const ReplyDisclosurePositionSchema = z.enum(["prefix", "suffix"]);
 export type ReplyDisclosurePosition = z.infer<typeof ReplyDisclosurePositionSchema>;
 
+export const DesktopPrivacyModeSchema = z.enum([
+  "full",
+  "sender_only",
+  "count_only",
+]);
+export type DesktopPrivacyMode = z.infer<typeof DesktopPrivacyModeSchema>;
+
 export const SystemSettingsSchema = z.object({
   globalKillSwitch: z.boolean(),
   debounceMs: z.number().int().min(0).max(60000),
@@ -340,6 +347,12 @@ export const SystemSettingsSchema = z.object({
   groupTriggerKeywords: z
     .array(z.string())
     .default(["帮我看下", "帮忙看", "有空吗", "进度如何", "确认一下", "链接发"]),
+  desktopOverlayEnabled: z.boolean().default(true),
+  desktopOverlayPinIdle: z.boolean().default(false),
+  desktopPrivacyMode: DesktopPrivacyModeSchema.default("sender_only"),
+  desktopNotifyL1: z.boolean().default(true),
+  desktopNotifySound: z.boolean().default(false),
+  desktopSuppressInFocus: z.boolean().default(true),
 });
 export type SystemSettings = z.infer<typeof SystemSettingsSchema>;
 
@@ -491,8 +504,47 @@ export const ApproveActionRequestSchema = z.object({
   finalText: z.string().min(1),
   polishTag: z.string().optional(),
   userInstruction: z.string().optional(),
+  l3Confirmed: z.boolean().optional(),
 });
 export type ApproveActionRequest = z.infer<typeof ApproveActionRequestSchema>;
+
+export const TraySummaryItemSchema = z.object({
+  actionId: z.string(),
+  contactId: z.string(),
+  contactName: z.string(),
+  platform: PlatformSchema,
+  chatType: ChatTypeSchema,
+  riskLevel: RiskLevelSchema,
+  status: ActionStatusSchema,
+  incomingSnippet: z.string(),
+  selectedDraft: z.string(),
+  bufferSendAt: z.string().nullable(),
+  disclosureTag: z.string().nullable(),
+  policyHitLabels: z.array(z.string()),
+  redacted: z.boolean(),
+  createdAt: z.string(),
+});
+export type TraySummaryItem = z.infer<typeof TraySummaryItemSchema>;
+
+export const TraySummarySchema = z.object({
+  totalActiveCount: z.number().int().min(0),
+  l1BufferingCount: z.number().int().min(0),
+  l2PendingCount: z.number().int().min(0),
+  l3PendingCount: z.number().int().min(0),
+  globalKillSwitch: z.boolean(),
+  presenceMode: PresenceModeSchema,
+  inQuietHours: z.boolean(),
+  desktopOverlayEnabled: z.boolean(),
+  desktopOverlayPinIdle: z.boolean(),
+  desktopPrivacyMode: DesktopPrivacyModeSchema,
+  desktopNotifyL1: z.boolean(),
+  desktopNotifySound: z.boolean(),
+  desktopSuppressInFocus: z.boolean(),
+  shouldPopupOverlay: z.boolean(),
+  items: z.array(TraySummaryItemSchema),
+  generatedAt: z.string(),
+});
+export type TraySummary = z.infer<typeof TraySummarySchema>;
 
 export const RejectActionRequestSchema = z.object({
   reason: z.string().optional(),
@@ -549,6 +601,7 @@ export type ServerSseEvent =
   | { type: "action.updated"; payload: PendingAction }
   | { type: "message.created"; payload: Message }
   | { type: "channel.updated"; payload: Channel }
+  | { type: "settings.updated"; payload: SystemSettings }
   | { type: "kill_switch.updated"; payload: { enabled: boolean; cancelledBufferingCount: number } }
   | { type: "heartbeat"; payload: { ts: string } };
 

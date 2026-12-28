@@ -20,24 +20,108 @@ import type {
   StyleFeedback,
   SystemSettings,
   TestLlmProfileRequest,
+  TraySummary,
   UpdateChannelRequest,
   UpdateContactRequest,
   UpdateMemoryRequest,
   UpdateSettingsRequest,
   WeComAppConnectRequest,
 } from "@echo-relay/shared";
+import { fetchDesktopRuntimeConfig } from "@/lib/desktop-bridge";
 
-export const API_BASE_URL = (
+const DEFAULT_API_BASE = (
   process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:4100"
 ).replace(/\/+$/, "");
 
+let runtimeApiBaseUrl = DEFAULT_API_BASE;
+let runtimeApiToken: string | null = null;
+let runtimeInitPromise: Promise<void> | null = null;
+
+/**
+ * SEC-503 & P0-4: Strict loopback-only validation for dynamic API base overrides.
+ * Rejects credentials, paths, queries, fragments, and non-loopback hosts.
+ */
+export function validateLoopbackApiBase(raw: string): string | null {
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "http:") return null;
+    if (parsed.hostname !== "127.0.0.1" && parsed.hostname !== "localhost") return null;
+    if (parsed.username || parsed.password) return null;
+    if (parsed.pathname !== "/" && parsed.pathname !== "") return null;
+    if (parsed.search || parsed.hash) return null;
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return null;
+  }
+}
+
+export function getApiBaseUrl(): string {
+  return runtimeApiBaseUrl;
+}
+
+export function getDesktopAuthToken(): string | null {
+  return runtimeApiToken;
+}
+
+/**
+ * Resolves dynamic loopback API base & optional Tauri per-launch Bearer token.
+ * Safe to call multiple times (idempotent).
+ */
+export async function initializeRuntimeApiConfig(): Promise<{
+  apiBaseUrl: string;
+  hasToken: boolean;
+}> {
+  if (typeof window === "undefined") {
+    return { apiBaseUrl: runtimeApiBaseUrl, hasToken: Boolean(runtimeApiToken) };
+  }
+  if (!runtimeInitPromise) {
+    runtimeInitPromise = (async () => {
+      // 1. Tauri IPC runtime config (highest authority; token stays strictly out of URL)
+      const desktopCfg = await fetchDesktopRuntimeConfig();
+      if (desktopCfg) {
+        const valid = validateLoopbackApiBase(desktopCfg.apiBaseUrl);
+        if (valid) runtimeApiBaseUrl = valid;
+        if (desktopCfg.apiToken && desktopCfg.apiToken.trim()) {
+          runtimeApiToken = desktopCfg.apiToken.trim();
+        }
+        return;
+      }
+
+      // 2. Window-injected runtime variables
+      if (window.__ECHORELAY_API_BASE__) {
+        const valid = validateLoopbackApiBase(window.__ECHORELAY_API_BASE__);
+        if (valid) runtimeApiBaseUrl = valid;
+      }
+      if (window.__ECHORELAY_API_TOKEN__) {
+        runtimeApiToken = window.__ECHORELAY_API_TOKEN__.trim() || null;
+      }
+
+      // 3. Validated loopback ?api= query override (strictly no token in URL!)
+      const params = new URLSearchParams(window.location.search);
+      const queryApi = params.get("api");
+      if (queryApi) {
+        const valid = validateLoopbackApiBase(queryApi);
+        if (valid) runtimeApiBaseUrl = valid;
+      }
+    })();
+  }
+  await runtimeInitPromise;
+  return { apiBaseUrl: runtimeApiBaseUrl, hasToken: Boolean(runtimeApiToken) };
+}
+
+export const API_BASE_URL = DEFAULT_API_BASE;
+
 export function getBridgeWsExampleUrl(channelId: string): string {
-  const wsBase = API_BASE_URL.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+  const wsBase = getApiBaseUrl()
+    .replace(/^http:\/\//i, "ws://")
+    .replace(/^https:\/\//i, "wss://");
   return `${wsBase}/ws/bridge/${channelId}`;
 }
 
 export function getOneBotWsExampleUrl(channelId: string): string {
-  const wsBase = API_BASE_URL.replace(/^http:\/\//i, "ws://").replace(/^https:\/\//i, "wss://");
+  const wsBase = getApiBaseUrl()
+    .replace(/^http:\/\//i, "ws://")
+    .replace(/^https:\/\//i, "wss://");
   return `${wsBase}/ws/onebot/${channelId}`;
 }
 
@@ -54,21 +138,26 @@ export class ApiError extends Error {
 }
 
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  await initializeRuntimeApiConfig();
+  const baseUrl = getApiBaseUrl();
   const headers = new Headers(init?.headers);
   if (init?.body !== undefined && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
+  if (runtimeApiToken && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${runtimeApiToken}`);
+  }
 
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    response = await fetch(`${baseUrl}${path}`, {
       ...init,
       headers,
       cache: "no-store",
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : "网络连接失败";
-    throw new ApiError(0, `无法连接到后端服务 (${API_BASE_URL})：${msg}`);
+    throw new ApiError(0, `无法连接到后端服务 (${baseUrl})：${msg}`);
   }
 
   const rawText = await response.text();
@@ -111,6 +200,17 @@ export interface HealthResponse {
 
 export function getHealth(): Promise<HealthResponse> {
   return apiFetch<HealthResponse>("/api/v1/health");
+}
+
+export function getTraySummary(options?: {
+  limit?: number;
+  includeDrafts?: boolean;
+}): Promise<TraySummary> {
+  const params = new URLSearchParams();
+  if (options?.limit !== undefined) params.set("limit", String(options.limit));
+  if (options?.includeDrafts) params.set("includeDrafts", "true");
+  const qs = params.toString();
+  return apiFetch<TraySummary>(`/api/v1/tray/summary${qs ? `?${qs}` : ""}`);
 }
 
 export function getSettings(): Promise<{ settings: SystemSettings }> {
@@ -563,6 +663,7 @@ const KNOWN_SSE_EVENT_TYPES: ReadonlyArray<ServerSseEvent["type"]> = [
   "action.updated",
   "message.created",
   "channel.updated",
+  "settings.updated",
   "kill_switch.updated",
   "heartbeat",
 ];
@@ -610,12 +711,13 @@ export function subscribeEvents({
   onEvent,
   onStatusChange,
 }: SubscribeEventsOptions): () => void {
-  if (typeof window === "undefined" || typeof EventSource === "undefined") {
+  if (typeof window === "undefined") {
     return () => {};
   }
 
   let closed = false;
   let source: EventSource | null = null;
+  let activeAbort: AbortController | null = null;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
 
@@ -625,19 +727,105 @@ export function subscribeEvents({
     }
   };
 
-  const cleanupSource = () => {
+  const cleanupTransport = () => {
     if (source) {
       source.close();
       source = null;
     }
+    if (activeAbort) {
+      activeAbort.abort();
+      activeAbort = null;
+    }
   };
 
-  const connect = () => {
+  const scheduleReconnect = () => {
     if (closed) return;
-    cleanupSource();
+    attempt += 1;
+    setStatus("reconnecting");
+    const delayMs = Math.min(1000 * Math.pow(1.8, Math.min(attempt - 1, 5)), 10000);
+    reconnectTimer = setTimeout(() => {
+      void connect();
+    }, delayMs);
+  };
+
+  // Authenticated streaming fetch SSE reader (required when desktop session token is active)
+  const connectFetchSse = async (url: string, token: string) => {
+    const controller = new AbortController();
+    activeAbort = controller;
+    try {
+      const res = await fetch(url, {
+        headers: {
+          Accept: "text/event-stream",
+          Authorization: `Bearer ${token}`,
+        },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        throw new Error(`SSE HTTP ${res.status}`);
+      }
+      attempt = 0;
+      setStatus("connected");
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (!closed) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let splitIdx = buffer.indexOf("\n\n");
+        while (splitIdx !== -1) {
+          const frame = buffer.slice(0, splitIdx);
+          buffer = buffer.slice(splitIdx + 2);
+          let eventType: ServerSseEvent["type"] | undefined;
+          const dataLines: string[] = [];
+          for (const line of frame.split(/\r?\n/)) {
+            if (line.startsWith("event:")) {
+              const candidate = line.slice(6).trim();
+              if (isKnownEventType(candidate)) eventType = candidate;
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            const parsed = parseSseData(dataLines.join("\n"), eventType);
+            if (parsed) onEvent(parsed);
+          }
+          splitIdx = buffer.indexOf("\n\n");
+        }
+      }
+      if (!closed) {
+        cleanupTransport();
+        scheduleReconnect();
+      }
+    } catch {
+      if (!closed) {
+        cleanupTransport();
+        scheduleReconnect();
+      }
+    }
+  };
+
+  const connect = async () => {
+    if (closed) return;
+    await initializeRuntimeApiConfig();
+    if (closed) return;
+    cleanupTransport();
     setStatus(attempt === 0 ? "connecting" : "reconnecting");
 
-    const es = new EventSource(`${API_BASE_URL}/api/v1/events/stream`);
+    const sseUrl = `${getApiBaseUrl()}/api/v1/events/stream`;
+    if (runtimeApiToken) {
+      void connectFetchSse(sseUrl, runtimeApiToken);
+      return;
+    }
+
+    if (typeof EventSource === "undefined") {
+      return;
+    }
+
+    const es = new EventSource(sseUrl);
     source = es;
 
     es.onopen = () => {
@@ -665,17 +853,12 @@ export function subscribeEvents({
 
     es.onerror = () => {
       if (closed) return;
-      cleanupSource();
-      attempt += 1;
-      setStatus("reconnecting");
-      const delayMs = Math.min(1000 * Math.pow(1.8, Math.min(attempt - 1, 5)), 10000);
-      reconnectTimer = setTimeout(() => {
-        connect();
-      }, delayMs);
+      cleanupTransport();
+      scheduleReconnect();
     };
   };
 
-  connect();
+  void connect();
 
   return () => {
     closed = true;
@@ -683,7 +866,7 @@ export function subscribeEvents({
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    cleanupSource();
+    cleanupTransport();
     onStatusChange?.("disconnected");
   };
 }

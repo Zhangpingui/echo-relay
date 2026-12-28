@@ -10,6 +10,7 @@ import type {
   Citation,
   Contact,
   CreateMemoryRequest,
+  DesktopPrivacyMode,
   EmbeddingProfile,
   ExecutionPath,
   GroupReplyPolicy,
@@ -1882,6 +1883,89 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     return this.getPendingActionById(id, true);
   }
 
+  updatePendingActionIfStatus(
+    id: string,
+    allowedStatuses: ActionStatus[],
+    patch: UpdatePendingActionPatch,
+  ): PendingAction | null {
+    if (allowedStatuses.length === 0) return null;
+    const existing = this.getPendingActionById(id, false);
+    if (!existing || !allowedStatuses.includes(existing.status)) return null;
+
+    const placeholders = allowedStatuses.map(() => "?").join(", ");
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `
+        UPDATE pending_actions
+        SET risk_level = ?,
+            uncertainty_reason = ?,
+            policy_hits_json = ?,
+            selected_draft = ?,
+            status = ?,
+            buffer_send_at = ?,
+            final_sent_text = ?,
+            external_sent_id = ?,
+            updated_at = ?
+        WHERE id = ? AND status IN (${placeholders})
+      `,
+      )
+      .run(
+        patch.riskLevel ?? existing.riskLevel,
+        patch.uncertaintyReason !== undefined
+          ? patch.uncertaintyReason
+          : existing.uncertaintyReason,
+        JSON.stringify(patch.policyHits ?? existing.policyHits),
+        patch.selectedDraft !== undefined ? patch.selectedDraft : existing.selectedDraft,
+        patch.status ?? existing.status,
+        patch.bufferSendAt !== undefined ? patch.bufferSendAt : existing.bufferSendAt,
+        patch.finalSentText !== undefined ? patch.finalSentText : existing.finalSentText,
+        patch.externalSentId !== undefined ? patch.externalSentId : existing.externalSentId,
+        now,
+        id,
+        ...allowedStatuses,
+      );
+
+    if (Number(res.changes ?? 0) === 0) {
+      return null;
+    }
+    return this.getPendingActionById(id, true);
+  }
+
+  getActivePendingActionCounts(): {
+    totalActiveCount: number;
+    l1BufferingCount: number;
+    l2PendingCount: number;
+    l3PendingCount: number;
+  } {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT risk_level, status, COUNT(*) AS cnt
+        FROM pending_actions
+        WHERE status IN ('pending', 'buffering')
+        GROUP BY risk_level, status
+      `,
+      )
+      .all() as Array<{ risk_level: string; status: string; cnt: number }>;
+
+    let l1BufferingCount = 0;
+    let l2PendingCount = 0;
+    let l3PendingCount = 0;
+    for (const row of rows) {
+      const cnt = Number(row.cnt ?? 0);
+      if (row.risk_level === "L3") l3PendingCount += cnt;
+      else if (row.status === "buffering" || row.risk_level === "L1") l1BufferingCount += cnt;
+      else l2PendingCount += cnt;
+    }
+    return {
+      totalActiveCount: l1BufferingCount + l2PendingCount + l3PendingCount,
+      l1BufferingCount,
+      l2PendingCount,
+      l3PendingCount,
+    };
+  }
+
   // ── Memories CRUD (with FTS5 + embedding_blob sync) ─────────────────────────
 
   listMemories(filter: { scope?: string; memoryType?: MemoryType; q?: string } = {}): Memory[] {
@@ -2388,6 +2472,30 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         "group_trigger_keywords",
         DEFAULT_SYSTEM_SETTINGS.groupTriggerKeywords,
       ),
+      desktopOverlayEnabled: this.getSettingValue<boolean>(
+        "desktop_overlay_enabled",
+        DEFAULT_SYSTEM_SETTINGS.desktopOverlayEnabled,
+      ),
+      desktopOverlayPinIdle: this.getSettingValue<boolean>(
+        "desktop_overlay_pin_idle",
+        DEFAULT_SYSTEM_SETTINGS.desktopOverlayPinIdle,
+      ),
+      desktopPrivacyMode: this.getSettingValue<DesktopPrivacyMode>(
+        "desktop_privacy_mode",
+        DEFAULT_SYSTEM_SETTINGS.desktopPrivacyMode,
+      ),
+      desktopNotifyL1: this.getSettingValue<boolean>(
+        "desktop_notify_l1",
+        DEFAULT_SYSTEM_SETTINGS.desktopNotifyL1,
+      ),
+      desktopNotifySound: this.getSettingValue<boolean>(
+        "desktop_notify_sound",
+        DEFAULT_SYSTEM_SETTINGS.desktopNotifySound,
+      ),
+      desktopSuppressInFocus: this.getSettingValue<boolean>(
+        "desktop_suppress_in_focus",
+        DEFAULT_SYSTEM_SETTINGS.desktopSuppressInFocus,
+      ),
     };
   }
 
@@ -2448,6 +2556,24 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     }
     if (patch.groupTriggerKeywords !== undefined) {
       this.setSettingValue("group_trigger_keywords", patch.groupTriggerKeywords);
+    }
+    if (patch.desktopOverlayEnabled !== undefined) {
+      this.setSettingValue("desktop_overlay_enabled", patch.desktopOverlayEnabled);
+    }
+    if (patch.desktopOverlayPinIdle !== undefined) {
+      this.setSettingValue("desktop_overlay_pin_idle", patch.desktopOverlayPinIdle);
+    }
+    if (patch.desktopPrivacyMode !== undefined) {
+      this.setSettingValue("desktop_privacy_mode", patch.desktopPrivacyMode);
+    }
+    if (patch.desktopNotifyL1 !== undefined) {
+      this.setSettingValue("desktop_notify_l1", patch.desktopNotifyL1);
+    }
+    if (patch.desktopNotifySound !== undefined) {
+      this.setSettingValue("desktop_notify_sound", patch.desktopNotifySound);
+    }
+    if (patch.desktopSuppressInFocus !== undefined) {
+      this.setSettingValue("desktop_suppress_in_focus", patch.desktopSuppressInFocus);
     }
     return this.getSettings();
   }

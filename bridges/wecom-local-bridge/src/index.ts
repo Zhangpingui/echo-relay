@@ -1133,6 +1133,16 @@ async function runCli(): Promise<void> {
   process.once("SIGTERM", () => {
     void shutdown();
   });
+  // Codex P1-3: Zero-orphan watchdog when spawned by Tauri desktop supervisor
+  if (process.env.ECHORELAY_EXIT_ON_PARENT_EOF === "true") {
+    process.stdin.resume();
+    process.stdin.once("end", () => {
+      void shutdown();
+    });
+    process.stdin.once("close", () => {
+      void shutdown();
+    });
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
