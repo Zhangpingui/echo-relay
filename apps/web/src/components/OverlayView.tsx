@@ -332,7 +332,7 @@ export function OverlayView() {
               void openMainWorkbench();
             }
           }}
-          className="group flex w-full max-w-[344px] items-center justify-between gap-2.5 rounded-full border border-neutral-200/95 bg-white/95 px-3 py-2 text-left shadow-[0_10px_28px_rgba(15,23,42,0.14)] backdrop-blur transition hover:border-neutral-300"
+          className="group flex w-full max-w-[344px] items-center justify-between gap-2.5 rounded-full border border-neutral-200 bg-white px-3 py-2 text-left shadow-[0_10px_28px_rgba(15,23,42,0.16)] transition hover:border-neutral-300"
         >
           <div className="flex min-w-0 items-center gap-2">
             <span
@@ -383,7 +383,7 @@ export function OverlayView() {
   // Expanded Mini Quick-Approval Card (356×460)
   return (
     <div className="flex h-screen w-full items-start justify-end p-1.5">
-      <div className="flex max-h-full w-full max-w-[344px] flex-col overflow-hidden rounded-2xl border border-neutral-200/95 bg-white/98 shadow-[0_16px_40px_rgba(15,23,42,0.18)]">
+      <div className="flex max-h-full w-full max-w-[344px] flex-col overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-[0_16px_40px_rgba(15,23,42,0.22)]">
         {/* Header */}
         <div className="flex items-center justify-between gap-2 border-b border-neutral-100 px-3.5 py-2.5">
           <div className="flex min-w-0 items-center gap-2">
@@ -498,6 +498,16 @@ export function OverlayView() {
                 )}
               </div>
             )}
+
+            {/* L2 pending reason chip so owner knows why manual approval is requested */}
+            {currentItem.riskLevel === "L2" &&
+              currentItem.status === "pending" &&
+              currentItem.policyHitLabels.length > 0 && (
+                <div className="rounded-lg border border-amber-200/90 bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-900">
+                  <span className="font-semibold">需人工确认：</span>
+                  <span>{currentItem.policyHitLabels[0]}</span>
+                </div>
+              )}
 
             {/* Incoming snippet */}
             <div className="rounded-lg border border-neutral-200/80 bg-neutral-50 px-2.5 py-2 text-[12px] leading-relaxed text-neutral-700">

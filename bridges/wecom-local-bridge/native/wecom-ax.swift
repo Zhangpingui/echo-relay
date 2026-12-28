@@ -559,7 +559,19 @@ func parseMessages(messageList: PaneContainer, chatName: String, limit: Int) -> 
         }
 
         // Geometric inbound/outbound classification
-        let primary = textNodes.max { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) } ?? textNodes[0]
+        // Filter out off-screen virtualized rows whose AXFrame collapsed to width/height == 0
+        // (macOS WeCom NSTableView resets off-screen bubble frames to x=paneLeft, w=0, which would
+        // otherwise misclassify older outbound messages as inbound!).
+        let bubbleNodes = textNodes.filter { !isTimeLikeText($0.text) }
+        for n in textNodes where isTimeLikeText(n.text) {
+            currentTime = n.text
+        }
+        guard let primary = bubbleNodes.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) else {
+            continue
+        }
+        if primary.frame.width < 4 || primary.frame.height < 4 {
+            continue
+        }
         let leftGap = primary.frame.minX - paneLeft
         let rightGap = paneRight - primary.frame.maxX
         let isOutbound = (leftGap > rightGap + 40) || (primary.frame.midX > paneMidX + 45)
@@ -567,13 +579,9 @@ func parseMessages(messageList: PaneContainer, chatName: String, limit: Int) -> 
 
         var sender = isOutbound ? "Me" : chatName
         var bodyParts: [String] = []
-        for n in textNodes {
-            if isTimeLikeText(n.text) {
-                currentTime = n.text
-                continue
-            }
+        for n in bubbleNodes {
             // Top small label above a left-aligned bubble is usually group sender name
-            if !isOutbound && bodyParts.isEmpty && textNodes.count >= 2 && n.frame.height <= 22 && n.frame.minY < primary.frame.minY - 6 {
+            if !isOutbound && bodyParts.isEmpty && bubbleNodes.count >= 2 && n.frame.height <= 22 && n.frame.minY < primary.frame.minY - 6 {
                 sender = n.text
                 continue
             }

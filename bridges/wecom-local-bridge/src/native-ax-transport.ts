@@ -106,6 +106,45 @@ function normalizeMsgType(raw: unknown): MsgType {
   return "unknown";
 }
 
+/**
+ * Builds a time-independent canonical key for a visible message row so
+ * shifting WeCom timestamp dividers ("1:00" -> "1:01" -> "昨天 1:00" -> "")
+ * never corrupt sliding-window overlap matching.
+ */
+export function buildVisibleMessageKey(msg: WeComAxMessageItem): string {
+  const dir = String(msg.direction ?? "inbound").trim().toLowerCase() === "outbound" ? "outbound" : "inbound";
+  const sender = String(msg.sender ?? "").trim();
+  const msgType = normalizeMsgType(msg.msg_type);
+  const text = String(msg.text ?? "").trim();
+  return `${dir}\u001f${sender}\u001f${msgType}\u001f${text}`;
+}
+
+/**
+ * Finds where genuinely new tail messages begin in `currKeys` by anchoring
+ * the longest trailing suffix of `prevKeys` against `currKeys` (leftmost match).
+ * Returns `-1` when there is zero overlap (e.g. first read or full-viewport burst).
+ */
+export function findWindowNewStartIndex(prevKeys: string[], currKeys: string[]): number {
+  if (prevKeys.length === 0 || currKeys.length === 0) return -1;
+  const maxK = Math.min(prevKeys.length, currKeys.length);
+  for (let k = maxK; k >= 1; k -= 1) {
+    const suffixStart = prevKeys.length - k;
+    for (let start = 0; start <= currKeys.length - k; start += 1) {
+      let matched = true;
+      for (let j = 0; j < k; j += 1) {
+        if (prevKeys[suffixStart + j] !== currKeys[start + j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) {
+        return start + k;
+      }
+    }
+  }
+  return -1;
+}
+
 export function computeNativeMessageFingerprint(
   chatName: string,
   msg: WeComAxMessageItem,
@@ -119,7 +158,6 @@ export function computeNativeMessageFingerprint(
         String(msg.sender ?? "").trim(),
         String(msg.msg_type ?? "text").trim(),
         String(msg.text ?? "").trim(),
-        String(msg.time_text ?? "").trim(),
         String(occurrenceIndex),
       ].join("\u001f"),
     )
@@ -252,6 +290,12 @@ export class NativeAxWeComTransport implements WeComTransport {
       CREATE TABLE IF NOT EXISTS runtime_meta (
         key           TEXT PRIMARY KEY,
         value         TEXT NOT NULL,
+        updated_at    TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS chat_window_state (
+        chat_name     TEXT PRIMARY KEY,
+        window_json   TEXT NOT NULL DEFAULT '[]',
+        seq           INTEGER NOT NULL DEFAULT 0,
         updated_at    TEXT NOT NULL
       );
     `);
@@ -466,50 +510,107 @@ export class NativeAxWeComTransport implements WeComTransport {
         continue;
       }
 
-      const parsedMsgs = readRes.messages as WeComAxMessageItem[];
+      const parsedMsgs = (readRes.messages as WeComAxMessageItem[]).filter(
+        (m) => String(m.text ?? "").trim().length > 0,
+      );
+      if (parsedMsgs.length === 0) {
+        continue;
+      }
+
       const isGroup = isLikelyWeComGroupName(chatName, false);
+      const currKeys = parsedMsgs.map((m) => buildVisibleMessageKey(m));
+
+      // Load previous visible window for sliding-window overlap diffing
+      const winRow = this.db
+        .prepare("SELECT window_json, seq FROM chat_window_state WHERE chat_name = ?")
+        .get(chatName) as { window_json: string; seq: number } | undefined;
+
+      let prevKeys: string[] = [];
+      let nextSeq = Number(winRow?.seq ?? 0) || 0;
+      if (winRow?.window_json) {
+        try {
+          const parsed = JSON.parse(winRow.window_json);
+          if (Array.isArray(parsed)) {
+            prevKeys = parsed.map((x) => String(x));
+          }
+        } catch {
+          prevKeys = [];
+        }
+      }
+
       const occurrenceCounter = new Map<string, number>();
-
-      // If this chat has NEVER been seen in seen_messages before, seed older messages silently
-      // and only emit the newest unread tail (preventing historical replay floods).
-      const priorCountRow = this.db
-        .prepare("SELECT COUNT(*) as cnt FROM seen_messages WHERE chat_name = ?")
-        .get(chatName) as { cnt: number };
-      const isBrandNewHistory = (priorCountRow?.cnt ?? 0) === 0;
-      const unreadCap = Math.max(1, Math.min(Number(chat.unread_count ?? 1) || 1, 5));
-      const emitStartIdx = seedOnly
-        ? parsedMsgs.length
-        : isBrandNewHistory
-          ? Math.max(0, parsedMsgs.length - unreadCap)
-          : 0;
-
-      for (let i = 0; i < parsedMsgs.length; i += 1) {
-        const msg = parsedMsgs[i];
+      const prepared = parsedMsgs.map((msg, idx) => {
         const text = String(msg.text ?? "").trim();
-        if (!text) continue;
         const direction =
           String(msg.direction ?? "inbound").trim().toLowerCase() === "outbound"
             ? ("outbound" as const)
             : ("inbound" as const);
-        const baseKey = `${direction}::${msg.sender ?? ""}::${text}::${msg.time_text ?? ""}`;
-        const occ = occurrenceCounter.get(baseKey) ?? 0;
-        occurrenceCounter.set(baseKey, occ + 1);
-
+        const key = currKeys[idx];
+        const occ = occurrenceCounter.get(key) ?? 0;
+        occurrenceCounter.set(key, occ + 1);
         const fp = computeNativeMessageFingerprint(chatName, msg, occ);
         const alreadySeen = Boolean(hasSeenStmt.get(fp));
-        if (alreadySeen) continue;
+        return { msg, text, direction, fp, alreadySeen };
+      });
 
-        markSeenStmt.run(fp, chatName, direction, text, nowIso);
+      const unreadCap = Math.max(1, Math.min(Number(chat.unread_count ?? 1) || 1, 5));
+      let emitStartIdx: number;
+      if (seedOnly) {
+        emitStartIdx = prepared.length;
+      } else if (prevKeys.length > 0) {
+        const windowStart = findWindowNewStartIndex(prevKeys, currKeys);
+        if (windowStart >= 0) {
+          emitStartIdx = windowStart;
+        } else {
+          // Viewport completely turned over without overlap — emit only newest tail capped by unread
+          let lastSeenIndex = -1;
+          for (let i = 0; i < prepared.length; i += 1) {
+            if (prepared[i].alreadySeen) lastSeenIndex = i;
+          }
+          emitStartIdx =
+            lastSeenIndex >= 0
+              ? lastSeenIndex + 1
+              : Math.max(0, prepared.length - unreadCap);
+        }
+      } else {
+        // First time ever reading this chat: seed older visible rows silently and emit only unread tail
+        const priorCountRow = this.db
+          .prepare("SELECT COUNT(*) as cnt FROM seen_messages WHERE chat_name = ?")
+          .get(chatName) as { cnt: number };
+        const isBrandNewHistory = (priorCountRow?.cnt ?? 0) === 0;
+        if (isBrandNewHistory) {
+          emitStartIdx = Math.max(0, prepared.length - unreadCap);
+        } else {
+          let lastSeenIndex = -1;
+          for (let i = 0; i < prepared.length; i += 1) {
+            if (prepared[i].alreadySeen) lastSeenIndex = i;
+          }
+          emitStartIdx =
+            lastSeenIndex >= 0
+              ? lastSeenIndex + 1
+              : Math.max(0, prepared.length - unreadCap);
+        }
+      }
+
+      for (let i = 0; i < prepared.length; i += 1) {
+        const { msg, text, direction, fp, alreadySeen } = prepared[i];
+        if (!alreadySeen) {
+          markSeenStmt.run(fp, chatName, direction, text, nowIso);
+        }
 
         if (i < emitStartIdx) {
           continue;
         }
 
+        // For sliding-window confirmed tail messages, issue a monotonic event/msg ID so
+        // genuine repeated phrases (e.g. "嗯嗯" sent again later) are never swallowed.
+        nextSeq += 1;
+        const msgId = alreadySeen ? `${fp}_s${nextSeq}` : fp;
         const msgType = normalizeMsgType(msg.msg_type);
         frames.push({
           type: "message.received",
-          event_id: `wecom_ax_evt_${fp}`,
-          external_msg_id: fp,
+          event_id: `wecom_ax_evt_${msgId}`,
+          external_msg_id: msgId,
           direction,
           chat_type: isGroup ? "group" : "direct",
           contact: {
@@ -530,6 +631,17 @@ export class NativeAxWeComTransport implements WeComTransport {
           },
         });
       }
+
+      this.db
+        .prepare(`
+          INSERT INTO chat_window_state (chat_name, window_json, seq, updated_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(chat_name) DO UPDATE SET
+            window_json = excluded.window_json,
+            seq = excluded.seq,
+            updated_at = excluded.updated_at
+        `)
+        .run(chatName, JSON.stringify(currKeys), nextSeq, nowIso);
     }
 
     return frames;

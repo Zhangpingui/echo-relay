@@ -220,4 +220,67 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
       transport.close();
     }
   });
+
+  it("never re-emits older historical rows when direction/time_text shifts above already-seen tail messages, while still emitting repeated tail phrases", async () => {
+    let chatsState: WeComAxChatItem[] = [
+      { name: "王敏", subtitle: "", preview: "收到", unread_count: 1 },
+    ];
+    let messagesState: WeComAxMessageItem[] = [
+      { direction: "outbound", sender: "Me", text: "等我弄好了发群里", msg_type: "text", time_text: "1:00" },
+      { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "1:01" },
+      { direction: "outbound", sender: "Me", text: "收到", msg_type: "text", time_text: "1:02" },
+    ];
+
+    const runner: AxCommandRunner = async (args) => {
+      if (args[0] === "chats") {
+        return { ok: true, count: chatsState.length, chats: chatsState };
+      }
+      if (args[0] === "read") {
+        return { ok: true, chat_name: "王敏", messages: messagesState };
+      }
+      return { ok: false, error_code: "UNKNOWN" };
+    };
+
+    const transport = new NativeAxWeComTransport({
+      stateDbPath: ":memory:",
+      dryRun: true,
+      execRunner: runner,
+    });
+
+    try {
+      // Tick 1: baseline seed (all 3 messages seeded silently)
+      assert.equal((await transport.pollNewMessages()).length, 0);
+
+      // Tick 2: Simulate midnight relabeling ("1:00" -> "昨天 1:00") AND an older message above tail
+      // shifting direction, PLUS a brand-new repeated phrase "好的" at the very bottom tail!
+      chatsState = [{ name: "王敏", subtitle: "", preview: "好的", unread_count: 1 }];
+      messagesState = [
+        { direction: "inbound", sender: "王敏", text: "等我弄好了发群里", msg_type: "text", time_text: "昨天 1:00" },
+        { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "昨天 1:01" },
+        { direction: "outbound", sender: "Me", text: "收到", msg_type: "text", time_text: "昨天 1:02" },
+        { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "00:05" },
+      ];
+
+      const emitted = await transport.pollNewMessages();
+      assert.equal(emitted.length, 1, "Only the genuinely new bottom tail message may emit");
+      assert.equal(emitted[0].content, "好的");
+      assert.equal(emitted[0].direction, "inbound");
+
+      // Tick 3: Simulate viewport sliding down (oldest rows pushed off top + timestamp header changing
+      // "昨天 1:01" -> "昨天 1:02" -> "") AND another repeated "好的" at the bottom tail (unread 1 -> 2)!
+      chatsState = [{ name: "王敏", subtitle: "", preview: "好的", unread_count: 2 }];
+      messagesState = [
+        { direction: "outbound", sender: "Me", text: "收到", msg_type: "text", time_text: "" },
+        { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "昨天 1:02" },
+        { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "00:08" },
+      ];
+
+      const emitted3 = await transport.pollNewMessages();
+      assert.equal(emitted3.length, 1, "Sliding window must emit only the newly appended duplicate tail");
+      assert.equal(emitted3[0].content, "好的");
+      assert.notEqual(emitted3[0].external_msg_id, emitted[0].external_msg_id);
+    } finally {
+      transport.close();
+    }
+  });
 });
