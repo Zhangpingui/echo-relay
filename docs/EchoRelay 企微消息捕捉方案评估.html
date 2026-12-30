@@ -1,0 +1,967 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>EchoRelay 企微消息捕捉方案评估</title>
+<style>
+:root{--ink:#172f39;--muted:#4c6370;--teal:#066257;--line:#cedbdc;--aqua:#e8f5f1;--warm:#9b361f;--tint:#fff2eb;--paper:#fff;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}html{color-scheme:light}body{font:16px/1.72 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC",sans-serif;margin:0;color:var(--ink);background:#f2f6f6;overflow-wrap:anywhere}
+main{max-width:1144px;margin:auto;padding:32px 36px 54px}header{border-top:3px solid var(--ink);padding:17px 0 12px}.mast,.toprow{display:flex;align-items:center;justify-content:space-between;gap:15px;flex-wrap:wrap}.mast{font-size:13px;color:var(--muted)}.brand{display:inline-flex;align-items:center;gap:10px;font-weight:700;color:var(--teal);letter-spacing:.12em}.brand svg{width:32px;height:24px}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(27px,4vw,41px);letter-spacing:-.04em;line-height:1.28;margin:28px 0 10px}h2{font-size:24px;line-height:1.4;letter-spacing:-.015em}h3{font-size:18px;line-height:1.45}.subhead{max-width:920px;font-size:18px;color:var(--muted)}.subhead b{color:var(--teal)}strong{font-weight:650}
+section,.sources{margin-top:20px;background:var(--paper);border:1px solid var(--line);padding:28px 30px;border-radius:18px}
+.tag{color:var(--teal);font-weight:700;font-size:13px;letter-spacing:.08em;margin-bottom:6px}.intro{margin:8px 0 16px;color:var(--muted);max-width:950px}
+.options,.steps,.split,.wide{display:grid;gap:14px}.options,.steps{grid-template-columns:repeat(3,minmax(0,1fr))}.split,.wide{grid-template-columns:repeat(2,minmax(0,1fr))}
+.option,.step{border-top:2px solid #b3c4c7;padding:12px 4px 0}.option b,.step b{color:var(--teal);font-size:14px;display:block;margin-bottom:4px}.option p,.step p,.wide p{font-size:15px;color:var(--muted);margin-top:5px}.option:first-child{border-color:var(--teal)}.option:last-child b{color:var(--warm)}
+.risk{border-color:#e0b29f;background:linear-gradient(#fff8f4,#fff 26%)}.risk .tag,.warn,.observed strong{color:var(--warm)}.case-ui{display:grid;grid-template-columns:216px minmax(0,1fr);gap:20px}.choices{display:flex;flex-direction:column;gap:6px}.choice,.save{font:inherit;font-size:14px;font-weight:550;background:white;border:1px solid var(--line);cursor:pointer;text-align:left;padding:10px 13px;border-radius:9px;color:var(--ink)}
+.choice:hover,.save:hover{background:#edf4f2}.choice[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:white}
+button:focus-visible,summary:focus-visible{outline:3px solid #007bb5;outline-offset:2px}.case{border-left:1px solid var(--line);padding-left:20px;min-width:0}.scenario{color:var(--muted);font-size:15px;margin:5px 0 12px}
+.observed,.candidate,.notice{border-radius:10px;padding:13px 15px;font-size:15px}.observed{background:var(--tint)}.candidate{background:var(--aqua)}.candidate strong,.lesson{color:var(--teal)}.observed p,.candidate p{margin-top:4px}
+table{border-collapse:collapse;width:100%;text-align:left;font-variant-numeric:tabular-nums;font-size:14px;line-height:1.5}td,th{padding:9px 10px;border-bottom:1px solid #dde5e5;vertical-align:top}table th{font-weight:600}thead th{color:var(--muted);font-size:13px}.trace{margin:9px 0}.trace th:first-child{width:19%}.trace th:nth-child(2){width:32%}.lesson{font-size:15px;margin-top:11px}.notice{margin-top:17px;border:1px solid #e8c3b7;background:#fff7f1;color:#763623}
+.flow{margin:16px 0 20px}.flow-label{display:block;color:var(--muted);font-size:13px;margin-bottom:8px;font-weight:600}.river{display:grid;grid-template-columns:1fr 29px 1fr 29px 1fr 29px 1fr;align-items:stretch;gap:2px}
+.river .node{display:flex;flex-direction:column;justify-content:center;color:var(--ink);padding:12px 13px;border-radius:10px;background:#f0f4f6;border:1px solid #ccdadc}.node b{font-size:15px}.node span{font-size:13px;color:var(--muted)}.connector{display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:20px}
+.road .node{border:1.5px dashed var(--teal);background:#f6fbf9}.road .connector{color:var(--teal)}.wide{margin-top:16px}.wide>div{padding:0 14px 0 16px;border-left:3px solid var(--line)}
+.note{font-size:14px;color:var(--muted);margin-top:12px}.exp{margin-top:18px;padding:15px 18px;border-radius:12px;background:#f2f7f8;font-size:15px}.exp p{margin-top:6px}.steps{margin:17px 0 0}.step b{font-size:15px}.step p:last-child{color:var(--ink)}.danger{color:var(--warm);font-weight:650}
+summary{cursor:pointer;font-weight:650;}details[open]>summary{margin-bottom:13px}.sources{font-size:15px}details.sub{padding:12px 0;border-top:1px solid var(--line)}details.sub:last-of-type{padding-bottom:0}.sub summary{font-size:14px}.sub summary code{color:var(--muted);margin-left:5px}code,pre{font:13px/1.65 var(--mono);white-space:pre-wrap;word-break:break-word}pre{background:#f4f7f8;padding:12px;border-radius:8px;max-height:300px;overflow:auto}.cmd{color:var(--teal)}.save{font-size:13px;padding:6px 10px;margin-top:6px}footer{color:var(--muted);padding:18px 0;font-size:13px}.source-list{padding-left:20px}li{margin:8px 0}.source-list strong{font-size:14px}
+@media(max-width:850px){main{padding:18px}.case-ui{grid-template-columns:1fr}.choices{flex-flow:row wrap}.choice{padding:8px 10px}.case{padding-left:0;border:0}.node{min-width:0}.steps,.options{grid-template-columns:1fr}.step,.option{padding-top:9px}.options,.steps{gap:16px}.river{grid-template-columns:1fr 18px 1fr 18px 1fr 18px 1fr}.river .node{padding:10px 8px}}
+@media(max-width:640px){body{font-size:15px}main{padding:13px}section,.sources{padding:20px 16px;border-radius:14px}.mast{gap:6px}h1{margin:18px 0 9px;font-size:clamp(24px,6.3vw,30px)}h1 span{display:inline-block}h2{font-size:21px;text-wrap:balance}h3,.subhead{font-size:16px}.wide,.split{grid-template-columns:1fr;gap:10px}.choice{font-size:13px;flex:1 1 44%;text-align:center}.river{grid-template-columns:1fr}.river .node{padding:10px 13px}.connector{height:21px;transform:rotate(90deg);font-size:17px;justify-self:center}.observed,.candidate{padding:11px}td,th{padding:8px 4px;font-size:13px}.trace th:first-child{width:22%}.trace th:nth-child(2){width:31%}.notice,.exp{padding:12px}code{font-size:12px}.brand{font-size:12px}.mast{font-size:12px}.wide>div{padding-right:0}}
+@media print{body{background:#fff;font-size:13px}main{padding:0;max-width:none}section,.sources{padding:14px;margin:10px 0;border-radius:0}.choices,.save,details.sub{display:none}.case-ui{display:block}.case[hidden]{display:block}.case{break-inside:avoid;border:0;padding:12px 0}.step,.river,.wide,.notice,.exp{break-inside:avoid}h2,h3{break-after:avoid}*{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="mast"><span class="brand"><svg viewBox="0 0 36 26" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"><path d="M3 4h16a5 5 0 0 1 0 10H9l-5 5V4"/><path d="M30 8a6 6 0 0 1-2 11v4l-4-4H14"/></g></svg>ECHORELAY</span><span>macOS 企微本机桥　·　代码 8e51e66　·　2026-12-29 UTC</span></div>
+<h1>EchoRelay <span>企微消息捕捉方案评估</span></h1>
+<p class="subhead"><b>建议先做会话核对、漏读补偿和人工接管。</b> 保留 macOS 辅助功能读取文字。有疑点时再考虑局部识别。</p>
+</header>
+<section>
+<p class="tag">原理与取舍</p>
+<h2>持续看屏能看到什么？</h2>
+<p class="intro">假设你正和小甲聊天，小乙连发几条。屏幕可能只给出小乙的未读数和最后一句预览。即使持续看着屏幕，也读不到从未显示过的中间几句。若要求你打字时绝不切走，就要接受稍后补读，或核实有权限的官方渠道是否覆盖该会话。</p>
+<div class="options">
+<div class="option"><b>建议现在做</b><h3>读控件，随时复核</h3><p>借鉴 Skydive 在操作中持续观察、让人随时接手的做法。用辅助功能树（AX）读文字和位置，代码核对会话、输入框和新消息。无需新增录屏权限。</p></div>
+<div class="option"><b>保留为可选项</b><h3>仅在疑点处看图</h3><p>获得录屏授权后，限定企业微信窗口，在本机截取标题栏或气泡附近的局部图像。适合解释遮挡、排版或图文卡片，不能确认联系人身份。</p></div>
+<div class="option"><b>本轮暂缓</b><h3>持续传桌面视频</h3><p>Skydive 公开介绍的实时桌面流适合人在场的跨应用操作。用于常驻收信会扩大采集范围、持续消耗资源，也无法补上丢失的任务和身份信息。</p></div>
+</div>
+</section>
+<section class="risk">
+<p class="tag">问题与风险</p>
+<h2>哪些误判可以先靠代码解决？</h2>
+<p class="intro">下面用相同的模拟会话分别运行仓库里的接收代码和独立原型。前者调用真实 TypeScript 逻辑，用合成数据替代企微界面。后者只比较读消息的处理方式，没有接入应用。点击场景可查看每轮结果。</p>
+<div class="case-ui"><div class="choices" role="group" aria-label="选择回放场景"><button class="choice" type="button" aria-controls="case-wrongHeader" aria-pressed="true" data-case="wrongHeader">窗口还没切好</button><button class="choice" type="button" aria-controls="case-burst" aria-pressed="false" data-case="burst">多个会话同时变化</button><button class="choice" type="button" aria-controls="case-namesake" aria-pressed="false" data-case="namesake">同名，不同部门</button><button class="choice" type="button" aria-controls="case-scroll" aria-pressed="false" data-case="scroll">滚动露出旧会话</button><button class="choice" type="button" aria-controls="case-readError" aria-pressed="false" data-case="readError">读取暂时失败</button><button class="choice" type="button" aria-controls="case-samePreview" aria-pressed="false" data-case="samePreview">连续两句相同</button><button class="choice" type="button" aria-controls="case-blankHeader" aria-pressed="false" data-case="blankHeader">标题暂时为空</button><button class="choice" type="button" aria-controls="case-normal" aria-pressed="false" data-case="normal">正常来信</button></div><div aria-live="polite"><article id="case-wrongHeader" class="case" >
+<h3>窗口还没切好</h3><p class="scenario">要读小甲，消息区标题仍是小乙。下一轮才出现小甲的消息。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>把「乙的旧内容」归到小甲。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>本轮保留待查。下轮标题与目标相符时，只接受「新消息」。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 1，输出 1</td><td>读 1，接受 0，暂缓 1，待补 1</td></tr><tr><th scope="row">第 2 轮</th><td>读 0，输出 0</td><td>读 1，接受 1</td></tr></tbody></table>
+<p class="lesson">读取结果里已有会话标题。发现不符就暂停，既不入库，也不拟稿。</p></article><article id="case-burst" class="case" hidden>
+<h3>多个会话同时变化</h3><p class="scenario">六个会话一起出现未读，后续两轮侧栏保持不变。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>先读五个。后面两轮都没补读小己。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>仍按每轮最多五个读取，下一轮补读小己。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 5，输出 5</td><td>读 5，接受 5，待补 1</td></tr><tr><th scope="row">第 2 轮</th><td>读 0，输出 0</td><td>读 1，接受 1</td></tr><tr><th scope="row">第 3 轮</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr></tbody></table>
+<p class="lesson">先排队，再限制每次工作量。截图无法让漏排的任务回来。</p></article><article id="case-namesake" class="case" hidden>
+<h3>同名，不同部门</h3><p class="scenario">两个小林分别属于一组和二组。模拟库只给一组的联系人设置自动白名单。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>两条消息共用一个联系人 ID，部门改为二组，白名单标记仍然开启。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>两个同名候选都隔离，等待人工绑定。没有创建联系人。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0，暂缓 1</td></tr><tr><th scope="row">第 1 轮</th><td>读 2，输出 2</td><td>读 0，接受 0，暂缓 1</td></tr><tr><th scope="row">第 2 轮</th><td>读 2，输出 0</td><td>读 0，接受 0，暂缓 1</td></tr></tbody></table>
+<p class="lesson">同名可能也同头像。核实并绑定唯一身份前暂停自动回复，旧白名单不随新绑定迁移。</p></article><article id="case-scroll" class="case" hidden>
+<h3>滚动露出旧会话</h3><p class="scenario">侧栏第一次露出一个已有预览、未读数为零的旧会话。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>将末尾「旧记录」当成新来信。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>只记下侧栏预览，不触发新消息。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 1，输出 1</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 2 轮</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr></tbody></table>
+<p class="lesson">首次看见不能证明刚刚收到。可能有真实新消息在别处被读过，须保留待核提示。</p></article><article id="case-readError" class="case" hidden>
+<h3>读取暂时失败</h3><p class="scenario">列表有更新，首次读取时找不到消息区，后续可正常读取，预览不再变化。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>失败后两轮不再尝试。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>保留待查项，下轮重新读取，得到新消息。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 1，输出 0</td><td>读 1，接受 0，暂缓 1，待补 1</td></tr><tr><th scope="row">第 2 轮</th><td>读 0，输出 0</td><td>读 1，接受 1</td></tr><tr><th scope="row">第 3 轮</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr></tbody></table>
+<p class="lesson">给读取设置有限次数和退避，超限提醒。外发结果未知时禁止照搬读取重试。</p></article><article id="case-samePreview" class="case" hidden>
+<h3>连续两句相同</h3><p class="scenario">当前打开的会话已有一句「收到」，又来一句。列表预览和未读数都不变。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>没有再次读取消息区，未发现后一句。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>为当前会话建立基线，再读发现多了一句「收到」。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 1，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 0，输出 0</td><td>读 1，接受 1</td></tr></tbody></table>
+<p class="lesson">原型会重读当前会话，额外开销未测。若整个可见窗口完全相同，仍不能凭空区分两次来信。</p></article><article id="case-blankHeader" class="case" hidden>
+<h3>标题暂时为空</h3><p class="scenario">目标为小甲，首次返回的消息区标题为空。下一轮恢复。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>仍按小甲的消息输出。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>暂缓，等标题恢复再重新读取。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 1，输出 1</td><td>读 1，接受 0，暂缓 1，待补 1</td></tr><tr><th scope="row">第 2 轮</th><td>读 0，输出 0</td><td>读 1，接受 1</td></tr></tbody></table>
+<p class="lesson">局部 OCR 可以告诉人窗口里像什么。标题缺失时，程序仍须暂停自动发送。</p></article><article id="case-normal" class="case" hidden>
+<h3>正常来信</h3><p class="scenario">小甲发来新消息，目标、标题和内容相符。随后预览保持不变。</p>
+<div class="split"><div class="observed"><strong>当前代码 · 模拟回放</strong><p>输出一次，下一轮没有重复。</p></div>
+<div class="candidate"><strong>独立原型 · 模拟回放</strong><p>同样只接受一次。</p></div></div>
+<table class="trace"><thead><tr><th>模拟轮次</th><th>当前桥接</th><th>独立原型</th></tr></thead><tbody><tr><th scope="row">基线</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr><tr><th scope="row">第 1 轮</th><td>读 1，输出 1</td><td>读 1，接受 1</td></tr><tr><th scope="row">第 2 轮</th><td>读 0，输出 0</td><td>读 0，接受 0</td></tr></tbody></table>
+<p class="lesson">保留健康路径。此处没有调用模型，也没有测试消息外发。</p></article></div></div>
+<div class="notice"><strong>优先防止同名串用白名单。</strong> 内存数据库中，一组和二组的“小林”共用了同一条联系人记录。真实发送前还有联系人匹配与策略检查，本次没有验证会发生误发。建议把有歧义的来信单独留待确认，避免混入个人历史、草稿和风格样本。</div>
+<div class="wide">
+<div><h3 class="warn">接收确认可能丢失</h3><p>模拟后端分别返回成功和失败，桥接等待函数都正常结束。应区分两种回执。只在后端明确接受时清除待交记录，失败或断连时保留原事件编号，重试时按编号去重。</p></div>
+<div><h3 class="warn">输入框清空无法证明送达</h3><p>源码中，发送确认主要看输入框是否清空，回执编号由本机生成。标题为空也可能继续发送。应核对目标聊天中新出现的本人气泡。即使匹配，也只能记为本机可见。</p></div>
+</div>
+<p class="note">本机桥现有 13 项单元测试均通过。上述案例是针对边界条件构造的回放，不能换算为线上错读率。真实漏读率、误发率、通知覆盖率、延迟和资源开销均未测。没有读取私人对话、截取桌面、修改白名单或试发消息。</p>
+</section>
+<section>
+<p class="tag">构造与交互</p>
+<h2>用户接手时，助手暂停操作</h2>
+<div class="flow">
+<span class="flow-label">当前代码　·　实线表示已查到的路径，未进行真实收发</span>
+<div class="river">
+<div class="node"><b>发现侧栏变化</b><span>默认每 3 秒，最多读 60 项</span></div><span class="connector">→</span>
+<div class="node"><b>读取消息区</b><span>每轮最多 5 个会话，每个取末尾至多 20 条</span></div><span class="connector">→</span>
+<div class="node"><b>比对新旧内容</b><span>参考气泡位置区分方向，比对可见记录</span></div><span class="connector">→</span>
+<div class="node"><b>拟稿与审批</b><span>由策略决定缓冲自动发或人工处理</span></div>
+</div></div>
+<div class="flow">
+<span class="flow-label">建议方案　·　虚线表示尚未接入的环节，真实效果待验证</span>
+<div class="river road">
+<div class="node"><b>变化通知与定时检查</b><span>只标记待查，保留未完成的会话</span></div><span class="connector">⇢</span>
+<div class="node"><b>读取前后核对</b><span>选中行、标题、联系人和末尾消息须一致</span></div><span class="connector">⇢</span>
+<div class="node"><b>让用户优先</b><span>本人正在操作、已有草稿或来了新消息，立即暂停</span></div><span class="connector">⇢</span>
+<div class="node"><b>发送后再核对</b><span>新增本人气泡与最终文本匹配，未知则不重发</span></div>
+</div></div>
+<div class="wide">
+<div><h3>你正在打字时</h3><p>小乙来信只记为待查，浮窗保留提醒，避免切走你正在写的聊天。等你空闲或主动打开该聊天后再读原文。如果你自己切到了其他会话，程序不再强行切回。</p></div>
+<div><h3>助手准备回复时</h3><p>将审批绑定到已确认的会话、最新一条来信和含代回标识的最终文字。发现任一项变化，原批准失效。保留现有白名单、风险拦截和人工审批，模型无权点击发送。</p></div>
+</div>
+<div class="exp"><strong>本机小试　·　注册通知和识别合成标题</strong>
+<p>在 macOS 26.6.2、企业微信 5.0.16 上，通过当前终端向应用注册行数变化、选中行变化、值变化，均获成功后立即注销。没有采集回调。打包后的应用能否可靠收到来信相关事件仍待验证。</p>
+<p>用 Apple Vision 识别内存绘制的 8 种标题，分别采用浅色、深色和两种倍率，共 32 张。忽略空格后 24 张一致。做 Unicode 兼容规范化后 28 张一致。差异来自半角与全角括号以及“·”和“•”。样本重复使用同一批文字，不能推算企微识别率。这次测的是本地文字识别，未测试 Skydive 或视觉大模型。</p>
+</div>
+<p class="note">建议让视觉功能默认关闭。用户开启后限定企微窗口，按需获取单帧并在本机裁剪，图像用完释放，不写日志、不传模型服务。画面与 AX 冲突时暂停。图片里的指令只作为内容，不能触发工具或通过自动发送检查。</p>
+</section>
+<section>
+<p class="tag">后续改进与验收</p>
+<h2>先做能单独验收的改动</h2>
+<div class="steps">
+<div class="step"><b>先保护身份和消息</b><h3>修正读取与保存</h3><p>将发现变化和成功处理分开。待查项跨轮保留，失败后有限补读。接收方确认前保留事件。同名或身份变化时隔离，有稳定标识再绑定。</p><p><strong>验收</strong>　错标题不能入库，同名不共享历史或白名单，积压能排完，失败补交后无重复。</p></div>
+<div class="step"><b>再减少操作干扰</b><h3>先观察，暂不发送</h3><p>用同一组授权会话对比定时轮询和 AX 通知加定时检查。先只记录拟执行的动作，保留一键停止。按人工标注核对漏读、误判、切换次数和延迟。</p><p><strong>验收</strong>　不覆盖手写草稿，不抢回焦点，未知结果不重发。只有漏读不增加且干扰或延迟下降才保留通知。</p></div>
+<div class="step"><b>最后判断图像价值</b><h3>只测 AX 仍失败的案例</h3><p>同一批获准样本，对比仅用 AX 与增加本机局部识别。分别登记正确提示、新增误判、人工核对量和耗时。拒绝录屏时正常使用文字功能。</p><p><strong>验收</strong>　能减少人工核对，不能扩大自动发送范围。无增益就关闭视觉。持续录屏不进入首版。</p></div>
+</div>
+<div class="notice"><strong>取舍需要明确。</strong> 如果目标是始终不切换窗口，同时完整读取所有未打开会话，仅凭当前桌面界面无法保证。应按会话核实官方事件渠道的授权覆盖。未覆盖的只提示或延后补读。</div>
+</section>
+<details class="sources">
+<summary>查看代码位置、资料与可复现实验</summary>
+<p>工作区版本 <code>8e51e66ff50a1b8c9a6daa7e16a95082d3bddff3</code>，Node.js v24.20.0，Swift 6.3.3。下列脚本与结果已内嵌，可离线查看。回放和合成 OCR 分别重复执行，输出一致。</p>
+<ul class="source-list">
+<li><strong>现有入口与策略</strong>　<code>apps/desktop/src-tauri/src/lib.rs</code> 第 392–429 行配置原生桥。<code>apps/server/src/pipeline/policy-gate.ts</code> 第 102–193 行处理未解析媒体、敏感内容与联系人歧义。<code>apps/server/src/pipeline/orchestrator.ts</code> 第 1012–1039、1177–1199 行复核自动发送与代回标识。</li>
+<li><strong>界面确认</strong>　<code>bridges/wecom-local-bridge/native/wecom-ax.swift</code> 第 528–607 行判断消息方向，第 1029–1052 行读取目标、标题和正文。第 1104–1226 行发送时允许空标题继续，检查输入框清空并生成本机编号。</li>
+<li><strong>漏读与身份</strong>　<code>bridges/wecom-local-bridge/src/native-ax-transport.ts</code> 第 443–510 行先更新会话快照再截取本轮任务，第 556–628 行确定输出和联系人标识。<code>apps/server/src/db/repository.ts</code> 第 1311–1341、1523–1558 行查找并更新联系人。<code>apps/server/src/app.ts</code> 第 263–289 行接收消息。</li>
+<li><strong>收信确认</strong>　<code>bridges/wecom-local-bridge/src/index.ts</code> 第 918–925、1025–1043 行与 <code>apps/server/src/adapters/bridge-gateway.ts</code> 第 220–240 行。模拟回执只检验桥接等待函数，不涉及真实网络或真实对方送达。</li>
+<li><strong>产品与平台资料</strong>　OpenAI《Meet Skydive》及《Using Skydive on Mac and Windows》。Apple Developer 的 AXObserverAddNotification、Capturing screen content in macOS、SCScreenshotManager 和 Recognizing Text in Images。按公开能力借鉴交互方式，没有依赖未公开的 Skydive 接口。</li>
+</ul>
+<p class="note">独立原型只在内存中运行。它用模拟标题和可见名单做简化判断，按前缀比对同一视窗内的追加内容。没有持久队列、跨重启恢复、可靠身份绑定、真实事件订阅或外发。原型的“接受”指通过这一步模拟筛选，不表示可以发送。</p>
+<p class="note">要复现，先将所需脚本另存到代码仓库根目录，再使用对应命令。源码、输入、输出和校验摘要在下方。</p>
+<details class="sub"><summary>桥接回放与独立原型 <code>echo-ax-replay.mjs</code></summary>
+<p>在 EchoRelay 根目录中运行，需已安装项目依赖并构建 shared。</p><pre class="cmd">node --import tsx ./echo-ax-replay.mjs</pre>
+<button type="button" class="save" data-file="echo-ax-replay.mjs" data-idx="0">另存 echo-ax-replay.mjs</button><pre id="raw-0" class="raw">// Run from EchoRelay root with Node 24, project dependencies and shared/dist.
+// node --import tsx /path/to/echo-ax-replay.mjs
+// Synthetic input only. No actual AX calls, app settings, user database or send path.
+import { resolve } from &#x27;node:path&#x27;
+import { pathToFileURL } from &#x27;node:url&#x27;
+import { execFileSync } from &#x27;node:child_process&#x27;
+import assert from &#x27;node:assert/strict&#x27;
+const { NativeAxWeComTransport } = await import(pathToFileURL(resolve(&#x27;bridges/wecom-local-bridge/src/native-ax-transport.ts&#x27;)).href)
+const chat = (name=&#x27;小甲&#x27;, preview=&#x27;旧预览&#x27;, unread_count=0, subtitle=&#x27;&#x27;, selected=false) =&gt;
+  ({name, preview, unread_count, subtitle, selected})
+const row = (text, direction=&#x27;inbound&#x27;) =&gt; ({text, direction, msg_type:&#x27;text&#x27;})
+const read = (name, text, active_header=name) =&gt; ({ok:true, chat_name:name, active_header, messages:[row(text)]})
+// Isolated comparison, same synthetic UI inputs. No production integration.
+// This prototype covers per-tick scheduling, header checks, a basic duplicate-name
+// hold and repeat detection within a growing visible pane. It has no send path,
+// persistent queue, durable identity binding, UI or assumption of real event delivery.
+function candidate(ticks) {
+  const prior = new Map(), pending = new Map(), tails = new Map(), results=[]
+  for (const [tick, snapshot] of ticks.entries()) {
+    const reads=[], accepted=[], held=[]
+    const conflicts=new Set(snapshot.chats.filter(c=&gt;snapshot.chats.filter(d=&gt;c.name===d.name).length&gt;1).map(c=&gt;c.name))
+    const active=new Set(snapshot.chats.map(c=&gt;c.name))
+    for (const c of snapshot.chats) {
+      const old=prior.get(c.name)
+      if (conflicts.has(c.name) || (old &amp;&amp; old.subtitle!==c.subtitle)) {
+        if (!held.includes(&#x27;ambiguous:&#x27;+c.name)) held.push(&#x27;ambiguous:&#x27;+c.name)
+        pending.delete(c.name)
+        continue
+      }
+      prior.set(c.name,c)
+      const changed=old &amp;&amp; (c.unread_count&gt;old.unread_count || c.preview!==old.preview)
+      if (c.selected || changed || (!old &amp;&amp; c.unread_count&gt;0) || pending.has(c.name)) {
+        const seed=pending.get(c.name)?.seed ?? (tick===0 || (!old &amp;&amp; !c.unread_count))
+        pending.set(c.name,{c,seed})
+      }
+    }
+    for (const [key,job] of Array.from(pending).filter(([k])=&gt;active.has(k)).slice(0,5)) {
+      const {c,seed}=job
+      reads.push(key)
+      const res=snapshot.read(key,[&#x27;read&#x27;,key,&#x27;--subtitle&#x27;,c.subtitle])
+      if (!res.ok || !res.messages?.length || !res.active_header || res.active_header!==key || res.chat_name!==key) {
+        held.push((!res.ok?&#x27;read-error:&#x27;:&#x27;header:&#x27;)+key)
+        pending.delete(key); pending.set(key,job)
+        continue
+      }
+      const rows=res.messages, last=tails.get(key)
+      const encoded=rows.map(m=&gt;JSON.stringify([m.direction,m.text,m.msg_type]))
+      const prefix=last &amp;&amp; encoded.length&gt;=last.length &amp;&amp; last.every((v,i)=&gt;encoded[i]===v)
+      if (!seed &amp;&amp; (prefix || (!last &amp;&amp; c.unread_count&gt;0 &amp;&amp; c.unread_count&lt;=rows.length))) {
+        const from=prefix?last.length:rows.length-c.unread_count
+        for (const m of rows.slice(from)) {
+          if (m.direction===&#x27;inbound&#x27; &amp;&amp; m.msg_type===&#x27;text&#x27;) accepted.push({id:key,content:m.text})
+          else held.push(&#x27;not-confirmed-inbound:&#x27;+key)
+        }
+      } else if (!seed) held.push(&#x27;unknown-tail:&#x27;+key)
+      tails.set(key,encoded)
+      pending.delete(key)
+    }
+    results.push({reads,accepted,held,pending:Array.from(pending.keys())})
+  }
+  return results
+}
+
+async function run(id,ticks) {
+  let current, reads
+  const bridge = new NativeAxWeComTransport({
+    stateDbPath:&#x27;:memory:&#x27;, dryRun:true, ignoreChats:[],
+    execRunner: async args =&gt; {
+      if (args[0] === &#x27;chats&#x27;) return {ok:true, chats:current.chats}
+      assert.equal(args[0],&#x27;read&#x27;,&#x27;Unexpected operation&#x27;)
+      reads.push(args[1])
+      return current.read(args[1],args)
+    }
+  })
+  const rounds=[]
+  try {
+    for (current of ticks) {
+      reads=[]
+      const frames=await bridge.pollNewMessages()
+      rounds.push({reads, frames:frames.map(f=&gt;({id:f.contact.external_id, hint:f.contact.disambiguation_hint, content:f.content,dir:f.direction}))})
+    }
+  } finally { bridge.close() }
+  return {id, rounds, prototype:candidate(ticks)}
+}
+const start = {chats:[chat()]}
+const changed = {chats:[chat(&#x27;小甲&#x27;,&#x27;新消息&#x27;,1)], read:n=&gt;read(n,&#x27;新消息&#x27;)}
+const records=[]
+for (const [id,title,body] of [
+  [&#x27;normal&#x27;,&#x27;小甲&#x27;,&#x27;新消息&#x27;],[&#x27;wrongHeader&#x27;,&#x27;小乙&#x27;,&#x27;乙的旧内容&#x27;],[&#x27;blankHeader&#x27;,&#x27;&#x27;,&#x27;标题缺失的内容&#x27;]
+]) {
+  records.push(await run(id,[start,{...changed,read:n=&gt;read(n,body,title)},changed]))
+}
+records.push(await run(&#x27;readError&#x27;,[start,{...changed,read:()=&gt;({ok:false,error_code:&#x27;MESSAGE_LIST_NOT_FOUND&#x27;})},changed,changed]))
+const names=[&#x27;小甲&#x27;,&#x27;小乙&#x27;,&#x27;小丙&#x27;,&#x27;小丁&#x27;,&#x27;小戊&#x27;,&#x27;小己&#x27;]
+const burst={chats:names.map(n=&gt;chat(n,&#x27;新消息&#x27;+n,1)),read:n=&gt;read(n,&#x27;新消息&#x27;+n)}
+records.push(await run(&#x27;burst&#x27;,[{chats:names.map(n=&gt;chat(n))},burst,burst,burst]))
+const old={chats:[chat(),chat(&#x27;小乙&#x27;,&#x27;旧记录&#x27;,0)],read:n=&gt;read(n,&#x27;旧记录&#x27;)}
+records.push(await run(&#x27;scroll&#x27;,[start,old,old]))
+const active={chats:[chat(&#x27;小甲&#x27;,&#x27;收到&#x27;,0,&#x27;&#x27;,true)]}
+records.push(await run(&#x27;samePreview&#x27;,[
+  {...active,read:n=&gt;read(n,&#x27;收到&#x27;)},
+  {...active,read:n=&gt;({...read(n,&#x27;收到&#x27;),messages:[row(&#x27;收到&#x27;),row(&#x27;收到&#x27;)]})}
+]))
+const dups={chats:[chat(&#x27;小林&#x27;,&#x27;一组消息&#x27;,1,&#x27;一组&#x27;),chat(&#x27;小林&#x27;,&#x27;二组消息&#x27;,1,&#x27;二组&#x27;)],
+  read:(n,args)=&gt;read(n,args[args.indexOf(&#x27;--subtitle&#x27;)+1]+&#x27;消息&#x27;)}
+records.push(await run(&#x27;namesake&#x27;,[{chats:[chat(&#x27;小林&#x27;,&#x27;一组旧&#x27;,0,&#x27;一组&#x27;),chat(&#x27;小林&#x27;,&#x27;二组旧&#x27;,0,&#x27;二组&#x27;)]},dups,dups]))
+
+const local = file =&gt; import(pathToFileURL(resolve(file)).href)
+const {openDatabase,initializeSchema,ensureBaseFixtures} = await local(&#x27;apps/server/src/db/database.ts&#x27;)
+const {EchoRelayRepository} = await local(&#x27;apps/server/src/db/repository.ts&#x27;)
+const db=openDatabase(&#x27;:memory:&#x27;)
+let identity
+try {
+  initializeSchema(db)
+  ensureBaseFixtures(db)
+  const repo=new EchoRelayRepository(db)
+  const pair=records.find(r=&gt;r.id===&#x27;namesake&#x27;).rounds[1].frames
+  const contacts=pair.map((f,i)=&gt;repo.upsertContact({
+    channelId:&#x27;wecom-local&#x27;, externalId:f.id, displayName:f.id, chatType:&#x27;direct&#x27;, disambiguationHint:f.hint,
+    ...(i===0?{replyMode:&#x27;auto&#x27;,autoWhitelist:true}:{})
+  }))
+  identity={inputHints:pair.map(f=&gt;f.hint), distinctContactIds:new Set(contacts.map(c=&gt;c.id)).size,
+    secondHint:contacts[1]?.disambiguationHint, secondWhitelist:contacts[1]?.autoWhitelist,
+    ambiguityInRepository:repo.hasAmbiguousTarget(&#x27;wecom-local&#x27;,&#x27;小林&#x27;,&#x27;&#x27;)}
+} finally {db.close()}
+// Synthetic WebSocket object only. No connection attempt.
+delete process.env.ECHORELAY_RUN_WECOM_BRIDGE_CLI
+const {WeComLocalBridge}=await local(&#x27;bridges/wecom-local-bridge/src/index.ts&#x27;)
+const ack=[]
+for (const ok of [true,false]) {
+  const simulated=new WeComLocalBridge({bridgeToken:&#x27;test-only&#x27;,serverUrl:&#x27;ws://127.0.0.1:0&#x27;})
+  simulated.ws={readyState:1,send: str=&gt;{
+    const f=JSON.parse(str)
+    void simulated.handleServerFrame(JSON.stringify({type:&#x27;server.ack&#x27;,ref_id:f.event_id,ok}),()=&gt;{})
+  }}
+  try { await simulated.forwardInboundMessage({event_id:&#x27;fixture-ack&#x27;,type:&#x27;message.received&#x27;})
+    ack.push({ok,promise:&#x27;resolved&#x27;})
+  } catch {ack.push({ok,promise:&#x27;rejected&#x27;})}
+}
+
+console.log(JSON.stringify({ack,revision:execFileSync(&#x27;git&#x27;,[&#x27;rev-parse&#x27;,&#x27;HEAD&#x27;],{encoding:&#x27;utf8&#x27;}).trim(),node:process.version,records,identity},null,2))
+</pre></details><details class="sub"><summary>本地 OCR 样本生成与识别 <code>echo-title-vision.swift</code></summary>
+<p>用 macOS 系统字体在内存中绘制合成标题。</p><pre class="cmd">swift ./echo-title-vision.swift</pre>
+<button type="button" class="save" data-file="echo-title-vision.swift" data-idx="1">另存 echo-title-vision.swift</button><pre id="raw-1" class="raw">// Run on macOS with swift echo-title-vision.swift.
+// Synthetic headers in memory. No screen, camera, system event or network access.
+import Foundation
+import AppKit
+import Vision
+
+func syntheticTitle(_ title: String, scale: Int, dark: Bool) -&gt; CGImage {
+    let width = 260 * scale, height = 44 * scale
+    let rgb = CGColorSpaceCreateDeviceRGB()
+    let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.setFillColor((dark ? NSColor(white: 0.13, alpha: 1) : NSColor.white).cgColor)
+    ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    let f = CGFloat(scale)
+    (title as NSString).draw(at: CGPoint(x: 13*f, y: 12*f), withAttributes: [
+        .font: NSFont.systemFont(ofSize: 16*f, weight: .medium),
+        .foregroundColor: dark ? NSColor.white : NSColor(white: 0.13, alpha: 1)
+    ])
+    NSGraphicsContext.restoreGraphicsState()
+    return ctx.makeImage()!
+}
+func recognize(_ im:CGImage) throws -&gt; String {
+    let req = VNRecognizeTextRequest()
+    req.recognitionLevel = .accurate
+    req.recognitionLanguages = [&quot;zh-Hans&quot;,&quot;en-US&quot;]
+    req.usesLanguageCorrection = false
+    try VNImageRequestHandler(cgImage:im, options:[:]).perform([req])
+    return (req.results ?? []).sorted { $0.boundingBox.minX &lt; $1.boundingBox.minX }
+        .compactMap{$0.topCandidates(1).first?.string}.joined()
+}
+let titles = [&quot;小甲&quot;,&quot;小乙&quot;,&quot;小林&quot;,&quot;林晴&quot;,&quot;林睛&quot;,&quot;研发讨论群 (12)&quot;,&quot;数据组·A1&quot;,&quot;Alpha 项目组&quot;]
+func normalized(_ str:String) -&gt; String { str.filter { !$0.isWhitespace } }
+var samples = [[String:Any]]()
+for scale in [1, 2] {
+    for dark in [false, true] {
+        for title in titles {
+            let img = syntheticTitle(title,scale:scale,dark:dark)
+            let prediction = try recognize(img)
+            samples.append([&quot;title&quot;:title,&quot;scale&quot;:scale,&quot;dark&quot;:dark,&quot;pred&quot;:prediction,
+                            &quot;match&quot;: normalized(prediction)==normalized(title)])
+        }
+    }
+}
+let result: [String:Any] = [&quot;samples&quot;:samples,&quot;total&quot;:samples.count,&quot;exactIgnoringSpaces&quot;:samples.filter{$0[&quot;match&quot;] as? Bool == true}.count]
+let jsonData=try JSONSerialization.data(withJSONObject: result, options:[.sortedKeys])
+print(String(decoding:jsonData,as:UTF8.self))
+</pre></details><details class="sub"><summary>通知注册检查 <code>probe.swift</code></summary>
+<p>只测试当前进程的注册能力，立即注销，不订阅持续事件。</p><pre class="cmd">swift ./probe.swift</pre>
+<button type="button" class="save" data-file="probe.swift" data-idx="2">另存 probe.swift</button><pre id="raw-2" class="raw">import AppKit
+import ApplicationServices
+let apps = NSRunningApplication.runningApplications(withBundleIdentifier: &quot;com.tencent.WeWorkMac&quot;)
+let trusted = AXIsProcessTrusted()
+print(&quot;running_WeCom=\(!apps.isEmpty) terminal_AX=\(trusted)&quot;)
+// No consent request, content lookup, event collection or UI change.
+if let app=apps.first, trusted {
+    var observer: AXObserver?
+    let err=AXObserverCreate(app.processIdentifier, {_,_,_,_ in }, &amp;observer)
+    print(&quot;create=\(err.rawValue)&quot;)
+    if let obs=observer {
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        for key in [kAXRowCountChangedNotification,kAXSelectedRowsChangedNotification,kAXValueChangedNotification] {
+            let code=AXObserverAddNotification(obs,element,key as CFString,nil)
+            print(&quot;\(key) registration=\(code.rawValue)&quot;)
+            if code == .success { _=AXObserverRemoveNotification(obs,element,key as CFString) }
+        }
+    }
+}
+</pre></details><details class="sub"><summary>桥接回放原始输出 <code>run.json</code></summary>
+<p></p>
+<button type="button" class="save" data-file="run.json" data-idx="3">另存 run.json</button><pre id="raw-3" class="raw">{
+  &quot;ack&quot;: [
+    {
+      &quot;ok&quot;: true,
+      &quot;promise&quot;: &quot;resolved&quot;
+    },
+    {
+      &quot;ok&quot;: false,
+      &quot;promise&quot;: &quot;resolved&quot;
+    }
+  ],
+  &quot;revision&quot;: &quot;8e51e66ff50a1b8c9a6daa7e16a95082d3bddff3&quot;,
+  &quot;node&quot;: &quot;v24.20.0&quot;,
+  &quot;records&quot;: [
+    {
+      &quot;id&quot;: &quot;normal&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;frames&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;新消息&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            }
+          ]
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;content&quot;: &quot;新消息&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;wrongHeader&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;frames&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;乙的旧内容&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            }
+          ]
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [
+            &quot;header:小甲&quot;
+          ],
+          &quot;pending&quot;: [
+            &quot;小甲&quot;
+          ]
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;content&quot;: &quot;新消息&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;blankHeader&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;frames&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;标题缺失的内容&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            }
+          ]
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [
+            &quot;header:小甲&quot;
+          ],
+          &quot;pending&quot;: [
+            &quot;小甲&quot;
+          ]
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;content&quot;: &quot;新消息&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;readError&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [
+            &quot;read-error:小甲&quot;
+          ],
+          &quot;pending&quot;: [
+            &quot;小甲&quot;
+          ]
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;content&quot;: &quot;新消息&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;burst&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;,
+            &quot;小乙&quot;,
+            &quot;小丙&quot;,
+            &quot;小丁&quot;,
+            &quot;小戊&quot;
+          ],
+          &quot;frames&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;新消息小甲&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小乙&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;新消息小乙&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小丙&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;新消息小丙&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小丁&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;新消息小丁&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小戊&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;新消息小戊&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            }
+          ]
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;,
+            &quot;小乙&quot;,
+            &quot;小丙&quot;,
+            &quot;小丁&quot;,
+            &quot;小戊&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;content&quot;: &quot;新消息小甲&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小乙&quot;,
+              &quot;content&quot;: &quot;新消息小乙&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小丙&quot;,
+              &quot;content&quot;: &quot;新消息小丙&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小丁&quot;,
+              &quot;content&quot;: &quot;新消息小丁&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小戊&quot;,
+              &quot;content&quot;: &quot;新消息小戊&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: [
+            &quot;小己&quot;
+          ]
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小己&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小己&quot;,
+              &quot;content&quot;: &quot;新消息小己&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;scroll&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小乙&quot;
+          ],
+          &quot;frames&quot;: [
+            {
+              &quot;id&quot;: &quot;小乙&quot;,
+              &quot;hint&quot;: &quot;&quot;,
+              &quot;content&quot;: &quot;旧记录&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            }
+          ]
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;samePreview&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小甲&quot;
+          ],
+          &quot;accepted&quot;: [
+            {
+              &quot;id&quot;: &quot;小甲&quot;,
+              &quot;content&quot;: &quot;收到&quot;
+            }
+          ],
+          &quot;held&quot;: [],
+          &quot;pending&quot;: []
+        }
+      ]
+    },
+    {
+      &quot;id&quot;: &quot;namesake&quot;,
+      &quot;rounds&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;frames&quot;: []
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小林&quot;,
+            &quot;小林&quot;
+          ],
+          &quot;frames&quot;: [
+            {
+              &quot;id&quot;: &quot;小林&quot;,
+              &quot;hint&quot;: &quot;一组&quot;,
+              &quot;content&quot;: &quot;一组消息&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            },
+            {
+              &quot;id&quot;: &quot;小林&quot;,
+              &quot;hint&quot;: &quot;二组&quot;,
+              &quot;content&quot;: &quot;二组消息&quot;,
+              &quot;dir&quot;: &quot;inbound&quot;
+            }
+          ]
+        },
+        {
+          &quot;reads&quot;: [
+            &quot;小林&quot;,
+            &quot;小林&quot;
+          ],
+          &quot;frames&quot;: []
+        }
+      ],
+      &quot;prototype&quot;: [
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [
+            &quot;ambiguous:小林&quot;
+          ],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [
+            &quot;ambiguous:小林&quot;
+          ],
+          &quot;pending&quot;: []
+        },
+        {
+          &quot;reads&quot;: [],
+          &quot;accepted&quot;: [],
+          &quot;held&quot;: [
+            &quot;ambiguous:小林&quot;
+          ],
+          &quot;pending&quot;: []
+        }
+      ]
+    }
+  ],
+  &quot;identity&quot;: {
+    &quot;inputHints&quot;: [
+      &quot;一组&quot;,
+      &quot;二组&quot;
+    ],
+    &quot;distinctContactIds&quot;: 1,
+    &quot;secondHint&quot;: &quot;二组&quot;,
+    &quot;secondWhitelist&quot;: true,
+    &quot;ambiguityInRepository&quot;: false
+  }
+}
+</pre></details><details class="sub"><summary>合成标题逐项输出 <code>vision.json</code></summary>
+<p></p>
+<button type="button" class="save" data-file="vision.json" data-idx="4">另存 vision.json</button><pre id="raw-4" class="raw">{&quot;exactIgnoringSpaces&quot;:24,&quot;samples&quot;:[{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;小甲&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;小甲&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;小乙&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;小乙&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;小林&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;小林&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;林晴&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;林晴&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;林睛&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;林睛&quot;},{&quot;dark&quot;:false,&quot;match&quot;:false,&quot;pred&quot;:&quot;研发讨论群（12）&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;研发讨论群 (12)&quot;},{&quot;dark&quot;:false,&quot;match&quot;:false,&quot;pred&quot;:&quot;数据组•A1&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;数据组·A1&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;Alpha 项目组&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;Alpha 项目组&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;小甲&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;小甲&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;小乙&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;小乙&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;小林&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;小林&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;林晴&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;林晴&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;林睛&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;林睛&quot;},{&quot;dark&quot;:true,&quot;match&quot;:false,&quot;pred&quot;:&quot;研发讨论群（12）&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;研发讨论群 (12)&quot;},{&quot;dark&quot;:true,&quot;match&quot;:false,&quot;pred&quot;:&quot;数据组•A1&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;数据组·A1&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;Alpha 项目组&quot;,&quot;scale&quot;:1,&quot;title&quot;:&quot;Alpha 项目组&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;小甲&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;小甲&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;小乙&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;小乙&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;小林&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;小林&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;林晴&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;林晴&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;林睛&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;林睛&quot;},{&quot;dark&quot;:false,&quot;match&quot;:false,&quot;pred&quot;:&quot;研发讨论群（12）&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;研发讨论群 (12)&quot;},{&quot;dark&quot;:false,&quot;match&quot;:false,&quot;pred&quot;:&quot;数据组•A1&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;数据组·A1&quot;},{&quot;dark&quot;:false,&quot;match&quot;:true,&quot;pred&quot;:&quot;Alpha 项目组&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;Alpha 项目组&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;小甲&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;小甲&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;小乙&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;小乙&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;小林&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;小林&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;林晴&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;林晴&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;林睛&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;林睛&quot;},{&quot;dark&quot;:true,&quot;match&quot;:false,&quot;pred&quot;:&quot;研发讨论群（12）&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;研发讨论群 (12)&quot;},{&quot;dark&quot;:true,&quot;match&quot;:false,&quot;pred&quot;:&quot;数据组•A1&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;数据组·A1&quot;},{&quot;dark&quot;:true,&quot;match&quot;:true,&quot;pred&quot;:&quot;Alpha 项目组&quot;,&quot;scale&quot;:2,&quot;title&quot;:&quot;Alpha 项目组&quot;}],&quot;total&quot;:32}
+</pre></details><details class="sub"><summary>通知注册记录 <code>probe.log</code></summary>
+<p></p>
+<button type="button" class="save" data-file="probe.log" data-idx="5">另存 probe.log</button><pre id="raw-5" class="raw">running_WeCom=true terminal_AX=true
+create=0
+AXRowCountChanged registration=0
+AXSelectedRowsChanged registration=0
+AXValueChanged registration=0
+</pre></details><details class="sub"><summary>本机桥单元测试记录 <code>unit.log</code></summary>
+<p></p><pre class="cmd">node --import tsx --test bridges/wecom-local-bridge/test/*.test.ts</pre>
+<button type="button" class="save" data-file="unit.log" data-idx="6">另存 unit.log</button><pre id="raw-6" class="raw">▶ WeComLocalBridge (FR-11, TC-107, P0-1, P0-2, P2-5)
+  ✔ TC-107a: deduplicates duplicate idempotency_key so transport sends strictly once (3.007625ms)
+  ✔ P0-1: deduplicates concurrent in-flight handleSendCommand calls with identical idempotency_key (71.460834ms)
+  ✔ TC-107b: rejects ambiguous duplicate display_name without valid disambiguation_hint (0.231084ms)
+  ✔ P0-2 &amp; TC-410: LocalCliWeComTransport queries real archive.db schema mapping direction=&#x27;in&#x27;-&gt;&#x27;inbound&#x27; and direction=&#x27;out&#x27;-&gt;&#x27;outbound&#x27; while filtering broadcast_channel (9.342791ms)
+  ✔ TC-107c &amp; P2-5: completes WS handshake with fetch_history=false and emits BRIDGE_EXEC_ERROR on transport throw (12.897208ms)
+  ✔ Filters real-world WeCom OA/system/notification bots and infers group chat_type on *群 names (10.883958ms)
+  ✔ prepareWeComAutoSendText prevents double disclosure prefix when local wecom CLI has its own auto_reply_prefix (0.210959ms)
+  ✔ extractLivePollCandidateNames picks changed/unread real chats while filtering OA/broadcast noise (0.439208ms)
+  ✔ resolveWeComMessageTimestamp uses captured_at for live messages under coarse HH:MM headers and preserves msg_epoch for old history (0.069ms)
+✔ WeComLocalBridge (FR-11, TC-107, P0-1, P0-2, P2-5) (109.269958ms)
+▶ NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)
+  ✔ baselines existing chats on first poll without flooding, then emits only new human messages while filtering OA chats (3.530625ms)
+  ✔ findMatchingContacts surfaces duplicate display names and sendText enforces dry-run and propagates AMBIGUOUS_TARGET (0.529ms)
+  ✔ serializes concurrent pollNewMessages and sendText via axLock so WeCom UI is never raced (80.001125ms)
+  ✔ never re-emits older historical rows when direction/time_text shifts above already-seen tail messages, while still emitting repeated tail phrases (0.921ms)
+✔ NativeAxWeComTransport (Open-Source Built-in macOS AX Engine) (85.603625ms)
+ℹ tests 13
+ℹ suites 2
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 244.486542
+</pre></details>
+<details class="sub"><summary>源码与实验文件的 SHA256</summary><pre>a79f6271e3fb7d137eff67e914828bfc4c9fcd7489a3081ca5faa65b17b5de14  bridges/wecom-local-bridge/src/index.ts
+0e52df457d44fd0092cb8ff3af54d686d108b8b68f302709ef04c6e2aa4fcd9f  bridges/wecom-local-bridge/src/native-ax-transport.ts
+638aecd42d86380066667f44ea96cf2fe059bf97856f9c36d625eec671936624  bridges/wecom-local-bridge/native/wecom-ax.swift
+aac0e9fc30cf0927032ba91def5805b5a6e1e640c19eaf8effb995cf10c571ac  apps/server/src/db/repository.ts
+24b65e74a0c03ed35c7ad1f18331e7acfc44a5ae4c63a7a0d96d857e135e6327  apps/server/src/pipeline/policy-gate.ts
+c57fbac7154747e6fbbe729b0a23ebcb7106309b817d0a04023e9dc4a70edf64  apps/server/src/app.ts
+9249a236d1b9de5168a498d75e86c48ae2c1454a1078555852fce23add0974f2  apps/server/src/adapters/bridge-gateway.ts
+48554ae48f43cad2e34eeefe0cc489e84a9b462b0fb899a10344f192a56fd1fc  apps/server/src/pipeline/orchestrator.ts
+e2eec1c4176b0a247c090dc8efac28bc4fb95425f994a322292fc613c9125983  apps/server/src/db/database.ts
+3b0dfdda3677a0bc47bbd2dda479b42180704b63eaebcc4b73e0e970973d25f2  apps/desktop/src-tauri/src/lib.rs
+4ff96f88ca3c111eefd4a99a385f8bcdcc01a6384122cd7e9d895747306c7e5f  run.json
+8e64dc67e3be2a1e3b6a819011b93bd32d207536240742c6cfafb69e84bdd570  vision.json
+d27f721e6087eb2553cdfcd65ee58ad4fd1dfe0048314732f1828ee9d072974d  probe.log
+505f6b012f5d0c44651e7e2f89f3daf1d4ec46264232872797e1a0d689c9eba4  unit.log
+150a33c1e0023a2d38904d2dd9d3d46bb432a69a0fb78a6ec6f5d949996b0cd9  echo-ax-replay.mjs
+6e87285da7616009fbb4dde8717524c8d9c05ccb40b8d94aab73ff81c2b6094a  echo-title-vision.swift
+206ab225a96c4e054db64aac35b128e678e4da6fac881b7553e24c625103c4dc  probe.swift</pre></details>
+</details>
+<footer>本地评估材料　·　未变更应用、用户数据、系统授权或自动回复策略</footer>
+</main>
+<script>
+const choices=Array.from(document.querySelectorAll('[data-case]'))
+for(const button of choices)button.addEventListener('click',()=>{
+  for(const entry of choices){
+    const on=entry===button
+    entry.setAttribute('aria-pressed',String(on))
+    document.getElementById('case-'+entry.dataset.case).hidden=!on
+  }
+})
+for(const button of document.querySelectorAll('[data-file]'))button.addEventListener('click',()=>{
+  const uri=URL.createObjectURL(new Blob([document.getElementById('raw-'+button.dataset.idx).textContent],{type:'text/plain;charset=utf-8'}))
+  const a=document.createElement('a')
+  a.download=button.dataset.file
+  a.href=uri
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(()=>URL.revokeObjectURL(uri),3000)
+})
+</script>
+</body></html>

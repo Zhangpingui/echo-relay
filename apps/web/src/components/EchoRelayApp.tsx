@@ -16,7 +16,7 @@ import type {
 } from "@echo-relay/shared";
 import { AlertCircle, AlertOctagon, Loader2, X } from "lucide-react";
 import {
-  API_BASE_URL,
+  getApiBaseUrl,
   type SseConnectionStatus,
   clearSimulatorDemoActions,
   getAction,
@@ -36,12 +36,15 @@ import {
 } from "@/lib/api";
 import {
   PRESENCE_MODE_LABELS,
+  hasRealModelBinding,
   isActiveAction,
   isQueueOpenAction,
+  needsSendVerification,
   sortActionsByPriority,
 } from "@/lib/labels";
 import { ContactsView } from "@/components/ContactsView";
 import { MemoriesView } from "@/components/MemoriesView";
+import { QuickDraftModal } from "@/components/QuickDraftModal";
 import {
   SettingsAuditView,
   type SettingsSubTab,
@@ -55,6 +58,11 @@ import {
   Sidebar,
 } from "@/components/TopBar";
 import { WorkbenchView } from "@/components/WorkbenchView";
+import {
+  formatQuickDraftShortcut,
+  getClientPlatformInfo,
+  type ClientOs,
+} from "@/lib/desktop-bridge";
 
 interface ToastItem {
   id: string;
@@ -62,21 +70,43 @@ interface ToastItem {
   tone: "success" | "error" | "info";
 }
 
-function mergeAction(
+export function mergeAction(
   prev: PendingAction | undefined,
   next: PendingAction,
 ): PendingAction {
   if (!prev) return next;
+  // A delayed detail fetch or mutation response can arrive after a newer SSE
+  // event. Never reopen a finished task or restart a cancelled countdown.
+  const stale =
+    Date.parse(next.updatedAt) < Date.parse(prev.updatedAt) ||
+    (!isQueueOpenAction(prev.status) && isQueueOpenAction(next.status)) ||
+    (prev.status !== "buffering" && next.status === "buffering") ||
+    (prev.updatedAt === next.updatedAt && prev.status === "sending" && next.status === "pending");
+  const latest = stale ? prev : next;
+  const older = stale ? next : prev;
   return {
-    ...prev,
-    ...next,
-    contact: next.contact ?? prev.contact,
-    channel: next.channel ?? prev.channel,
+    ...latest,
+    contact: latest.contact ?? older.contact,
+    channel: latest.channel ?? older.channel,
     recentMessages:
-      next.recentMessages && next.recentMessages.length > 0
-        ? next.recentMessages
-        : prev.recentMessages,
+      latest.recentMessages && latest.recentMessages.length > 0
+        ? latest.recentMessages
+        : older.recentMessages,
   };
+}
+
+export function mergeActionList(
+  previous: PendingAction[],
+  beforeRequest: PendingAction[],
+  fetched: PendingAction[],
+) {
+  const byId = new Map(previous.map((action) => [action.id, action]));
+  const seen = new Set([...beforeRequest, ...fetched].map((action) => action.id));
+  // Preserve events that arrived while the bounded HTTP snapshot was in flight.
+  return [
+    ...previous.filter((action) => !seen.has(action.id)),
+    ...fetched.map((action) => mergeAction(byId.get(action.id), action)),
+  ];
 }
 
 function isLocalNowInQuietHours(startHHMM: string, endHHMM: string): boolean {
@@ -110,8 +140,18 @@ export function EchoRelayApp() {
   const workDashReqSeqRef = useRef<number>(0);
 
   const [selectedActionId, setSelectedActionId] = useState<string | null>(null);
+  const [quickDraftOpen, setQuickDraftOpen] = useState<boolean>(false);
+  const [clientOs, setClientOs] = useState<ClientOs>("unknown");
   const [simulatorOpen, setSimulatorOpen] = useState<boolean>(false);
   const [wizardOpen, setWizardOpen] = useState<boolean>(false);
+  // Keep modal initialization independent of parent SSE and countdown renders.
+  const closeWizard = useCallback(() => setWizardOpen(false), []);
+  const closeQuickDraft = useCallback(() => setQuickDraftOpen(false), []);
+  const closeSimulator = useCallback(() => setSimulatorOpen(false), []);
+  const [simulatedMessage, setSimulatedMessage] = useState<{
+    channelId: string;
+    externalMsgId: string;
+  } | null>(null);
   const [pendingAutoRunReplay, setPendingAutoRunReplay] =
     useState<boolean>(false);
   const [pendingFocusApiKey, setPendingFocusApiKey] = useState<boolean>(false);
@@ -134,6 +174,11 @@ export function EchoRelayApp() {
   const settingsRef = useRef<SystemSettings | null>(null);
   settingsRef.current = settings;
   const prevFilterRef = useRef<QueueFilter>(queueFilter);
+  const queueFilterRef = useRef<QueueFilter>(queueFilter);
+  queueFilterRef.current = queueFilter;
+  const selectedActionRef = useRef<string | null>(selectedActionId);
+  selectedActionRef.current = selectedActionId;
+  const loadSequence = useRef(0);
 
   // P1-4: Resync full dataset after SSE disconnect or initial fetch error
   const hadDisconnectOrErrorRef = useRef<boolean>(false);
@@ -157,7 +202,14 @@ export function EchoRelayApp() {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const replaceActions = useCallback((snapshot: PendingAction[], beforeRequest: PendingAction[]) => {
+    setNowMs(Date.now());
+    setActions((prev) => mergeActionList(prev, beforeRequest, snapshot));
+  }, []);
+
   const loadAllData = useCallback(async () => {
+    const request = ++loadSequence.current;
+    const beforeRequest = actionsRef.current;
     setRefreshing(true);
     try {
       const [
@@ -189,10 +241,10 @@ export function EchoRelayApp() {
           })),
       ]);
 
-      actionsRef.current = actionsRes.actions;
+      if (request !== loadSequence.current) return actionsRef.current;
       contactsRef.current = contactsRes.contacts;
       settingsRef.current = settingsRes.settings;
-      setActions(actionsRes.actions);
+      replaceActions(actionsRes.actions, beforeRequest);
       setContacts(contactsRes.contacts);
       setMemories(memoriesRes.memories);
       setFeedback(feedbackRes.feedback);
@@ -211,18 +263,21 @@ export function EchoRelayApp() {
       setConnectionError(null);
       return actionsRes.actions;
     } catch (err) {
+      if (request !== loadSequence.current) return actionsRef.current;
       hadDisconnectOrErrorRef.current = true;
       const msg =
         err instanceof Error
           ? err.message
-          : `无法加载后端数据 (${API_BASE_URL})`;
+          : `无法加载后端数据 (${getApiBaseUrl()})`;
       setConnectionError(msg);
       return [] as PendingAction[];
     } finally {
-      setInitialLoading(false);
-      setRefreshing(false);
+      if (request === loadSequence.current) {
+        setInitialLoading(false);
+        setRefreshing(false);
+      }
     }
-  }, []);
+  }, [replaceActions]);
 
   const refreshWorkDashboard = useCallback(async () => {
     const seq = ++workDashReqSeqRef.current;
@@ -278,6 +333,8 @@ export function EchoRelayApp() {
   }, []);
 
   const upsertAction = useCallback((incoming: PendingAction) => {
+    // Refresh in the same batch as SSE / detail updates, before first paint.
+    if (incoming.status === "buffering") setNowMs(Date.now());
     setActions((prev) => {
       const idx = prev.findIndex((a) => a.id === incoming.id);
       if (idx === -1) {
@@ -344,8 +401,9 @@ export function EchoRelayApp() {
       }
       lastKillSwitchSyncRef.current = { key, ts: now };
 
+      const beforeRequest = actionsRef.current;
       void getActions()
-        .then(({ actions: refreshed }) => setActions(refreshed))
+        .then(({ actions: refreshed }) => replaceActions(refreshed, beforeRequest))
         .catch(() => {});
       void refreshAuditLogs();
 
@@ -358,7 +416,7 @@ export function EchoRelayApp() {
         enabled ? "error" : "success",
       );
     },
-    [notify, refreshAuditLogs],
+    [notify, refreshAuditLogs, replaceActions],
   );
 
   // Hydrate newly arrived SSE action if contact/recentMessages are absent
@@ -399,20 +457,35 @@ export function EchoRelayApp() {
 
   // Initial fetch & URL ?action=<id> deep-link + Tauri open-action listener
   useEffect(() => {
+    let cancelled = false;
     const applyDeepLink = (
       targetId: string | null,
       loadedActions?: PendingAction[],
     ) => {
-      if (!targetId) return;
+      if (cancelled || !targetId) return;
       const list = loadedActions ?? actionsRef.current;
       setActiveTab("workbench");
+      setSimulatedMessage(null);
       setSelectedActionId(targetId);
       const found = list.find((a) => a.id === targetId);
-      if (found && !isQueueOpenAction(found.status)) {
-        setQueueFilter("processed");
-      } else {
-        setQueueFilter("all_active");
+      if (found) {
+        setQueueFilter(isQueueOpenAction(found.status) ? "all_active" : "processed");
+        return;
       }
+      // The list is paged. A desktop notification can point outside it.
+      void getAction(targetId)
+        .then(({ action }) => {
+          if (cancelled) return;
+          upsertAction(action);
+          if (selectedActionRef.current === targetId) {
+            setQueueFilter(isQueueOpenAction(action.status) ? "all_active" : "processed");
+          }
+        })
+        .catch(() => {
+          if (!cancelled && selectedActionRef.current === targetId) {
+            notify("无法打开指定待办，请同步后从侧栏选择。", "error");
+          }
+        });
     };
 
     const initialActionId =
@@ -421,7 +494,7 @@ export function EchoRelayApp() {
         : null;
 
     void initializeRuntimeApiConfig()
-      .then(() => loadAllData())
+      .then(() => cancelled ? [] : loadAllData())
       .then((loadedActions) => {
         if (initialActionId) {
           applyDeepLink(initialActionId, loadedActions);
@@ -437,11 +510,44 @@ export function EchoRelayApp() {
         setActiveTab("workbench");
       }
     };
-    window.addEventListener("echorelay:open-action", onDesktopOpenAction);
-    return () => {
-      window.removeEventListener("echorelay:open-action", onDesktopOpenAction);
+    const onDesktopOpenQuickDraft = () => {
+      setWizardOpen(false);
+      setSimulatorOpen(false);
+      setQuickDraftOpen(true);
     };
-  }, [loadAllData]);
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "k"
+      ) {
+        e.preventDefault();
+        setWizardOpen(false);
+        setSimulatorOpen(false);
+        setQuickDraftOpen((prev) => !prev);
+      }
+    };
+
+    void getClientPlatformInfo().then((info) => {
+      setClientOs(info.os);
+    });
+
+    window.addEventListener("echorelay:open-action", onDesktopOpenAction);
+    window.addEventListener(
+      "echorelay:open-quick-draft",
+      onDesktopOpenQuickDraft,
+    );
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("echorelay:open-action", onDesktopOpenAction);
+      window.removeEventListener(
+        "echorelay:open-quick-draft",
+        onDesktopOpenQuickDraft,
+      );
+      window.removeEventListener("keydown", onGlobalKeyDown);
+    };
+  }, [loadAllData, notify, upsertAction]);
 
   // Dynamic browser tab unread count badge: "(N) EchoRelay"
   useEffect(() => {
@@ -459,7 +565,6 @@ export function EchoRelayApp() {
           hadDisconnectOrErrorRef.current = true;
         }
         if (status === "connected") {
-          setConnectionError(null);
           if (hadDisconnectOrErrorRef.current) {
             hadDisconnectOrErrorRef.current = false;
             void loadAllData();
@@ -472,11 +577,14 @@ export function EchoRelayApp() {
             upsertAction(event.payload);
             // P2-5: Auto-select if current selection is null or already processed
             setSelectedActionId((curr) => {
+              if (queueFilterRef.current !== "all_active" || !isQueueOpenAction(event.payload.status)) {
+                return curr;
+              }
               if (!curr) return event.payload.id;
               const currentAction = actionsRef.current.find(
                 (a) => a.id === curr,
               );
-              if (!currentAction || !isQueueOpenAction(currentAction.status)) {
+              if (currentAction && !isQueueOpenAction(currentAction.status)) {
                 return event.payload.id;
               }
               return curr;
@@ -528,6 +636,8 @@ export function EchoRelayApp() {
                 });
                 n.onclick = () => {
                   window.focus();
+                  setQueueFilter("all_active");
+                  setSimulatedMessage(null);
                   setActiveTab("workbench");
                   setSelectedActionId(event.payload.id);
                   n.close();
@@ -540,6 +650,9 @@ export function EchoRelayApp() {
           }
           case "action.updated": {
             upsertAction(event.payload);
+            if (needsSendVerification(event.payload)) {
+              notify("发送结果待核对，请查看原会话。助手不会重试。", "error");
+            }
             if (!isActiveAction(event.payload.status)) {
               void refreshFeedbackAndAudit();
             } else {
@@ -589,6 +702,7 @@ export function EchoRelayApp() {
   }, [
     handleKillSwitchSync,
     hydrateActionIfNeeded,
+    notify,
     loadAllData,
     refreshAuditLogs,
     refreshFeedbackAndAudit,
@@ -604,20 +718,15 @@ export function EchoRelayApp() {
   );
 
   useEffect(() => {
-    if (!hasBuffering) return;
-    setNowMs(Date.now());
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, 100);
-    return () => clearInterval(timer);
-  }, [hasBuffering]);
-
-  useEffect(() => {
-    if (hasBuffering) return;
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, 15000);
-    return () => clearInterval(timer);
+    const tick = () => setNowMs(Date.now());
+    const timer = setInterval(tick, hasBuffering ? 100 : 15000);
+    document.addEventListener("visibilitychange", tick);
+    window.addEventListener("pageshow", tick);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+      window.removeEventListener("pageshow", tick);
+    };
   }, [hasBuffering]);
 
   // P2-3: Live contactMap for Sidebar and WorkbenchView
@@ -639,6 +748,7 @@ export function EchoRelayApp() {
     let l1Buffering = 0;
     let l2 = 0;
     let processed = 0;
+    let unverified = 0;
     for (const a of sortedActions) {
       if (isQueueOpenAction(a.status)) {
         allActive += 1;
@@ -652,9 +762,10 @@ export function EchoRelayApp() {
         }
       } else {
         processed += 1;
+        if (needsSendVerification(a)) unverified += 1;
       }
     }
-    return { allActive, l3, l1Buffering, l2, processed };
+    return { allActive, l3, l1Buffering, l2, processed, unverified };
   }, [sortedActions]);
 
   const filteredActions = useMemo(() => {
@@ -734,9 +845,45 @@ export function EchoRelayApp() {
   };
 
   const handleSelectThread = useCallback((actionId: string) => {
+    setSimulatedMessage(null);
     setSelectedActionId(actionId);
     setActiveTab("workbench");
   }, []);
+
+  useEffect(() => {
+    if (!simulatedMessage) return;
+    const match = actions.find((a) =>
+      a.channelId === simulatedMessage.channelId &&
+      a.triggerExternalMsgId === simulatedMessage.externalMsgId,
+    );
+    if (!match) return;
+    setQueueFilter(isQueueOpenAction(match.status) ? "all_active" : "processed");
+    setSelectedActionId(match.id);
+    setSimulatedMessage(null);
+  }, [actions, simulatedMessage]);
+
+  useEffect(() => {
+    if (!simulatedMessage) return;
+    // The immediate HTTP response often precedes debounce and drafting. If the
+    // stream missed the event, only look up the matching synthetic message.
+    const timer = setTimeout(() => {
+      void getActions().then(({ actions: snapshot }) => {
+        const match = snapshot.find((action) =>
+          action.channelId === simulatedMessage.channelId &&
+          action.triggerExternalMsgId === simulatedMessage.externalMsgId,
+        );
+        if (match) upsertAction(match);
+      }).catch(() => {});
+    }, (settings?.debounceMs ?? 3000) + 1000);
+    const timeout = setTimeout(() => {
+      setSimulatedMessage(null);
+      notify("暂未找到这条模拟来信的草稿，请稍后同步工作台查看。", "info");
+    }, (settings?.debounceMs ?? 3000) + 15000);
+    return () => {
+      clearTimeout(timer);
+      clearTimeout(timeout);
+    };
+  }, [simulatedMessage, settings?.debounceMs, notify, upsertAction]);
 
   const pendingBadgeCount = queueCounts.allActive;
 
@@ -786,8 +933,9 @@ export function EchoRelayApp() {
   const handleClearDemoActions = async () => {
     try {
       const res = await clearSimulatorDemoActions();
+      const beforeRequest = actionsRef.current;
       const { actions: fresh } = await getActions();
-      setActions(fresh);
+      replaceActions(fresh, beforeRequest);
       notify(
         res.clearedCount > 0
           ? `已清理 ${res.clearedCount} 条模拟演示待办`
@@ -802,6 +950,7 @@ export function EchoRelayApp() {
   const handleDraftCreated = useCallback(
     (action: PendingAction) => {
       upsertAction(action);
+      setSimulatedMessage(null);
       setQueueFilter("all_active");
       setSelectedActionId(action.id);
       setActiveTab("workbench");
@@ -835,7 +984,10 @@ export function EchoRelayApp() {
       {/* Left Sidebar (Codex Thread Rail + Primary Nav + Kill Switch) */}
       <Sidebar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={(tab) => {
+          setSimulatedMessage(null);
+          setActiveTab(tab);
+        }}
         channels={channels}
         sseStatus={sseStatus}
         refreshing={refreshing}
@@ -849,7 +1001,11 @@ export function EchoRelayApp() {
         pendingSuggestionsCount={pendingSuggestionsCount}
         onlineChannelCount={onlineChannelCount}
         queueFilter={queueFilter}
-        onQueueFilterChange={setQueueFilter}
+        onQueueFilterChange={(filter) => {
+          setSimulatedMessage(null);
+          setActiveTab("workbench");
+          setQueueFilter(filter);
+        }}
         queueCounts={queueCounts}
         filteredActions={filteredActions}
         contactMap={contactMap}
@@ -858,13 +1014,15 @@ export function EchoRelayApp() {
         nowMs={nowMs}
         l1BufferSeconds={settings?.l1BufferSeconds ?? 8}
         presenceMode={settings?.presenceMode ?? "away"}
-        presenceBusy={presenceBusy}
+        presenceBusy={presenceBusy || !settings}
         onChangePresenceMode={(mode) => void handleChangePresenceMode(mode)}
         killSwitchEnabled={killSwitchEnabled}
-        killSwitchBusy={killSwitchBusy}
+        killSwitchBusy={killSwitchBusy || !settings}
         onToggleKillSwitch={(next) => void handleToggleKillSwitch(next)}
         hasDemoPendingActions={hasDemoPendingActions}
         onClearDemoActions={() => void handleClearDemoActions()}
+        onOpenQuickDraft={() => setQuickDraftOpen(true)}
+        quickDraftShortcut={formatQuickDraftShortcut(clientOs)}
         onOpenSimulator={() => setSimulatorOpen(true)}
         onOpenWizard={() => setWizardOpen(true)}
       />
@@ -918,16 +1076,12 @@ export function EchoRelayApp() {
         {!initialLoading &&
           settings &&
           activeTab !== "settings" &&
-          !settings.llmProfiles.some(
-            (p) =>
-              p.provider !== "mock" &&
-              channels.some((c) => c.llmProfileId === p.id),
-          ) && (
+          !channels.some((ch) => ch.platform !== "simulator" && hasRealModelBinding(ch, settings)) && (
             <div className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-200 bg-[#fafafa] px-5 py-2 text-xs text-zinc-700">
               <div className="flex min-w-0 items-center gap-2">
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
                 <span className="truncate">
-                  当前使用 Mock 零密钥演示模式 — 填入个人 DeepSeek / 阿里云百炼 / OpenAI API Key 即可切换真实大模型
+                  真实通道尚未绑定可用的非 Mock 模型，回复需人工确认。可先模拟来信。
                 </span>
               </div>
               <button
@@ -951,8 +1105,13 @@ export function EchoRelayApp() {
               strokeWidth={1.75}
             />
             <p className="font-mono text-xs text-zinc-400">
-              正在连接 EchoRelay 服务 ({API_BASE_URL})...
+              正在连接 EchoRelay 服务 ({getApiBaseUrl()})...
             </p>
+          </div>
+        ) : !settings && connectionError ? (
+          <div role="alert" className="flex flex-1 flex-col items-center justify-center gap-2 bg-white px-6 text-center">
+            <h2 className="text-base font-medium">工作台数据未加载</h2>
+            <p className="text-sm text-neutral-500">请确认 EchoRelay 服务正在运行，连接恢复后点击上方「重试」。</p>
           </div>
         ) : (
           <>
@@ -973,6 +1132,7 @@ export function EchoRelayApp() {
                 onRefreshWorkDashboard={refreshWorkDashboard}
                 l1BufferSeconds={settings?.l1BufferSeconds ?? 8}
                 selectedActionId={selectedActionId}
+                waitingForSimulation={Boolean(simulatedMessage)}
                 fallbackActionId={filteredActions[0]?.id ?? null}
                 nowMs={nowMs}
                 onActionUpdated={upsertAction}
@@ -1013,6 +1173,7 @@ export function EchoRelayApp() {
                       <ContactsView
                         contacts={contacts}
                         channels={channels}
+                        settings={settings}
                         workItems={workDashboard?.items ?? []}
                         onContactUpdated={upsertContact}
                         onDraftCreated={handleDraftCreated}
@@ -1073,6 +1234,7 @@ export function EchoRelayApp() {
                         onChannelUpdated={upsertChannel}
                         onRefreshAuditLogs={refreshAuditLogs}
                         onArchiveImported={refreshContactsAndAudit}
+                        onOpenQuickDraft={() => setQuickDraftOpen(true)}
                         onOpenSimulator={() => setSimulatorOpen(true)}
                         onNotify={notify}
                       />
@@ -1088,21 +1250,31 @@ export function EchoRelayApp() {
       {/* Simulator Slide-Over Drawer */}
       <SimulatorDrawer
         open={simulatorOpen}
-        onClose={() => setSimulatorOpen(false)}
+        onClose={closeSimulator}
         channels={channels}
         contacts={contacts}
+        settings={settings}
         onContactUpserted={upsertContact}
-        onInjected={(summary) => {
+        onInjected={(summary, result) => {
           notify(summary, "info");
-          if (queueFilter === "processed") {
+          if (result?.action) upsertAction(result.action);
+          if (result && !result.skippedReason && !result.deduplicated && (result.queued || result.action)) {
+            setSimulatedMessage({
+              channelId: result.message.channelId,
+              externalMsgId: result.message.externalMsgId,
+            });
+            closeSimulator();
             setQueueFilter("all_active");
+            setActiveTab("workbench");
           }
-          setActiveTab("workbench");
         }}
         onOutboundSynced={(summary) => {
           notify(summary, "success");
+          closeSimulator();
+          setSimulatedMessage(null);
+          const beforeRequest = actionsRef.current;
           void getActions()
-            .then(({ actions: refreshed }) => setActions(refreshed))
+            .then(({ actions: refreshed }) => replaceActions(refreshed, beforeRequest))
             .catch(() => {});
           void refreshFeedbackAndAudit();
           setActiveTab("workbench");
@@ -1112,18 +1284,31 @@ export function EchoRelayApp() {
       {/* Setup Wizard Modal */}
       <SetupWizardModal
         open={wizardOpen}
-        onClose={() => setWizardOpen(false)}
+        onClose={closeWizard}
         settings={settings}
         channels={channels}
-        onGoToSettings={() => {
+        onGoToSettings={(tab) => {
           setActiveTab("settings");
-          setPendingFocusApiKey(true);
+          setPendingSettingsSubTab(tab);
+          setPendingFocusApiKey(tab === "models");
         }}
+        onOpenQuickDraft={() => setQuickDraftOpen(true)}
         onOpenSimulator={() => setSimulatorOpen(true)}
         onRunReplayCalibration={() => {
           setActiveTab("settings");
           setPendingAutoRunReplay(true);
         }}
+      />
+
+      {/* Quick-Draft Stateless Clipboard Modal */}
+      <QuickDraftModal
+        open={quickDraftOpen}
+        onClose={closeQuickDraft}
+        contacts={contacts}
+        channels={channels}
+        settings={settings}
+        clientOs={clientOs}
+        onNotify={notify}
       />
 
       {/* Top-Right Compact Toasts (Never Blocking Bottom Composer) */}

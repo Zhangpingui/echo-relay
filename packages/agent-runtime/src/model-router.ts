@@ -1038,14 +1038,10 @@ export function createOpenAiCompatibleStreamFn(profile: LlmProfile): StreamFn {
         );
 
         if (!response.ok) {
-          const errBody = await response.text().catch(() => "");
-          emitAssistantMessage(
-            stream,
-            createErrorAssistantMessage(
-              model,
-              `LLM HTTP ${response.status} from ${endpoint}: ${errBody.slice(0, 300)}`,
-            ),
-          );
+          // An upstream may echo submitted text, endpoint credentials or keys.
+          // Only the response status is useful for the user-facing diagnostic.
+          await response.body?.cancel().catch(() => {});
+          emitAssistantMessage(stream, createErrorAssistantMessage(model, "LLM HTTP " + response.status));
           return;
         }
 
@@ -1079,23 +1075,7 @@ export function createOpenAiCompatibleStreamFn(profile: LlmProfile): StreamFn {
         }
 
         if ("error" in json && json.error) {
-          const errObj = json.error;
-          const errDetail =
-            typeof errObj === "string"
-              ? errObj
-              : typeof errObj === "object" &&
-                  errObj !== null &&
-                  "message" in errObj &&
-                  typeof (errObj as { message?: unknown }).message === "string"
-                ? (errObj as { message: string }).message
-                : JSON.stringify(errObj);
-          emitAssistantMessage(
-            stream,
-            createErrorAssistantMessage(
-              model,
-              `LLM API error from ${endpoint}: ${errDetail.slice(0, 300)}`,
-            ),
-          );
+          emitAssistantMessage(stream, createErrorAssistantMessage(model, "LLM API returned an error"));
           return;
         }
 
@@ -1284,11 +1264,10 @@ export async function testLlmProfileConnectivity(
     };
   }
 
-  if (
-    profile.provider === "openai_compatible" &&
-    !resolveProfileApiKey(profile) &&
-    !/^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d+)?/i.test(model.baseUrl)
-  ) {
+  const url = URL.parse(model.baseUrl);
+  const localEndpoint = url && ["http:", "https:"].includes(url.protocol)
+    && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if (profile.provider === "openai_compatible" && !resolveProfileApiKey(profile) && !localEndpoint) {
     const envHint = profile.apiKeyEnv?.trim() || "DEEPSEEK_API_KEY / OPENAI_API_KEY";
     return {
       ok: false,
@@ -1327,25 +1306,29 @@ export async function testLlmProfileConnectivity(
         provider: profile.provider,
         model: model.id,
         latencyMs,
-        error: msg.errorMessage || `LLM probe failed (${msg.stopReason})`,
+        error: msg.errorMessage?.match(/^LLM HTTP [0-9]{3}$/)?.[0]
+          ?? (msg.stopReason === "aborted" ? "模型连接超时或已取消" : "模型请求失败，请核对接口地址、授权和模型名称。"),
       };
     }
 
     const replyPreview = contentText(msg.content).trim().slice(0, 120);
+    if (!replyPreview) {
+      return { ok: false, provider: profile.provider, model: model.id, latencyMs, error: "模型返回空内容。" };
+    }
     return {
       ok: true,
       provider: profile.provider,
       model: msg.responseModel || model.id,
       latencyMs,
-      replyPreview: replyPreview || "OK",
+      replyPreview,
     };
-  } catch (err) {
+  } catch {
     return {
       ok: false,
       provider: profile.provider,
       model: model.id,
       latencyMs: Math.max(0, Date.now() - startedAt),
-      error: err instanceof Error ? err.message : String(err),
+      error: "模型请求失败，请核对接口配置。",
     };
   }
 }

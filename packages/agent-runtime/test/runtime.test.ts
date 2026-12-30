@@ -438,6 +438,7 @@ describe("EchoRelay Pi Agent Runtime (Phase 0)", () => {
     assert.equal(out.maxTurnsExceeded, true);
     assert.equal(out.toolTrace.length, MAX_AGENT_TURNS);
     assert.equal(Math.max(...out.toolTrace.map((t) => t.turn)), MAX_AGENT_TURNS);
+    assert.equal(out.requiresReview, true);
     assert.ok(out.confidence <= 0.55, `Expected confidence <= 0.55 on maxTurns fallback, got ${out.confidence}`);
     assert.ok(
       out.uncertaintyReason.includes("查证步数达上限，请人工确认"),
@@ -1397,7 +1398,7 @@ describe("Audit Security & Reliability Regressions", () => {
       if (scenario === 3) {
         // HTTP 200 with { error: ... } payload
         return new Response(
-          JSON.stringify({ error: { message: "upstream rate limit exceeded", type: "rate_limit" } }),
+          JSON.stringify({ error: { message: "upstream rate limit exceeded: fixture-private-request", type: "rate_limit" } }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
@@ -1526,6 +1527,7 @@ describe("Audit Security & Reliability Regressions", () => {
       });
       assert.ok(!out2.draftCandidates[0].trim().startsWith("{"));
       assert.ok(!out2.draftCandidates[0].includes("draftCandidates"));
+      assert.equal(out2.requiresReview, true);
       assert.ok(out2.confidence <= 0.5);
 
       // Scenario 3: HTTP 200 { error } degrades cleanly
@@ -1537,7 +1539,9 @@ describe("Audit Security & Reliability Regressions", () => {
         profile: ollamaProfile,
         dataProvider: provider,
       });
-      assert.ok(out3.uncertaintyReason.includes("upstream rate limit exceeded"));
+      assert.equal(out3.requiresReview, true);
+      assert.match(out3.uncertaintyReason, /人工确认/);
+      assert(!JSON.stringify(out3).includes("fixture-private-request"));
       assert.ok(out3.confidence <= 0.4);
 
       // Scenario 4: Missing choices[0].message degrades cleanly
@@ -1549,7 +1553,8 @@ describe("Audit Security & Reliability Regressions", () => {
         profile: ollamaProfile,
         dataProvider: provider,
       });
-      assert.ok(out4.uncertaintyReason.includes("choices[0].message"));
+      assert.equal(out4.requiresReview, true);
+      assert.match(out4.uncertaintyReason, /人工确认/);
       assert.ok(out4.confidence <= 0.4);
 
       // Scenario 5: Empty choices[0].message (no text, no tool_calls) degrades cleanly
@@ -1561,7 +1566,8 @@ describe("Audit Security & Reliability Regressions", () => {
         profile: ollamaProfile,
         dataProvider: provider,
       });
-      assert.ok(out5.uncertaintyReason.includes("empty assistant message"));
+      assert.equal(out5.requiresReview, true);
+      assert.match(out5.uncertaintyReason, /人工确认/);
       assert.ok(out5.confidence <= 0.4);
 
       // Scenario 6: Polisher accepts note: null
@@ -1801,7 +1807,7 @@ describe("Audit Security & Reliability Regressions", () => {
     assert.ok(okRes.latencyMs >= 0);
 
     const errFetch = (async () =>
-      new Response(JSON.stringify({ error: { message: "Unauthorized" } }), {
+      new Response(JSON.stringify({ error: { message: "Unauthorized fixture-sensitive-echo" } }), {
         status: 401,
         headers: { "Content-Type": "application/json" },
       })) as typeof fetch;
@@ -1818,6 +1824,13 @@ describe("Audit Security & Reliability Regressions", () => {
     assert.equal(errRes.ok, false);
     assert.ok(errRes.error?.includes("401"));
     assert.ok(errRes.latencyMs >= 0);
+
+    assert(!errRes.error?.includes("fixture-sensitive-echo"));
+    const localV6 = await testLlmProfileConnectivity(
+      makeProfile({ provider: "openai_compatible", baseUrl: "http://[::1]:8888/v1", apiKey: undefined }),
+      okFetch,
+    );
+    assert.equal(localV6.ok, true);
 
     // Remote openai_compatible without any API key returns actionable Chinese hint before network call
     const missingKeyRes = await testLlmProfileConnectivity(

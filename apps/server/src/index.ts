@@ -17,7 +17,7 @@ const repoRoot = existsSync(resolve(candidateRepoRoot, "package.json"))
  * Disabled in desktop sidecar mode to avoid reading unrelated cwd `.env` files.
  */
 function loadLocalDotEnvIfPresent(): void {
-  if (desktopMode) return;
+  if (desktopMode || process.env.ECHORELAY_SKIP_DOTENV === "true") return;
   const candidates = [
     resolve(repoRoot, ".env"),
     resolve(process.cwd(), ".env"),
@@ -40,11 +40,13 @@ function loadLocalDotEnvIfPresent(): void {
 
 loadLocalDotEnvIfPresent();
 
-const rawPort = process.env.PORT !== undefined ? Number(process.env.PORT) : 4100;
-const preferredPort = Number.isFinite(rawPort) && rawPort >= 0 ? Math.floor(rawPort) : 4100;
+const preferredPort = Number(process.env.PORT ?? 4100);
+if (!Number.isInteger(preferredPort) || preferredPort < 0 || preferredPort > 65535) {
+  throw new Error("PORT must be an integer between 0 and 65535");
+}
 const allowDynamicPortFallback =
   desktopMode || process.env.ECHORELAY_ALLOW_DYNAMIC_PORT === "true";
-const host = desktopMode ? "127.0.0.1" : (process.env.HOST ?? "127.0.0.1");
+const host = desktopMode ? "127.0.0.1" : (process.env.HOST?.trim() || "127.0.0.1");
 const rawDbPath =
   process.env.ECHORELAY_DB_PATH ??
   process.env.DATABASE_PATH ??
@@ -54,15 +56,19 @@ const dbPath =
     ? rawDbPath
     : resolve(repoRoot, rawDbPath);
 const seedDemoData = process.env.ECHORELAY_SEED_DEMO === "true";
-const bridgeToken =
-  process.env.ECHORELAY_BRIDGE_TOKEN ?? process.env.BRIDGE_TOKEN ?? "dev-bridge-token";
-const desktopSessionToken = (process.env.ECHORELAY_DESKTOP_TOKEN ?? "").trim() || undefined;
+const desktopSessionToken = process.env.ECHORELAY_DESKTOP_TOKEN?.trim()
+  || process.env.ECHORELAY_ADMIN_TOKEN?.trim() || process.env.ECHORELAY_API_TOKEN?.trim();
+if (!desktopSessionToken && (desktopMode || !["127.0.0.1", "localhost", "::1"].includes(host))) {
+  throw new Error("设置 ECHORELAY_ADMIN_TOKEN 后才能监听非本机地址。桌面模式需要独立的会话令牌。");
+}
+const webPort = process.env.WEB_PORT || "3100";
+const allowedOrigins = ["localhost", "127.0.0.1"].map((name) => `http://${name}:${webPort}`);
 
 async function main(): Promise<void> {
   const server = await buildServer({
     dbPath,
     seedDemoData,
-    bridgeToken,
+    allowedOrigins,
     desktopSessionToken,
     allowMetaTestOptions: false,
     feishuOptions: { allowOfflineMock: false },
@@ -129,24 +135,8 @@ async function main(): Promise<void> {
   console.log(`[EchoRelay Server] Bridge WS: ws://${host}:${actualPort}/ws/bridge/:channelId`);
   console.log(`[EchoRelay Server] OneBot WS: ws://${host}:${actualPort}/ws/onebot/:channelId`);
 
-  if (process.env.FEISHU_APP_ID && process.env.FEISHU_APP_SECRET) {
-    try {
-      await server.connectFeishu({
-        appId: process.env.FEISHU_APP_ID,
-        appSecret: process.env.FEISHU_APP_SECRET,
-        ownerOpenId: process.env.FEISHU_OWNER_OPEN_ID,
-        verificationToken: process.env.FEISHU_VERIFICATION_TOKEN,
-        domain: process.env.FEISHU_DOMAIN === "lark" ? "lark" : "feishu",
-        validateRemote: true,
-      });
-      console.log("[EchoRelay Server] Feishu WSClient long-connection established automatically");
-    } catch (err) {
-      console.error(
-        "[EchoRelay Server] Auto-connecting Feishu WSClient failed (continuing startup):",
-        err instanceof Error ? err.message : err,
-      );
-    }
-  }
+  // One broken provider must not prevent the workbench or other channels from starting.
+  await server.restoreConnections(process.env);
 }
 
 main().catch((err) => {

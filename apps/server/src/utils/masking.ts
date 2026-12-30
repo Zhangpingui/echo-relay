@@ -5,6 +5,7 @@ export const CHANNEL_SECRET_CONFIG_KEYS = new Set<string>([
   "corpSecret",
   "accessToken",
   "verificationToken",
+  "token",
   "encodingAesKey",
 ]);
 

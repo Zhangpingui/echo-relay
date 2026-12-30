@@ -9,18 +9,25 @@ import {
   Check,
   ShieldAlert,
   Sliders,
+  Sparkles,
   Terminal,
   X,
 } from "lucide-react";
 import { getBridgeWsExampleUrl, getOneBotWsExampleUrl } from "@/lib/api";
-import { CHANNEL_STATUS_META, PRIVACY_DOMAIN_LABELS } from "@/lib/labels";
+import {
+  formatQuickDraftShortcut,
+  getClientPlatformInfo,
+  type ClientOs,
+} from "@/lib/desktop-bridge";
+import { CHANNEL_STATUS_META, PRIVACY_DOMAIN_LABELS, hasRealModelBinding, weComCallbackConfigured } from "@/lib/labels";
 
 interface SetupWizardModalProps {
   open: boolean;
   onClose: () => void;
   settings: SystemSettings | null;
   channels: Channel[];
-  onGoToSettings: () => void;
+  onGoToSettings: (tab: "models" | "channels") => void;
+  onOpenQuickDraft?: () => void;
   onOpenSimulator: () => void;
   onRunReplayCalibration: () => void;
 }
@@ -39,14 +46,20 @@ export function SetupWizardModal({
   settings,
   channels,
   onGoToSettings,
+  onOpenQuickDraft,
   onOpenSimulator,
   onRunReplayCalibration,
 }: SetupWizardModalProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [clientPlatform, setClientPlatform] = useState<{
+    os: ClientOs;
+    isDesktop: boolean;
+  }>({ os: "unknown", isDesktop: false });
 
   useEffect(() => {
     if (!open) return;
     setStep(1);
+    void getClientPlatformInfo().then(setClientPlatform);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
@@ -58,25 +71,27 @@ export function SetupWizardModal({
 
   const profiles = settings?.llmProfiles ?? [];
   const boundProfileIds = new Set(channels.map((c) => c.llmProfileId));
-  const hasActiveRealLlm = profiles.some(
-    (p) => p.provider !== "mock" && boundProfileIds.has(p.id),
-  );
+  const realProfileIds = new Set(channels
+    .filter((ch) => ch.platform !== "simulator" && hasRealModelBinding(ch, settings))
+    .map((ch) => ch.llmProfileId));
+  const hasActiveRealLlm = realProfileIds.size > 0;
   const hasOllama = profiles.some(
-    (p) => p.provider === "ollama" && boundProfileIds.has(p.id),
+    (p) => p.provider === "ollama" && realProfileIds.has(p.id),
   );
   const hasOpenAiCompat = profiles.some(
     (p) =>
       (p.provider === "openai_compatible" ||
         p.provider === "anthropic" ||
         p.provider === "google") &&
-      boundProfileIds.has(p.id),
+      realProfileIds.has(p.id),
   );
 
   const findPlatformChannel = (platform: Channel["platform"]) =>
     channels.find((c) => c.platform === platform);
 
   const feishuCh = findPlatformChannel("feishu");
-  const wecomCh = findPlatformChannel("wecom");
+  const wecomCh = channels.find((ch) => ch.id === "wecom-local");
+  const wecomApp = channels.find((ch) => ch.id === "wecom-app");
   const qqCh = findPlatformChannel("qq");
   const wechatCh = findPlatformChannel("wechat");
 
@@ -162,7 +177,7 @@ export function SetupWizardModal({
                     }`}
                   />
                   <span>
-                    当前运行模式：
+                    真实消息通道：
                     {hasActiveRealLlm
                       ? `已绑定真实模型路由（${[
                           hasOllama ? "本地 Ollama" : "",
@@ -170,7 +185,7 @@ export function SetupWizardModal({
                         ]
                           .filter(Boolean)
                           .join(" + ")}）`
-                      : "Mock 零 Key 演示模式"}
+                      : "暂未绑定真实模型，回复需人工确认"}
                   </span>
                 </div>
                 <p className="mt-1.5 leading-relaxed text-zinc-600">
@@ -250,7 +265,7 @@ export function SetupWizardModal({
                   type="button"
                   onClick={() => {
                     onClose();
-                    onGoToSettings();
+                    onGoToSettings("models");
                   }}
                   className="btn-secondary"
                 >
@@ -263,26 +278,68 @@ export function SetupWizardModal({
 
           {step === 2 && (
             <div className="space-y-4">
+              <div className="rounded-lg border border-zinc-200 bg-[#fafafa] px-3.5 py-2.5 text-xs text-zinc-600">
+                {clientPlatform.os === "windows" ? (
+                  <>
+                    <span className="font-medium text-zinc-950">
+                      检测到 Windows 环境：
+                    </span>
+                    推荐优先使用「快捷拟稿（{formatQuickDraftShortcut("windows")}）」粘贴起草、飞书官方长连接、企微官方应用；本机企微支持 Windows UIA 只读桥同步来信。
+                  </>
+                ) : clientPlatform.os === "macos" ? (
+                  <>
+                    <span className="font-medium text-zinc-950">
+                      检测到 macOS {clientPlatform.isDesktop ? "桌面端" : "环境"}：
+                    </span>
+                    支持飞书官方长连接、快捷拟稿（{formatQuickDraftShortcut("macos")}），以及本机企微 AX 桥接（需在系统设置授予辅助功能权限）。
+                  </>
+                ) : (
+                  <>
+                    <span className="font-medium text-zinc-950">
+                      当前浏览器工作台：
+                    </span>
+                    可随时使用「快捷拟稿（{formatQuickDraftShortcut(clientPlatform.os)}）」零侵入起草回复，或连接飞书 / 企微官方应用通道。
+                  </>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {[
                   {
                     title: "飞书官方通道",
                     channel: feishuCh,
-                    desc: "官方长连接事件与移动端交互审批卡片，适合企业工作域接入。",
+                    desc: "官方长连接事件与移动端交互审批卡片，适合企业工作域接入（macOS / Windows 通用）。",
                     endpoint: "FEISHU_APP_ID / FEISHU_APP_SECRET",
                     isolated: false,
                   },
                   {
-                    title: "企业微信外部桥接",
+                    title:
+                      clientPlatform.os === "windows"
+                        ? "企业微信本机只读桥"
+                        : "企业微信本机桥",
                     channel: wecomCh,
-                    desc: "标准 Bridge WS 协议接入本地桥接端，支持消歧与发送回执。",
+                    desc:
+                      clientPlatform.os === "windows"
+                        ? "Windows 端提供 UIA 只读来信同步；自动外发请配置「企微官方应用」或使用快捷拟稿一键复制。"
+                        : "连接后在联系人页绑定企微会话。只读模式可拟稿，无法直接代发。",
                     endpoint: getBridgeWsExampleUrl(wecomCh?.id ?? "wecom-local"),
+                    isolated: false,
+                  },
+                  {
+                    title: "企微官方应用",
+                    channel: wecomApp,
+                    desc: weComCallbackConfigured(wecomApp?.config)
+                      ? "已填写回调配置，收信还需在企微后台验证地址。"
+                      : wecomApp?.config.fromEnv
+                        ? "接收消息需在服务端环境变量中配置回调 Token 和 EncodingAESKey，再重启服务。"
+                        : "接收消息需在通道设置填写回调 Token 和 EncodingAESKey。",
+                    endpoint: "/api/v1/adapters/wecom/events",
                     isolated: false,
                   },
                   {
                     title: "QQ OneBot v11",
                     channel: qqCh,
-                    desc: "反向 WS 接入 NapCat / LLOneBot，默认仅草稿防风控。",
+                    desc: "可在通道设置连接正向 WS。使用反向 WS 时，在 NapCat 或 LLOneBot 中填写下方地址和服务端 ECHORELAY_ONEBOT_TOKEN。",
                     endpoint: getOneBotWsExampleUrl(qqCh?.id ?? "qq-onebot"),
                     isolated: false,
                   },
@@ -344,6 +401,18 @@ export function SetupWizardModal({
                 })}
               </div>
 
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => {
+                  onClose();
+                  onGoToSettings("channels");
+                }}
+              >
+                <Sliders className="h-3.5 w-3.5" strokeWidth={1.75} />
+                配置消息通道
+              </button>
+
               <div className="rounded-lg border border-zinc-200 bg-[#fafafa] p-3.5 text-xs">
                 <div className="font-medium text-zinc-950">
                   三道确定性安全护栏默认开启
@@ -359,7 +428,7 @@ export function SetupWizardModal({
                     <span className="font-medium text-zinc-900">
                       代码级 L3 红线硬闸：
                     </span>
-                    资金转账、凭据、合同报价、Prompt 注入、重名歧义与未解析附件 100% 强制人工确认。
+                    命中资金、凭据等高风险规则时需人工复核。重名未解决时不能发送。
                   </li>
                   <li>
                     <span className="font-medium text-zinc-900">
@@ -369,7 +438,7 @@ export function SetupWizardModal({
                     <span className="font-mono tabular-nums text-zinc-900">
                       {settings?.l1BufferSeconds ?? 8}s
                     </span>{" "}
-                    撤回窗口，随时点击编辑或顶栏熔断叫停。
+                    撤回窗口。请在倒计时结束前撤回，看到「待确认」再编辑。侧栏「熔断」可暂停自动回复。
                   </li>
                 </ul>
               </div>
@@ -379,8 +448,47 @@ export function SetupWizardModal({
           {step === 3 && (
             <div className="space-y-4">
               <p className="text-xs leading-relaxed text-zinc-600">
-                环境已就绪。选择下方入口即可完整体验「仿真来信 → 查证起草 → 润色改稿 → 离线阈值标定」闭环：
+                初次使用建议先模拟来信，熟悉修改、审核和忽略草稿的流程。
               </p>
+
+              {onOpenQuickDraft && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenQuickDraft();
+                  }}
+                  className="group flex w-full flex-col justify-between rounded-lg border border-zinc-900/20 bg-[#fafafa] p-4 text-left transition-colors hover:border-zinc-900 hover:bg-white"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-start gap-3">
+                      <div className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200 bg-white text-zinc-900">
+                        <Sparkles className="h-4 w-4" strokeWidth={1.75} />
+                      </div>
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h3 className="text-xs font-semibold text-zinc-950">
+                            快捷拟稿 · 零侵入剪贴板工作流
+                          </h3>
+                          <kbd className="rounded border border-zinc-200 bg-white px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+                            {formatQuickDraftShortcut(clientPlatform.os)}
+                          </kbd>
+                        </div>
+                        <p className="mt-1 text-[11px] leading-relaxed text-zinc-500">
+                          macOS / Windows / 浏览器全端可用：粘贴任意聊天来信，只读复用记忆库与 L3 红线检测，一键润色并复制回贴，不改写数据库。
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-3 inline-flex items-center gap-1 pl-11 text-xs font-medium text-zinc-950">
+                    <span>立即打开快捷拟稿</span>
+                    <ArrowRight
+                      className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5"
+                      strokeWidth={1.75}
+                    />
+                  </div>
+                </button>
+              )}
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <button

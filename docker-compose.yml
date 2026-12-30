@@ -1,26 +1,25 @@
 services:
   echo-relay:
-    build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://127.0.0.1:4100}
-    container_name: echo-relay
+    build: .
     restart: unless-stopped
+    init: true
     ports:
-      - "127.0.0.1:4100:4100"
-      - "127.0.0.1:3100:3100"
+      - "127.0.0.1:${PORT:-4100}:4100"
+      - "127.0.0.1:${WEB_PORT:-3100}:3100"
     env_file:
-      - path: .env
-        required: false
+      - .env
     environment:
-      - HOST=0.0.0.0
-      - PORT=4100
-      - WEB_HOST=0.0.0.0
-      - WEB_PORT=3100
-      - ECHORELAY_DB_PATH=/app/data/agent_relay.db
-      - ECHORELAY_SEED_DEMO=${ECHORELAY_SEED_DEMO:-false}
-      - ECHORELAY_BRIDGE_TOKEN=${ECHORELAY_BRIDGE_TOKEN:-dev-bridge-token}
-      - ECHORELAY_ALLOWED_ORIGINS=${ECHORELAY_ALLOWED_ORIGINS:-http://localhost:3100,http://127.0.0.1:3100}
+      HOST: 0.0.0.0
+      PORT: "4100"
+      WEB_HOST: 0.0.0.0
+      WEB_PORT: "3100"
+      ECHORELAY_DB_PATH: /app/data/agent_relay.db
+      ECHORELAY_START_WECOM_BRIDGE: "false"
+      ECHORELAY_ADMIN_TOKEN: ${ECHORELAY_ADMIN_TOKEN:?Run npm run setup -- --docker or set ECHORELAY_ADMIN_TOKEN in .env}
+      ECHORELAY_ALLOWED_ORIGINS: ${ECHORELAY_ALLOWED_ORIGINS:-http://localhost:${WEB_PORT:-3100},http://127.0.0.1:${WEB_PORT:-3100}}
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://127.0.0.1:${PORT:-4100}}
     volumes:
-      - ./data:/app/data
+      - ${ECHORELAY_DATA_VOLUME:-echo-relay-data}:/app/data
+
+volumes:
+  echo-relay-data:

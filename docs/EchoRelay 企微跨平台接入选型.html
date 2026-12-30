@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>EchoRelay 企微跨平台接入选型</title>
+<style>
+:root{color-scheme:light;--paper:#fff;--bg:#f3f6f5;--ink:#172f39;--sub:#4b636c;--edge:#cfddda;--sea:#006052;--moss:#e8f5ef;--rust:#8d371d;--sand:#fff3eb;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;font:16px/1.7 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);overflow-wrap:anywhere}main{max-width:1164px;margin:auto;padding:32px 38px 48px}header{border-top:4px solid var(--sea);padding:20px 0 18px}h1,h2,h3,p{margin:0}h1{font-size:clamp(28px,4.6vw,44px);line-height:1.25;letter-spacing:-.025em;margin:14px 0 12px}h2{font-size:22px;line-height:1.4;display:flex;gap:10px;margin-bottom:14px;align-items:baseline}h3{font-size:17px;margin-bottom:5px}header p{font-size:17px;max-width:54em}.meta{display:flex;gap:8px 16px;flex-wrap:wrap;justify-content:space-between;font-weight:600;color:var(--sub);font-size:13px;letter-spacing:.045em}.brand,.number{color:var(--sea);font-family:var(--mono)}.number{font-size:15px}.card{background:var(--paper);border:1px solid var(--edge);padding:24px 26px;margin:14px 0;border-radius:16px}
+.small{font-size:14px;color:var(--sub)}.row{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0}.label{font-size:14px;min-width:76px;color:var(--sub)}button{cursor:pointer;font:inherit;font-size:15px;font-weight:500;border:1px solid #b8cac6;background:white;color:var(--ink);border-radius:9px;min-height:42px;padding:7px 15px}button:hover{border-color:var(--sea)}button[aria-pressed=true]{color:#fff;background:var(--sea);border-color:var(--sea)}button:focus-visible{outline:3px solid #e5a037;outline-offset:3px}
+.output{padding:17px 20px;margin-top:18px;background:var(--moss);border-radius:12px;border-left:4px solid var(--sea)}.output h3{color:var(--sea);font-size:20px}.caution{color:var(--rust);margin-top:8px;font-weight:500}.path{display:grid;grid-template-columns:1fr 1.04fr 1fr;gap:40px;list-style:none;padding:0;margin:12px 0 14px}.path li{border:1.5px dashed #668e89;border-radius:12px;background:#f8fbfa;position:relative;padding:14px 16px;font-size:15px}.path b{display:block;color:var(--sea);font-size:17px;margin-bottom:4px}.path li+li::before{content:"";position:absolute;width:28px;left:-35px;top:50%;border-top:2px dashed #547870}.path li+li::after{content:"";position:absolute;left:-15px;top:calc(50% - 4px);width:8px;height:8px;transform:rotate(45deg);border-top:2px solid #547870;border-right:2px solid #547870}
+.foot{border-top:1px solid var(--edge);margin-top:16px;padding-top:14px}code{font:0.92em var(--mono)}table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:15px;margin-top:12px}td,th{padding:12px 12px;vertical-align:top;text-align:left;border-bottom:1px solid var(--edge)}thead th{background:#f0f5f3;color:var(--sub);font-size:14px}th:first-child{width:16%}th:nth-child(2){width:37%}tr.selected{background:#f0f9f6}tr.selected th{box-shadow:inset 3px 0 var(--sea);color:var(--sea)}.two{display:grid;grid-template-columns:1fr 1fr;gap:16px}.two .card{margin:0}.risks{background:var(--sand);border:1px solid #eac0a7}.risks h2,.risks h3,.risks .number{color:var(--rust)}article+article{border-top:1px solid var(--edge);margin-top:14px;padding-top:14px}.risks article+article{border-color:#edcfbe}article{font-size:15px}footer{padding:18px 4px 0;color:var(--sub);font-size:13px}footer p+p{margin-top:6px}.print{display:none}
+@media(max-width:810px){main{padding:20px}.card{padding:20px}.two{grid-template-columns:1fr}.path{gap:26px}.path li{padding:12px}.path li+li::before{left:-23px;width:18px}.path li+li::after{left:-15px}}
+@media(max-width:660px){body{font-size:15px}main{padding:14px}header{padding:14px 2px 8px}header p{font-size:16px}.card{padding:16px;border-radius:13px}h2{font-size:19px}.row{gap:6px}.label{width:100%}button{padding:7px 10px;font-size:14px}.output{padding:14px}.output h3{font-size:18px}.path{grid-template-columns:1fr;gap:25px}.path li+li::before{border-top:0;border-left:2px dashed #547870;height:15px;width:0;left:50%;top:-21px}.path li+li::after{left:calc(50% - 4px);top:-16px;transform:rotate(135deg)}table,tbody,tr,th,td{display:block}thead{display:none}th:first-child{width:100%}td,th{padding:7px 10px;border:0}td::before{content:attr(data-k);font-size:13px;color:var(--sub);display:block}tbody tr{padding:5px 0 8px;border-bottom:1px solid var(--edge)}}
+@media print{body{background:white;font-size:11pt}main{padding:0;max-width:none}.row{display:none}.print{display:block}.card{border-radius:0;padding:12px;break-inside:avoid}.two{display:block}.two .card{margin:10px 0}body{print-color-adjust:exact;-webkit-print-color-adjust:exact}}
+</style></head>
+<body><main>
+<header><div class="meta"><span class="brand">EchoRelay / 企业微信</span><span>架构选型 · 2026-12-29 · 仅供评估</span></div>
+<h1>同一个助手，怎样在不同电脑上使用</h1>
+<p>优先做跨平台的个人草稿和官方机器人。沿用 Web 工作台和 Tauri 桌面端，统一记忆、授权与审核。只有确实需要操作企微窗口时，才为各系统单独开发适配。</p></header>
+<section class="card" aria-labelledby="principle">
+<h2 id="principle"><span class="number">01</span>原理 · 先看消息发给了谁</h2>
+<div class="row" role="group" aria-label="业务场景" data-group="scene"><span class="label">使用场景</span>
+<button aria-pressed="true" data-id="personal">同事私聊我</button><button aria-pressed="false" data-id="bot">同事找机器人</button><button aria-pressed="false" data-id="shared">多人共用后台</button></div>
+<div class="row" role="group" aria-label="电脑系统" data-group="os"><span class="label">电脑系统</span><button aria-pressed="true" data-id="win">Windows</button><button aria-pressed="false" data-id="mac">macOS</button><button aria-pressed="false" data-id="linux">Linux</button></div>
+<div class="output" aria-live="polite" aria-atomic="true"><h3 id="choice">Windows · 个人私聊先做草稿</h3><p id="how">本人主动粘贴选定消息，助手拟稿，本人审核后回企微发送。</p><p id="support"></p><p class="caution" id="warning">个人会话自动收发尚未验证。</p></div>
+<p class="small foot">例如同事发来“明天几点开会”。发给你本人时，助手需要你提供这段话，或取得对应会话的接收权限。发给机器人时，服务可以按机器人获准接收的事件处理。发送者身份和可接收的会话范围要分开确认。</p>
+</section>
+<section class="card" aria-labelledby="structure">
+<h2 id="structure"><span class="number">02</span>构造 · 共享处理逻辑，按能力接入</h2>
+<p class="small">虚线表示所选方案的建议路径，端到端能力待验证。切换上面的场景可查看差别。</p>
+<ol class="path"><li><b id="input">本人主动提供</b><span id="inputBody">只处理本人选定的内容</span></li>
+<li><b id="core">EchoRelay 生成草稿</b><span id="coreBody">按用户与会话隔离记忆，标明“助手代回”</span></li>
+<li><b id="action">本人确认并发送</b><span id="actionBody">在企微原会话里确认收件人</span></li></ol>
+<p><strong>两套工具怎样合并</strong>　建议由一个本机服务独占同一企微窗口的读写。EchoRelay、归档器和 MCP 都通过它调用已授权能力。旧工具仍在独立操作窗口时，新服务应停止接管并提示。普通用户只装一个客户端。</p>
+<table aria-label="平台已有能力与建议"><thead><tr><th>系统</th><th>当前仓库已核对</th><th>建议与验证条件</th></tr></thead><tbody>
+<tr data-os="win"><th scope="row">Windows</th><td data-k="当前仓库">有桌面打包配置和 UI Automation 只读探测脚本。企微个人会话读写未测。</td><td data-k="建议">先提供相同的草稿入口。获准后在测试机检查会话、气泡方向和输入框。控件可辨认再评估 C# / .NET 适配。</td></tr>
+<tr data-os="mac"><th scope="row">macOS</th><td data-k="当前仓库">有 Swift AX 引擎和桌面启动逻辑。Mac 默认会尝试启动本机桥。当前修订版实机收发未测。</td><td data-k="建议">保留受控验证能力，公开版改为默认关闭。验收焦点、用户接管、同名联系人和切换账号后的行为。</td></tr>
+<tr data-os="linux"><th scope="row">Linux</th><td data-k="当前仓库">有 Web 工作台与服务端。未见内置 Linux 企微个人会话适配。</td><td data-k="建议">先提供浏览器工作台和官方通道。企微客户端可用性和无障碍控件未测，暂不承诺原会话自动化。</td></tr></tbody></table>
+<p class="small foot">仓库已有企微自建应用回调。智能机器人 WebSocket 长连接是建议新增的另一种接入方式，可放在常在线服务里。机器人密钥由服务保管，无需分发给每个用户。</p>
+</section>
+<div class="two">
+<section class="card risks" aria-labelledby="risks"><h2 id="risks"><span class="number">03</span>问题与风险</h2>
+<article><h3>平台许可与系统授权要分别确认</h3><p>企微公告明确提到未经授权用 RPA 模拟人工操作的风险。系统允许读取控件，无法据此保证账号安全。公开版不默认操作企微窗口，不持续监听剪贴板或采集屏幕。</p></article>
+<article><h3>能发一条消息，无法证明能收本人全部私聊</h3><p>企微官方 CLI 仓库的协作者提到部分小团队模式下可能以授权人身份发送。接收范围、显示身份和所在企业权限仍需单独验证。机器人通道仅处理获授权的消息。</p></article>
+<article><h3>本机争用和跨设备冲突要分别解决</h3><p>当前进程内的锁无法约束另一个独立程序，真实抢占未测。网关以通道名区分连接，同一服务上两个同名连接会互相替换。跨设备须限制同一账号的执行端，发送结果未知时暂停并复核。</p></article>
+<article><h3>旧姓名不能证明当前账号</h3><p>保留旧历史，新绑定只出草稿。旧白名单和个人记忆不按姓名继承。重新开启托管并明确授权后，仍须复核身份、策略和通道能力。若调用远端模型，须先让用户知道会传哪些内容。</p></article>
+</section>
+<section class="card" aria-labelledby="next"><h2 id="next"><span class="number">04</span>后续改进与验收条件</h2>
+<article><h3>先验证跨平台草稿体验</h3><p>每人使用独立配置、数据和凭据。用合成消息验证 macOS、Windows 和 Linux 浏览器入口。用户能主动提供文本、修改草稿并复制。拒绝辅助功能权限后仍能用，未确认时不发送。</p></article>
+<article><h3>用测试企业验证官方自动回复</h3><p>先核对机器人可见会话、显示的发件人和授权撤销效果。低风险且已授权的消息可按策略回复，其他消息转本人。用测试身份分别验证接收、审批、平台回执与收件方收到。上线前还须测试断连重放。</p></article>
+<article><h3>按需求开放桌面适配和团队后台</h3><p>个人原会话必须自动处理时先确认企微允许的接入方式。获准后测试真实客户端版本，模拟同名联系人、用户正在输入、归档器并发和两台设备抢占。验收要求为不抢输入、不串账号、不重复发送，无法复核则退回草稿。</p></article>
+<p class="small foot">若目标是多人使用一套服务器，先按企业、成员、渠道、绑定账号隔离数据和授权，再登记设备与连接。若仅向其他人分发安装包，优先让每人独立运行。</p>
+</section></div>
+<footer><p><strong>本地依据</strong>　桌面启动逻辑 lib.rs、Windows 探测脚本 wecom-uia-inspect.ps1、网关 bridge-gateway.ts、通道 wecom-app.ts、Phase 7 测试及验收记录。这里区分源码能力、建议方案和实机结果。</p>
+<p><strong>公开依据</strong>　企业微信团队《企业微信关于持续严厉打击“外挂”行为的公告》（2024-06-12）、WecomTeam 智能机器人 Node.js SDK、wecom-unified 消息范围、wecom-cli 议题 #9、Microsoft UI Automation、Apple AXUIElement 与 Tauri Sidecar 文档。</p>
+<p>此页离线可用。切换选项只更新说明，不连接企微、模型或当前应用。</p></footer>
+</main>
+<script>
+const osInfo={
+  win:{name:'Windows',personal:'目前只有只读探测脚本，尚未证明能定位正确的聊天气泡与输入框。',entry:'可先用 Web 工作台，后续可随 Tauri 安装包分发。'},
+  mac:{name:'macOS',personal:'可以复用现有 Swift AX 代码做获准的测试。公开发行时建议默认关闭界面操作。',entry:'可沿用 Tauri 工作台，此模式不需要打开 Mac 本机桥。'},
+  linux:{name:'Linux',personal:'优先走浏览器，用户需有自行返回企微原会话的途径。',entry:'优先用浏览器访问工作台，接入机器人不依赖 Linux 桌面控件。'}
+};
+const scenes={
+  personal:{name:'个人私聊先做草稿',how:'本人主动粘贴选定消息，助手结合已授权的历史与资料拟稿，本人审核后回企微发送。',warning:'需要离开电脑也能代本人回复时，须先验证本人会话的接收和发送授权。',flow:['本人主动提供','只处理本人选定的内容，不后台读取剪贴板','EchoRelay 生成草稿','按用户与会话隔离记忆，标明“助手代回”','本人确认并发送','回企微核实收件人，手动发出']},
+  bot:{name:'机器人自动回复优先用官方接口',how:'同事直接与机器人对话。建议让常在线服务连接官方智能机器人，由同一个后台负责接收、审核和回复。',warning:'先核定机器人获准接收的范围和实际显示身份，避免把个人私聊错误计入覆盖范围。',flow:['官方机器人事件','建议新增 WebSocket 长连接，密钥只留在服务端','统一策略与审批','处理重复事件，检查授权和风险，疑难问题转本人','官方接口回复','按原事件关联回复，区分平台受理与对方收到']},
+  shared:{name:'共享后台先做用户和设备隔离',how:'第一批独立用户建议各自运行。团队共用服务器时，必须先把身份、存储、记忆和授权按企业与成员分开。',warning:'现有网关以通道名管理连接。直连同一服务的同名本机桥会替换前一条连接。',flow:['成员与设备登记','先验证所属企业和成员，再绑定渠道、账号和设备','按账号分配任务','不同成员数据隔离，同一账号只选一个执行端','按原授权执行','核对审批归属和目标，连接过期就暂停，结果未知不重发']}
+};
+const state={os:'win',scene:'personal'};
+const put=(name,value)=>{document.getElementById(name).textContent=value};
+function render(){
+  const s=scenes[state.scene],o=osInfo[state.os];
+  put('choice',o.name+' · '+s.name);put('how',s.how);put('support',state.scene==='personal'?o.personal:o.entry);put('warning',s.warning);
+  ['input','inputBody','core','coreBody','action','actionBody'].forEach((id,i)=>put(id,s.flow[i]));
+  document.querySelectorAll('tr[data-os]').forEach(tr=>tr.classList.toggle('selected',tr.dataset.os===state.os));
+  document.querySelectorAll('[data-group] button').forEach(button=>button.setAttribute('aria-pressed',String(state[button.parentElement.dataset.group]===button.dataset.id)));
+}
+document.querySelectorAll('[data-group] button').forEach(button=>button.addEventListener('click',()=>{state[button.parentElement.dataset.group]=button.dataset.id;render()}));render();
+</script></body></html>

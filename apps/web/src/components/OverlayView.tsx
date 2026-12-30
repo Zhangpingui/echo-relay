@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
   PolishPreset,
   TraySummary,
@@ -21,6 +21,7 @@ import {
 import {
   approveAction,
   cancelBufferAction,
+  getAction,
   getTraySummary,
   initializeRuntimeApiConfig,
   polishAction,
@@ -29,9 +30,12 @@ import {
 } from "@/lib/api";
 import {
   hideDesktopOverlay,
+  listenForOverlayRefresh,
   openMainWorkbench,
   setOverlayExpanded,
 } from "@/lib/desktop-bridge";
+
+import { actionOutcomeLabel, bufferCountdown, channelSendHold, isActiveAction } from "@/lib/labels";
 
 const PLATFORM_META: Record<
   string,
@@ -53,6 +57,13 @@ const QUICK_POLISH: ReadonlyArray<{
   { preset: "decline", label: "婉拒" },
 ];
 
+export function overlayCanApprove(item: TraySummaryItem, now: number) {
+  return !item.redacted && item.riskLevel !== "L3" && (
+    item.status === "pending" ||
+    bufferCountdown(item, now).remainingSec > 0
+  );
+}
+
 export function OverlayView() {
   const [summary, setSummary] = useState<TraySummary | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
@@ -64,6 +75,8 @@ export function OverlayView() {
   const [flashMsg, setFlashMsg] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const mountedRef = useRef(true);
+  const requestSequence = useRef(0);
+  const visibleAction = useRef<string | undefined>(undefined);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
 
@@ -75,24 +88,19 @@ export function OverlayView() {
   }, []);
 
   const refreshSummary = useCallback(async (wantDrafts?: boolean) => {
+    const sequence = ++requestSequence.current;
     try {
       const includeDrafts = wantDrafts ?? expandedRef.current;
       const data = await getTraySummary({ limit: 15, includeDrafts });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || sequence !== requestSequence.current) return;
+      setNowMs(Date.now());
       setSummary(data);
-      if (includeDrafts) {
-        setDraftsById((prev) => {
-          const next = { ...prev };
-          for (const item of data.items) {
-            if (next[item.actionId] === undefined && item.selectedDraft) {
-              next[item.actionId] = item.selectedDraft;
-            }
-          }
-          return next;
-        });
-      }
+      // Reordering the queue must not change the recipient being edited.
+      const sameItem = includeDrafts
+        ? data.items.findIndex((item) => item.actionId === visibleAction.current)
+        : -1;
       setActiveIndex((idx) =>
-        data.items.length === 0 ? 0 : Math.min(idx, data.items.length - 1),
+        sameItem >= 0 ? sameItem : data.items.length === 0 ? 0 : Math.min(idx, data.items.length - 1),
       );
 
       // Auto-collapse when queue empties
@@ -101,7 +109,9 @@ export function OverlayView() {
         void setOverlayExpanded(false, 64);
         if (!data.desktopOverlayPinIdle) {
           setTimeout(() => {
-            if (mountedRef.current) void hideDesktopOverlay();
+            if (mountedRef.current && !expandedRef.current && sequence === requestSequence.current) {
+              void hideDesktopOverlay();
+            }
           }, 900);
         }
       }
@@ -123,10 +133,20 @@ export function OverlayView() {
     }
 
     let unsubscribe = () => {};
+    let stopListening = () => {};
+    let cancelled = false;
     void initializeRuntimeApiConfig().then(() => {
-      if (!mountedRef.current) return;
-      void refreshSummary(expandedRef.current);
+      if (cancelled || !mountedRef.current) return;
+      const sync = () => {
+        setNowMs(Date.now());
+        void refreshSummary(expandedRef.current);
+      };
+      stopListening = listenForOverlayRefresh(sync);
+      sync();
       unsubscribe = subscribeEvents({
+        onStatusChange: (status) => {
+          if (status === "connected") sync();
+        },
         onEvent: (ev) => {
           if (
             ev.type === "action.created" ||
@@ -150,9 +170,12 @@ export function OverlayView() {
     };
     window.addEventListener("echorelay:overlay-mode", onExpandEvent);
 
-    const timer = setInterval(() => setNowMs(Date.now()), 500);
+    const tick = () => setNowMs(Date.now());
+    const timer = setInterval(tick, 500);
     return () => {
+      cancelled = true;
       mountedRef.current = false;
+      stopListening();
       unsubscribe();
       window.removeEventListener("echorelay:overlay-mode", onExpandEvent);
       clearInterval(timer);
@@ -161,6 +184,10 @@ export function OverlayView() {
 
   const items = summary?.items ?? [];
   const currentItem: TraySummaryItem | null = items[activeIndex] ?? items[0] ?? null;
+  visibleAction.current = currentItem?.actionId;
+  const working = busyId !== null || polishingId !== null;
+  const canApprove = currentItem && !working && overlayCanApprove(currentItem, nowMs) &&
+    Boolean((draftsById[currentItem.actionId] ?? currentItem.selectedDraft).trim());
 
   const toggleExpand = useCallback(
     async (next: boolean) => {
@@ -174,6 +201,7 @@ export function OverlayView() {
 
   const handlePolish = useCallback(
     async (item: TraySummaryItem, preset: Exclude<PolishPreset, "custom">) => {
+      if (item.status !== "pending" || item.redacted || item.riskLevel === "L3") return;
       const text = (draftsById[item.actionId] ?? item.selectedDraft).trim();
       if (!text) return;
       setPolishingId(item.actionId);
@@ -200,6 +228,7 @@ export function OverlayView() {
         await openMainWorkbench(item.actionId);
         return;
       }
+      if (!overlayCanApprove(item, Date.now())) return;
       const finalText = (draftsById[item.actionId] ?? item.selectedDraft).trim();
       if (!finalText) {
         showFlash("回复内容不能为空", "err");
@@ -207,18 +236,28 @@ export function OverlayView() {
       }
       setBusyId(item.actionId);
       try {
+        if (item.platform === "wecom" || item.platform === "wechat") {
+          const { action } = await getAction(item.actionId);
+          const hold = action.channel && channelSendHold(action.channel);
+          if (hold || !isActiveAction(action.status) || action.riskLevel === "L3") {
+            showFlash(hold || "待办已变化，请在工作台复核。", "err");
+            await refreshSummary(true);
+            return;
+          }
+        }
         const res = await approveAction(item.actionId, {
           finalText,
           polishTag: polishTagById[item.actionId] || undefined,
         });
-        if (!res.ok) {
-          showFlash(res.errorMessage || "发送失败", "err");
+        if (!res.ok || res.action.status !== "approved") {
+          showFlash(res.errorMessage || actionOutcomeLabel(res.action), "err");
         } else {
-          showFlash("已代回发出", "ok");
+          showFlash(actionOutcomeLabel(res.action), "ok");
         }
         await refreshSummary(true);
       } catch (err) {
-        showFlash(err instanceof Error ? err.message : "发送失败", "err");
+        showFlash(err instanceof Error ? err.message : "未确认发送结果，请核对原会话。", "err");
+        await refreshSummary(true);
       } finally {
         setBusyId(null);
       }
@@ -235,6 +274,7 @@ export function OverlayView() {
         await refreshSummary(true);
       } catch (err) {
         showFlash(err instanceof Error ? err.message : "撤回失败", "err");
+        await refreshSummary(true);
       } finally {
         setBusyId(null);
       }
@@ -251,6 +291,7 @@ export function OverlayView() {
         await refreshSummary(true);
       } catch (err) {
         showFlash(err instanceof Error ? err.message : "忽略失败", "err");
+        await refreshSummary(true);
       } finally {
         setBusyId(null);
       }
@@ -271,8 +312,8 @@ export function OverlayView() {
         return;
       }
       if (!expandedRef.current || !currentItem) return;
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (currentItem.riskLevel !== "L3" && busyId !== currentItem.actionId) {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.isComposing && !e.repeat) {
+        if (canApprove) {
           e.preventDefault();
           void handleApproveL1OrL2(currentItem);
         }
@@ -291,13 +332,11 @@ export function OverlayView() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [busyId, currentItem, handleApproveL1OrL2, items.length, toggleExpand]);
+  }, [canApprove, currentItem, handleApproveL1OrL2, items.length, toggleExpand]);
 
-  const l1RemainingSec = useMemo(() => {
-    if (!currentItem?.bufferSendAt || currentItem.status !== "buffering") return null;
-    const diff = Math.ceil((Date.parse(currentItem.bufferSendAt) - nowMs) / 1000);
-    return Math.max(0, diff);
-  }, [currentItem, nowMs]);
+  const l1RemainingSec = currentItem?.status === "buffering"
+    ? Math.ceil(bufferCountdown(currentItem, nowMs).remainingSec)
+    : null;
 
   const platformMeta =
     PLATFORM_META[currentItem?.platform ?? "wecom"] ?? PLATFORM_META.simulator;
@@ -443,7 +482,7 @@ export function OverlayView() {
                 : "bg-rose-50 text-rose-700"
             }`}
           >
-            <Check className="h-3.5 w-3.5" />
+            {flashMsg.tone === "ok" ? <Check className="h-3.5 w-3.5" /> : <AlertOctagon className="h-3.5 w-3.5" />}
             <span>{flashMsg.text}</span>
           </div>
         )}
@@ -471,11 +510,11 @@ export function OverlayView() {
             {currentItem.status === "buffering" && (
               <div className="flex items-center justify-between rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11.5px] text-emerald-800">
                 <span className="font-medium">
-                  L1 白名单倒计时 · {l1RemainingSec ?? 0}s 后自动发出
+                  {l1RemainingSec ? `L1 · ${l1RemainingSec}s 后自动发出` : "正在核对发送状态…"}
                 </span>
                 <button
                   type="button"
-                  disabled={busyId === currentItem.actionId}
+                  disabled={working || !l1RemainingSec}
                   onClick={() => void handleCancelBuffer(currentItem)}
                   className="font-semibold text-rose-700 underline underline-offset-2 hover:text-rose-800"
                 >
@@ -495,6 +534,12 @@ export function OverlayView() {
                   <p className="mt-1 line-clamp-2 text-[11px] text-rose-700">
                     {currentItem.policyHitLabels[0]}
                   </p>
+                )}
+                {draftsById[currentItem.actionId] && (
+                  <div className="mt-1">
+                    <p>本次改稿尚未发送，请在工作台核对后再使用。</p>
+                    <p className="select-text whitespace-pre-wrap break-words text-neutral-800">{draftsById[currentItem.actionId]}</p>
+                  </div>
                 )}
               </div>
             )}
@@ -523,7 +568,7 @@ export function OverlayView() {
             {currentItem.riskLevel !== "L3" && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[10.5px] text-neutral-400">
-                  <span>AI 拟稿（可直接修改）</span>
+                  <span>{currentItem.status === "buffering" ? "点击「拦下」后可修改草稿" : "AI 拟稿（可直接修改）"}</span>
                   {currentItem.disclosureTag && (
                     <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
                       自动带 {currentItem.disclosureTag}
@@ -532,13 +577,13 @@ export function OverlayView() {
                 </div>
                 <textarea
                   rows={3}
+                  readOnly={currentItem.status !== "pending" || working || currentItem.redacted}
                   value={draftsById[currentItem.actionId] ?? currentItem.selectedDraft}
-                  onChange={(e) =>
-                    setDraftsById((prev) => ({
-                      ...prev,
-                      [currentItem.actionId]: e.target.value,
-                    }))
-                  }
+                  onChange={(e) => {
+                    const text = e.currentTarget.value;
+                    setDraftsById((prev) => ({ ...prev, [currentItem.actionId]: text }));
+                    setPolishTagById((prev) => ({ ...prev, [currentItem.actionId]: "manual_edit" }));
+                  }}
                   className="w-full resize-none rounded-lg border border-neutral-200 bg-white px-2.5 py-2 text-[12.5px] leading-relaxed text-neutral-900 outline-none focus:border-neutral-400"
                 />
                 <div className="flex items-center gap-1.5">
@@ -547,7 +592,7 @@ export function OverlayView() {
                     <button
                       key={p.preset}
                       type="button"
-                      disabled={polishingId === currentItem.actionId}
+                      disabled={working || currentItem.status !== "pending" || currentItem.redacted}
                       onClick={() => void handlePolish(currentItem, p.preset)}
                       className="rounded-full border border-neutral-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-neutral-600 hover:border-neutral-300 hover:bg-neutral-50 disabled:opacity-50"
                     >
@@ -566,7 +611,7 @@ export function OverlayView() {
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                disabled={busyId === currentItem.actionId}
+                disabled={working || currentItem.redacted || (currentItem.status === "buffering" && !l1RemainingSec)}
                 onClick={() => void handleReject(currentItem)}
                 className="rounded-lg border border-neutral-200 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-neutral-600 hover:bg-neutral-50 disabled:opacity-50"
               >
@@ -596,7 +641,7 @@ export function OverlayView() {
               <button
                 type="button"
                 data-testid="overlay-approve-btn"
-                disabled={busyId === currentItem.actionId}
+                disabled={!canApprove}
                 onClick={() => void handleApproveL1OrL2(currentItem)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-neutral-800 disabled:opacity-50"
               >
@@ -604,7 +649,7 @@ export function OverlayView() {
                   <Loader2 className="h-3 w-3 animate-spin" />
                 )}
                 <span>
-                  {currentItem.status === "buffering" ? "立即发送" : "确认发送 ⌘↵"}
+                  {currentItem.platform === "simulator" ? "模拟发送" : currentItem.status === "buffering" ? "立即发送" : "确认发送"}
                 </span>
               </button>
             )}

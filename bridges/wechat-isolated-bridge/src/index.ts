@@ -7,7 +7,8 @@
  * - Every `message.send` command is unconditionally rejected with `ISOLATED_READONLY_CHANNEL`
  *   so personal WeChat accounts bear ZERO automated outbound ban risk.
  */
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { existsSync } from "node:fs";
 import WebSocket from "ws";
 import {
   ServerOutboundFrameSchema,
@@ -44,13 +45,11 @@ export class WeChatIsolatedBridge {
   constructor(options: WeChatIsolatedBridgeOptions = {}) {
     this.serverUrl =
       options.serverUrl ??
-      process.env.ECHORELAY_WECHAT_SERVER_URL ??
-      "ws://127.0.0.1:4100/ws/bridge/wechat-isolated";
+      (process.env.ECHORELAY_WECHAT_SERVER_URL?.trim() ||
+       `ws://127.0.0.1:${process.env.PORT || "4100"}/ws/bridge/wechat-isolated`);
     this.bridgeToken =
-      options.bridgeToken ??
-      process.env.ECHORELAY_BRIDGE_TOKEN ??
-      process.env.BRIDGE_TOKEN ??
-      "dev-bridge-token";
+      options.bridgeToken?.trim() || process.env.ECHORELAY_BRIDGE_TOKEN?.trim()
+      || process.env.BRIDGE_TOKEN?.trim() || "";
     this.bridgeName = options.bridgeName ?? "wechat-isolated-readonly-bridge";
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
   }
@@ -73,6 +72,7 @@ export class WeChatIsolatedBridge {
   }
 
   async connect(): Promise<void> {
+    if (!this.bridgeToken) throw new Error("请配置 ECHORELAY_BRIDGE_TOKEN 并重启服务");
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return;
     }
@@ -225,6 +225,8 @@ export class WeChatIsolatedBridge {
 }
 
 async function runCli(): Promise<void> {
+  const path = fileURLToPath(new URL("../../../.env", import.meta.url));
+  if (existsSync(path) && process.env.ECHORELAY_SKIP_DOTENV !== "true") process.loadEnvFile(path);
   const bridge = new WeChatIsolatedBridge();
   await bridge.connect();
   console.log("[WeChatIsolatedBridge] Connected in HARD-ISOLATED READ-ONLY mode (send_text=false)");

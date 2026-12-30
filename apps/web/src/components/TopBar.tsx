@@ -13,17 +13,21 @@ import {
   Compass,
   Inbox,
   Loader2,
+  MessageSquare,
   RefreshCw,
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Users,
 } from "lucide-react";
-import { API_BASE_URL, type SseConnectionStatus } from "@/lib/api";
+import { getApiBaseUrl, type SseConnectionStatus } from "@/lib/api";
 import {
   PRESENCE_MODE_LABELS,
+  bufferCountdown,
   formatRelativeTime,
   isQueueOpenAction,
+  needsSendVerification,
 } from "@/lib/labels";
 
 export type AppTab = "workbench" | "contacts" | "memories" | "settings";
@@ -41,6 +45,7 @@ export interface QueueCounts {
   l1Buffering: number;
   l2: number;
   processed: number;
+  unverified: number;
 }
 
 export interface SidebarProps {
@@ -73,6 +78,8 @@ export interface SidebarProps {
   onToggleKillSwitch: (nextEnabled: boolean) => void;
   hasDemoPendingActions?: boolean;
   onClearDemoActions?: () => void;
+  onOpenQuickDraft?: () => void;
+  quickDraftShortcut?: string;
   onOpenSimulator: () => void;
   onOpenWizard: () => void;
 }
@@ -82,25 +89,6 @@ const PRESENCE_OPTIONS: ReadonlyArray<PresenceMode> = [
   "away",
   "focus",
 ];
-
-function computeBufferRemaining(
-  action: PendingAction,
-  nowMs: number,
-  l1BufferSeconds: number,
-): { remainingSec: number; progressPct: number } {
-  if (action.status !== "buffering" || !action.bufferSendAt) {
-    return { remainingSec: 0, progressPct: 0 };
-  }
-  const targetMs = Date.parse(action.bufferSendAt);
-  const remainingMs = Math.max(0, targetMs - nowMs);
-  const remainingSec = remainingMs / 1000;
-  const totalSec = Math.max(1, l1BufferSeconds || 8);
-  const progressPct = Math.min(
-    100,
-    Math.max(0, (remainingSec / totalSec) * 100),
-  );
-  return { remainingSec, progressPct };
-}
 
 function resolveThreadDotClass(action: PendingAction): string {
   if (action.status === "sending") return "bg-sky-500 animate-pulse";
@@ -150,6 +138,9 @@ export function Sidebar({
   onToggleKillSwitch,
   hasDemoPendingActions = false,
   onClearDemoActions,
+  onOpenQuickDraft,
+  quickDraftShortcut = "⌘⇧K",
+  onOpenSimulator,
   onOpenWizard,
 }: SidebarProps) {
   const channelMap = React.useMemo(() => {
@@ -215,7 +206,7 @@ export function Sidebar({
           </span>
           <span
             className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[11px] text-neutral-400"
-            title={`实时事件流：${API_BASE_URL} (${sseMeta.label})`}
+            title={`实时事件流：${getApiBaseUrl()} (${sseMeta.label})`}
           >
             <span className={`h-1.5 w-1.5 rounded-full ${sseMeta.dotClass}`} />
           </span>
@@ -224,6 +215,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onRefresh}
+          disabled={refreshing}
           className="flex h-7 w-7 items-center justify-center rounded-lg text-neutral-400 transition-colors hover:bg-black/[0.05] hover:text-neutral-800"
           title="同步最新状态"
           aria-label="同步服务端状态"
@@ -234,6 +226,29 @@ export function Sidebar({
           />
         </button>
       </div>
+
+      {/* Compact Quick-Draft Action */}
+      {onOpenQuickDraft && (
+        <div className="shrink-0 px-2.5 pb-2">
+          <button
+            type="button"
+            onClick={onOpenQuickDraft}
+            title={`快捷拟稿（${quickDraftShortcut}）：粘贴来信生成草稿并一键复制`}
+            className="flex h-8 w-full items-center justify-between rounded-lg border border-black/[0.08] bg-white px-2.5 text-[12.5px] font-medium text-neutral-800 shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors hover:border-black/[0.16] hover:text-neutral-950"
+          >
+            <span className="flex items-center gap-2">
+              <Sparkles
+                className="h-3.5 w-3.5 text-neutral-500"
+                strokeWidth={1.75}
+              />
+              <span>快捷拟稿</span>
+            </span>
+            <kbd className="font-mono text-[10.5px] text-neutral-400">
+              {quickDraftShortcut}
+            </kbd>
+          </button>
+        </div>
+      )}
 
       {/* Primary Nav (Airy, Low-Noise) */}
       <nav className="shrink-0 space-y-0.5 px-2.5 pb-3" aria-label="主导航">
@@ -278,7 +293,7 @@ export function Sidebar({
       {/* Quiet Thread List */}
       <div className="flex min-h-0 flex-1 flex-col border-t border-black/[0.06]">
         {/* Simple 2-way Segmented Filter + Urgent L3 Pill Only When Present */}
-        <div className="flex shrink-0 items-center justify-between px-3 pb-2 pt-3">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-y-1 px-3 pb-2 pt-3">
           <div className="inline-flex items-center gap-1 rounded-lg bg-black/[0.045] p-0.5 text-[11.5px]">
             <button
               type="button"
@@ -300,7 +315,7 @@ export function Sidebar({
                   : "text-neutral-500 hover:text-neutral-800"
               }`}
             >
-              已完成
+              {queueCounts.unverified ? `历史 · 待核 ${queueCounts.unverified}` : "历史"}
             </button>
           </div>
 
@@ -359,7 +374,7 @@ export function Sidebar({
                 : null;
               const isSelected =
                 activeTab === "workbench" && selectedActionId === action.id;
-              const { remainingSec, progressPct } = computeBufferRemaining(
+              const { remainingSec, progressPct } = bufferCountdown(
                 action,
                 nowMs,
                 l1BufferSeconds,
@@ -401,7 +416,7 @@ export function Sidebar({
                           />
                         ) : (
                           <span className="font-medium text-emerald-600">
-                            {remainingSec.toFixed(0)}s
+                            {Math.ceil(remainingSec)}s
                           </span>
                         )
                       ) : action.status === "sending" ? (
@@ -410,7 +425,7 @@ export function Sidebar({
                           strokeWidth={2}
                         />
                       ) : action.status === "failed" ? (
-                        <span className="text-rose-600">失败</span>
+                        <span className="text-rose-600">{needsSendVerification(action) ? "待核对" : "失败"}</span>
                       ) : (
                         <span className="text-neutral-400">
                           {formatRelativeTime(action.updatedAt, nowMs)}
@@ -472,7 +487,7 @@ export function Sidebar({
           })}
         </div>
 
-        {/* Single Utility Row: Guide · Kill Switch */}
+        {/* Utility row */}
         <div className="flex items-center justify-between gap-1">
           <button
             type="button"
@@ -482,6 +497,16 @@ export function Sidebar({
           >
             <Compass className="h-3.5 w-3.5 text-neutral-400" strokeWidth={1.75} />
             <span>向导</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenSimulator}
+            title="用仿真通道练习审批，不向真实联系人发信"
+            className="inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-neutral-600 hover:bg-black/[0.05] hover:text-neutral-950"
+          >
+            <MessageSquare className="h-3.5 w-3.5 text-neutral-400" strokeWidth={1.75} />
+            <span>模拟来信</span>
           </button>
 
           <button

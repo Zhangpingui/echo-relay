@@ -16,6 +16,7 @@ import {
   ArrowUp,
   BookOpen,
   CheckCircle2,
+  Copy,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -40,7 +41,13 @@ import {
   rejectAction,
 } from "@/lib/api";
 import {
-  ACTION_STATUS_META,
+  actionOutcomeLabel,
+  ambiguousRecipient,
+  bufferCountdown,
+  channelSendHold,
+  contactBindingKind,
+  hasRealModelBinding,
+  needsSendVerification,
   MSG_TYPE_LABELS,
   POLICY_HIT_LABELS,
   RELATION_LABELS,
@@ -57,6 +64,7 @@ interface WorkbenchViewProps {
   onRefreshWorkDashboard?: () => Promise<void>;
   l1BufferSeconds: number;
   selectedActionId: string | null;
+  waitingForSimulation?: boolean;
   fallbackActionId: string | null;
   nowMs: number;
   onActionUpdated: (action: PendingAction) => void;
@@ -85,6 +93,15 @@ interface ActionEditorState {
   userEdited: boolean;
 }
 
+// An L3 checkbox approves one reviewed version for one recipient. It must
+// never carry over to a rewritten draft or a newly escalated action.
+export function approvalKey(action: PendingAction, contact: Contact | undefined, text: string): string {
+  return JSON.stringify([
+    action.id, action.updatedAt, action.contactId, contact?.externalId,
+    contact?.displayName, contact?.disambiguationHint, text.trim(),
+  ]);
+}
+
 const POLISH_BUTTONS: ReadonlyArray<{
   preset: Exclude<PolishPreset, "custom">;
   label: string;
@@ -104,6 +121,7 @@ export function WorkbenchView({
   onRefreshWorkDashboard,
   l1BufferSeconds,
   selectedActionId,
+  waitingForSimulation = false,
   fallbackActionId,
   nowMs,
   onActionUpdated,
@@ -131,9 +149,8 @@ export function WorkbenchView({
 
   // Single calm DeepSeek-style collapsible reasoning/evidence inspector
   const [reasoningOpen, setReasoningOpen] = useState<boolean>(false);
-  const [l3ConfirmedMap, setL3ConfirmedMap] = useState<Record<string, boolean>>(
-    {},
-  );
+  const [confirmedApproval, setConfirmedApproval] = useState<string | null>(null);
+  const [awaitingStatus, setAwaitingStatus] = useState<Set<string>>(() => new Set());
 
   const [polishingByActionId, setPolishingByActionId] = useState<
     Record<string, PolishPreset | undefined>
@@ -170,11 +187,10 @@ export function WorkbenchView({
   useEffect(() => {
     const expiredBufferingIds = new Set<string>();
     for (const a of actions) {
-      if (a.status === "buffering" && a.bufferSendAt) {
-        const targetMs = Date.parse(a.bufferSendAt);
-        if (!Number.isNaN(targetMs) && targetMs <= nowMs) {
-          expiredBufferingIds.add(a.id);
-        }
+      if (a.status === "sending") {
+        expiredBufferingIds.add(a.id);
+      } else if (a.status === "buffering" && bufferCountdown(a, nowMs, l1BufferSeconds).remainingSec <= 0) {
+        expiredBufferingIds.add(a.id);
       }
     }
 
@@ -200,7 +216,7 @@ export function WorkbenchView({
       }, 1500);
       fallbackPollTimersRef.current.set(id, timer);
     }
-  }, [actions, nowMs, onActionUpdated]);
+  }, [actions, l1BufferSeconds, nowMs, onActionUpdated]);
 
   useEffect(() => {
     const timers = fallbackPollTimersRef.current;
@@ -213,7 +229,7 @@ export function WorkbenchView({
   const selectedAction = useMemo(() => {
     if (selectedActionId) {
       const exact = actions.find((a) => a.id === selectedActionId);
-      if (exact) return exact;
+      return exact ?? null;
     }
     if (fallbackActionId) {
       const fallback = actions.find((a) => a.id === fallbackActionId);
@@ -233,7 +249,11 @@ export function WorkbenchView({
         threadBottomRef.current?.scrollIntoView({ behavior: "instant", block: "end" });
       });
     }
-  }, [selectedAction?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [selectedAction?.id, selectedAction?.riskLevel, selectedAction?.status]);
+
+  useEffect(() => {
+    setConfirmedApproval(null);
+  }, [selectedAction?.id]);
 
   const getEditorState = (action: PendingAction): ActionEditorState => {
     const existing = editorMap[action.id];
@@ -258,6 +278,7 @@ export function WorkbenchView({
     action: PendingAction,
     updater: (prev: ActionEditorState) => ActionEditorState,
   ) => {
+    setConfirmedApproval(null);
     setEditorMap((prev) => {
       const current = prev[action.id] ?? getEditorState(action);
       return {
@@ -265,21 +286,6 @@ export function WorkbenchView({
         [action.id]: updater(current),
       };
     });
-  };
-
-  const computeBufferRemaining = (action: PendingAction) => {
-    if (action.status !== "buffering" || !action.bufferSendAt) {
-      return { remainingSec: 0, progressPct: 0 };
-    }
-    const targetMs = Date.parse(action.bufferSendAt);
-    const remainingMs = Math.max(0, targetMs - nowMs);
-    const remainingSec = remainingMs / 1000;
-    const totalSec = Math.max(1, l1BufferSeconds || 8);
-    const progressPct = Math.min(
-      100,
-      Math.max(0, (remainingSec / totalSec) * 100),
-    );
-    return { remainingSec, progressPct };
   };
 
   const ensureBufferCancelled = useCallback(
@@ -295,15 +301,19 @@ export function WorkbenchView({
           onActionUpdated(updated);
           onNotify(notifyText, "info");
           return true;
-        } catch (err) {
+        } catch {
           try {
             const { action: latest } = await getAction(action.id);
             onActionUpdated(latest);
             if (latest.status === "pending") return true;
+            if (latest.status !== "buffering") {
+              onNotify(`未撤回，当前状态为「${actionOutcomeLabel(latest)}」。`, "info");
+              return false;
+            }
           } catch {
             // ignore
           }
-          onNotify(err instanceof Error ? err.message : "撤回缓冲失败", "error");
+          onNotify("未确认撤回，原草稿仍可能自动发出。请先核对发送状态。", "error");
           return false;
         } finally {
           autoCancelPromisesRef.current.delete(action.id);
@@ -362,6 +372,8 @@ export function WorkbenchView({
       ...prev,
       text: nextText,
       activeCandidateIdx: null,
+      lastPolishTag: undefined,
+      lastInstruction: undefined,
       userEdited: true,
     }));
   };
@@ -449,13 +461,14 @@ export function WorkbenchView({
   };
 
   const handleApprove = async (action: PendingAction) => {
+    if (!canSend || action.id !== selectedAction?.id) return;
     const editor = getEditorState(action);
     const finalText = editor.text.trim();
     if (!finalText) {
       onNotify("发送内容不能为空", "error");
       return;
     }
-    if (action.riskLevel === "L3" && !l3ConfirmedMap[action.id]) {
+    if (action.riskLevel === "L3" && !confirmed) {
       onNotify("请先勾选安全确认后再发送", "error");
       return;
     }
@@ -465,6 +478,7 @@ export function WorkbenchView({
       editor.lastPolishTag ??
       (finalText !== originalDraft ? "manual_edit" : "");
 
+    setConfirmedApproval(null);
     setSubmittingSendId(action.id);
     try {
       const res = await approveAction(action.id, {
@@ -472,19 +486,19 @@ export function WorkbenchView({
         polishTag: polishTag || undefined,
         userInstruction: editor.lastInstruction || undefined,
         l3Confirmed:
-          action.riskLevel === "L3" ? Boolean(l3ConfirmedMap[action.id]) : undefined,
+          action.riskLevel === "L3" ? confirmed : undefined,
       });
       onActionUpdated(res.action);
 
-      if (!res.ok || res.action.status === "failed") {
-        onNotify(res.errorMessage || res.errorCode || "发送失败", "error");
+      if (!res.ok || res.action.status !== "approved") {
+        onNotify(res.errorMessage || res.errorCode || actionOutcomeLabel(res.action), "error");
         return;
       }
 
       onApprovedSuccess();
       const diffPct = Math.round((res.feedback?.editDistanceRatio ?? 0) * 100);
       onNotify(
-        diffPct > 0 ? `已发出，已记录风格偏好 (${diffPct}%)` : "已发出",
+        diffPct > 0 ? `${actionOutcomeLabel(res.action)}，已记录风格偏好 (${diffPct}%)` : actionOutcomeLabel(res.action),
         "success",
       );
 
@@ -534,9 +548,36 @@ export function WorkbenchView({
         });
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : "发送失败", "error");
+      // A validation error may have upgraded the edited draft to L3. A lost
+      // HTTP response may also have followed a successful dispatch. Read the
+      // record again without ever replaying the approval request.
+      const latest = await refreshSubmissionStatus(action.id);
+      if (latest && isActiveAction(latest.status)) {
+        onNotify(err instanceof Error ? err.message : "审批未通过，请核对后再操作。", "error");
+      }
     } finally {
       setSubmittingSendId((curr) => (curr === action.id ? null : curr));
+    }
+  };
+
+  const refreshSubmissionStatus = async (id: string) => {
+    try {
+      const { action } = await getAction(id);
+      onActionUpdated(action);
+      setAwaitingStatus((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+      if (!isActiveAction(action.status)) {
+        onNotify(actionOutcomeLabel(action), action.status === "failed" ? "error" : "info");
+      }
+      if (action.status === "approved") onApprovedSuccess();
+      return action;
+    } catch {
+      setAwaitingStatus((prev) => new Set(prev).add(id));
+      onNotify("暂时无法确认发送状态。请先核对原会话，避免重复回复。", "error");
+      return null;
     }
   };
 
@@ -549,6 +590,8 @@ export function WorkbenchView({
       onActionUpdated(updated);
       onNotify("已忽略", "info");
     } catch (err) {
+      const latest = await getAction(action.id).catch(() => null);
+      if (latest) onActionUpdated(latest.action);
       onNotify(err instanceof Error ? err.message : "忽略失败", "error");
     } finally {
       setSubmittingRejectId((curr) => (curr === action.id ? null : curr));
@@ -607,36 +650,50 @@ export function WorkbenchView({
     };
   }, [selectedAction, selectedEditor?.text, settings]);
 
+  if (waitingForSimulation) {
+    return (
+      <div role="status" className="flex flex-1 items-center justify-center gap-2 px-6 text-sm text-neutral-500">
+        <Loader2 className="h-4 w-4 animate-spin" />
+        正在为模拟来信拟稿…
+      </div>
+    );
+  }
+
   if (!selectedAction || !selectedEditor) {
+    if (selectedActionId) {
+      return (
+        <div role="status" className="flex flex-1 items-center justify-center px-6 text-sm text-neutral-500">
+          未找到指定待办，请刷新列表或从侧栏选择会话。
+        </div>
+      );
+    }
     const isFreshSetup = contacts.length === 0 && actions.length === 0;
     if (isFreshSetup) {
-      const hasRealModel =
-        Boolean(
-          settings?.llmProfiles.some(
-            (p) => p.provider !== "mock" && Boolean(p.apiKey?.trim()),
-          ),
-        ) ||
-        channels.some(
-          (ch) => ch.llmProfileId && ch.llmProfileId !== "default",
-        );
+      const hasRealModel = channels.some(
+        (ch) => ch.platform !== "simulator" && hasRealModelBinding(ch, settings),
+      );
       const hasRealChannelOnline = channels.some(
         (ch) => ch.platform !== "simulator" && ch.status === "online",
       );
 
       return (
-        <div className="flex flex-1 flex-col items-center justify-center bg-white px-6 py-10">
-          <div className="w-full max-w-[520px]">
+        <div className="flex min-h-0 flex-1 flex-col items-center overflow-y-auto bg-white px-6 py-8">
+          <div className="my-auto w-full max-w-[520px]">
             <div className="mb-6">
               <div className="inline-flex items-center gap-1.5 rounded-full border border-neutral-200 bg-neutral-50 px-2.5 py-0.5 text-[11.5px] font-medium text-neutral-600">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                本机自托管 · 干净空库已就绪
+                本机工作台 · 暂无会话
               </div>
               <h2 className="mt-3 text-[18px] font-semibold tracking-tight text-neutral-950">
                 欢迎使用 EchoRelay
               </h2>
               <p className="mt-1 text-[13px] leading-relaxed text-neutral-500">
-                完成下面两步配置即可开始接收并审核真实 IM 消息。API Key、聊天记录与风控规则全部仅保存在你的本机 SQLite。
+                无需密钥即可体验默认仿真通道。先模拟一封来信，修改草稿并确认发送，消息只会进入仿真会话。
               </p>
+              <button type="button" onClick={onOpenSimulator} className="btn-primary mt-3">
+                模拟来信
+                <ArrowRight className="h-3.5 w-3.5" />
+              </button>
             </div>
 
             <div className="divide-y divide-neutral-100 rounded-xl border border-neutral-200/90 bg-white">
@@ -648,7 +705,7 @@ export function WorkbenchView({
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       <span className="text-[13.5px] font-medium text-neutral-900">
-                        1. 配置大模型 API Key
+                        1. 选择回复模型
                       </span>
                       <span
                         className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
@@ -657,11 +714,11 @@ export function WorkbenchView({
                             : "bg-neutral-100 text-neutral-500"
                         }`}
                       >
-                        {hasRealModel ? "已配置" : "当前 Mock 模式"}
+                        {hasRealModel ? "已绑定" : "当前 Mock 模式"}
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-neutral-500">
-                      支持 DeepSeek、阿里云百炼、硅基流动、OpenAI 或本机 Ollama。
+                      可绑定本机 Ollama 或云端模型。选用云端模型时，拟稿所需内容会发送至对应服务。
                     </p>
                   </div>
                 </div>
@@ -696,7 +753,7 @@ export function WorkbenchView({
                       </span>
                     </div>
                     <p className="mt-0.5 text-[12px] text-neutral-500">
-                      飞书官方长连接全平台免公网即连；macOS 可额外直连企业微信本机桥。
+                      按通道配置收信和发送权限。企微本机桥在只读模式下可接收来信、起草和复制回复。
                     </p>
                   </div>
                 </div>
@@ -737,16 +794,6 @@ export function WorkbenchView({
               </div>
             </div>
 
-            <div className="mt-4 flex items-center justify-between text-[12px] text-neutral-400">
-              <span>暂不接真实 IM 也可以先用本地仿真测试体验审批和风控流程。</span>
-              <button
-                type="button"
-                onClick={onOpenSimulator}
-                className="shrink-0 font-medium text-neutral-600 underline decoration-neutral-300 underline-offset-4 hover:text-neutral-900"
-              >
-                打开仿真测试
-              </button>
-            </div>
           </div>
         </div>
       );
@@ -787,7 +834,6 @@ export function WorkbenchView({
 
   const headerStatus = (() => {
     if (!selectedIsEditable) {
-      const meta = ACTION_STATUS_META[selectedAction.status];
       const dotClass =
         selectedAction.status === "approved" ||
         selectedAction.status === "auto_sent" ||
@@ -796,7 +842,7 @@ export function WorkbenchView({
           : selectedAction.status === "failed"
             ? "bg-rose-500"
             : "bg-neutral-400";
-      return { label: meta.label, dotClass, textClass: "text-neutral-500" };
+      return { label: actionOutcomeLabel(selectedAction), dotClass, textClass: "text-neutral-500" };
     }
     if (selectedAction.riskLevel === "L3") {
       return {
@@ -830,10 +876,10 @@ export function WorkbenchView({
 
   const reasoningHeadline = (() => {
     if (selectedAction.status === "failed") {
-      return "发送未能送达，点击查看原因";
+      return needsSendVerification(selectedAction) ? "发送结果待核对，请查看原会话" : "发送失败，点击查看原因";
     }
     if (selectedAction.riskLevel === "L3") {
-      const firstHit = selectedAction.policyHits[0];
+      const firstHit = selectedAction.policyHits.find((hit) => hit.severity === "L3");
       const label = firstHit ? POLICY_HIT_LABELS[firstHit.code] ?? firstHit.reason : "触发高危安全规则";
       return `已拦截自动外发 · ${label}`;
     }
@@ -852,12 +898,33 @@ export function WorkbenchView({
     selectedAction.citations.length > 0 ||
     selectedAction.toolTrace.length > 0;
 
-  const canSend =
-    !selectedSubmittingSend &&
-    !selectedSubmittingReject &&
-    selectedEditor.text.trim().length > 0 &&
-    (selectedAction.riskLevel !== "L3" ||
-      Boolean(l3ConfirmedMap[selectedAction.id]));
+  const isSimulation = selectedChannel?.platform === "simulator";
+  const formattedReply = settings
+    ? formatReplyWithDisclosure(selectedEditor.text, settings, "human_approved")
+    : { text: selectedEditor.text.trim(), disclosureApplied: false };
+  const confirmationKey = approvalKey(selectedAction, selectedContact, formattedReply.text);
+  const confirmed = confirmedApproval === confirmationKey;
+  const checkingStatus = awaitingStatus.has(selectedAction.id);
+  const cancellingBuffer = cancellingBufferId === selectedAction.id;
+  const { remainingSec, progressPct } = bufferCountdown(selectedAction, nowMs, l1BufferSeconds);
+  const bufferExpired = selectedAction.status === "buffering" && remainingSec <= 0;
+  const draftBusy = selectedSubmittingSend || selectedSubmittingReject ||
+    selectedPolishingPreset !== null || refreshingWorkActionId === selectedAction.id ||
+    checkingStatus || bufferExpired;
+  const awaitingCancellation = selectedAction.status === "buffering" &&
+    (cancellingBuffer || selectedEditor.text !== selectedAction.selectedDraft);
+  const binding = selectedContact ? contactBindingKind(selectedContact, contacts) : null;
+  const unresolvedRecipient = selectedContact && ambiguousRecipient(selectedContact, contacts);
+  const sendHold =
+    !selectedContact || !selectedChannel ? "联系人或通道信息未加载，请同步服务端状态" :
+    binding === "history" ? "历史记录仅可参考，请在联系人页绑定当前企微会话" :
+    unresolvedRecipient ? "重名联系人尚未区分，请先在联系人页分别填写并保存区分备注" :
+    channelSendHold(selectedChannel) ??
+    (binding === "bound" && !formattedReply.disclosureApplied && formattedReply.text
+      ? "企微本机回复需要在设置中启用全部回复的助手代回标识" : null);
+  const canUseDraft = !draftBusy && !awaitingCancellation && formattedReply.text.length > 0 &&
+    (selectedAction.riskLevel !== "L3" || confirmed);
+  const canSend = selectedIsEditable && canUseDraft && !sendHold;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-white">
@@ -886,8 +953,6 @@ export function WorkbenchView({
           {/* L1 Auto-Buffer Countdown Strip */}
           {selectedAction.status === "buffering" &&
             (() => {
-              const { remainingSec, progressPct } =
-                computeBufferRemaining(selectedAction);
               const countdownExpired = remainingSec <= 0;
               return (
                 <div className="space-y-2 rounded-xl border border-emerald-200/80 bg-emerald-50/50 px-4 py-3">
@@ -900,14 +965,16 @@ export function WorkbenchView({
                       )}
                       <span>
                         {countdownExpired
-                          ? "正在发送..."
-                          : `${remainingSec.toFixed(0)} 秒后将自动发送，开始修改即自动撤回`}
+                          ? "倒计时已结束，正在核对发送状态…"
+                          : awaitingCancellation
+                            ? "撤回尚未确认，原草稿仍可能发出"
+                            : `${Math.ceil(remainingSec)} 秒后将自动发送，开始修改会请求撤回`}
                       </span>
                     </div>
                     <button
                       type="button"
                       disabled={
-                        cancellingBufferId === selectedAction.id ||
+                        cancellingBuffer || draftBusy ||
                         countdownExpired
                       }
                       onClick={() =>
@@ -919,7 +986,7 @@ export function WorkbenchView({
                       className="inline-flex items-center gap-1.5 rounded-lg border border-black/[0.08] bg-white px-2.5 py-1 text-[12px] font-medium text-neutral-700 transition-colors hover:text-neutral-950 disabled:opacity-40"
                     >
                       <Square className="h-2.5 w-2.5 fill-current" />
-                      <span>撤回</span>
+                      <span>{cancellingBuffer ? "正在撤回" : "撤回"}</span>
                     </button>
                   </div>
                   <div className="h-[2px] w-full overflow-hidden rounded-full bg-emerald-200/70">
@@ -1024,8 +1091,10 @@ export function WorkbenchView({
                 (selectedContact.allowedProjectIds?.length ?? 0) > 0 && (
                   <button
                     type="button"
-                    disabled={refreshingWorkActionId === selectedAction.id}
+                    disabled={draftBusy || awaitingCancellation}
                     onClick={async () => {
+                      if (!await ensureBufferCancelled(selectedAction, "已撤回自动发送，转为人工编辑")) return;
+                      setConfirmedApproval(null);
                       setRefreshingWorkActionId(selectedAction.id);
                       try {
                         const res = await refreshWorkForAction(selectedAction.id);
@@ -1251,15 +1320,33 @@ export function WorkbenchView({
                 >
                   {selectedAction.status === "failed" ? (
                     <AlertOctagon className="h-3.5 w-3.5 text-rose-600" strokeWidth={1.75} />
+                  ) : selectedAction.status === "sending" ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-600" />
                   ) : (
                     <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" strokeWidth={1.75} />
                   )}
-                  {ACTION_STATUS_META[selectedAction.status].label}
+                  {actionOutcomeLabel(selectedAction)}
                 </span>
                 <span className="font-mono tabular-nums">
                   {formatTime(selectedAction.updatedAt)}
                 </span>
               </div>
+              {needsSendVerification(selectedAction) && (
+                <p role="alert" className="mt-2 text-[13px] font-medium text-rose-700">
+                  请先打开原会话核对发送结果，避免重复回复。助手不会自动重试。
+                </p>
+              )}
+              {selectedAction.status === "failed" && !needsSendVerification(selectedAction) && (
+                <p role="alert" className="mt-2 break-words text-[13px] text-rose-700">
+                  {selectedAction.uncertaintyReason || "未收到成功回执，请检查通道并核对原会话。"}
+                </p>
+              )}
+              {selectedAction.status === "failed" && selectedEditor.text && (
+                <details className="mt-2 text-[12.5px]">
+                  <summary className="cursor-pointer">查看草稿（仅供核对）</summary>
+                  <p className="mt-1 select-text whitespace-pre-wrap break-words">{selectedEditor.text}</p>
+                </details>
+              )}
               {selectedAction.finalSentText && (
                 <p className="mt-2 whitespace-pre-wrap text-[13.5px] leading-relaxed text-neutral-800">
                   {selectedAction.finalSentText}
@@ -1276,20 +1363,49 @@ export function WorkbenchView({
       {selectedIsEditable && (
         <div className="shrink-0 bg-white px-6 pb-5 pt-2">
           <div className="mx-auto max-w-[740px] space-y-2.5">
+            {checkingStatus ? (
+              <div role="alert" className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900">
+                <span>尚未确认发送结果，请先核对原会话。查询状态不会重复发送。</span>
+                <button type="button" className="shrink-0 font-medium underline" onClick={() => void refreshSubmissionStatus(selectedAction.id)}>
+                  查询发送状态
+                </button>
+              </div>
+            ) : sendHold ? (
+              <div role="status" className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900">
+                <span>{sendHold}，暂时无法直接发送。</span>
+                {(binding === "history" || unresolvedRecipient) && onGoToContacts && (
+                  <button type="button" className="shrink-0 font-medium underline" onClick={onGoToContacts}>查看联系人</button>
+                )}
+                {selectedAction.status === "pending" && !unresolvedRecipient && binding !== "history" && (
+                  <button
+                    type="button"
+                    className="inline-flex shrink-0 items-center gap-1 font-medium disabled:opacity-50"
+                    disabled={!canUseDraft}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(formattedReply.text);
+                        onNotify("草稿已复制，尚未发送。请在原会话核对后手动发送。", "info");
+                      } catch {
+                        onNotify("无法写入剪贴板，请在编辑框中手动复制。", "error");
+                      }
+                    }}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    复制草稿
+                  </button>
+                )}
+              </div>
+            ) : null}
             {selectedAction.riskLevel === "L3" && (
               <label className="flex cursor-pointer items-center gap-2 rounded-xl bg-rose-50/80 px-3.5 py-2 text-[12.5px] text-rose-800 ring-1 ring-rose-200/80">
                 <input
                   type="checkbox"
-                  checked={Boolean(l3ConfirmedMap[selectedAction.id])}
-                  onChange={(e) =>
-                    setL3ConfirmedMap((prev) => ({
-                      ...prev,
-                      [selectedAction.id]: e.target.checked,
-                    }))
-                  }
+                  disabled={draftBusy || awaitingCancellation}
+                  checked={confirmed}
+                  onChange={(e) => setConfirmedApproval(e.currentTarget.checked ? confirmationKey : null)}
                   className="h-3.5 w-3.5 rounded border-rose-300 accent-rose-600"
                 />
-                <span>我已核实此条高危消息，确认由本人放行发送</span>
+                <span>我已核对收件人、风险提示和当前回复内容</span>
               </label>
             )}
 
@@ -1308,6 +1424,7 @@ export function WorkbenchView({
                           <button
                             key={idx}
                             type="button"
+                            disabled={draftBusy || cancellingBuffer}
                             onClick={() =>
                               handleSelectCandidate(selectedAction, cand, idx)
                             }
@@ -1335,6 +1452,7 @@ export function WorkbenchView({
                     {selectedEditor.undoStack.length > 0 && (
                       <button
                         type="button"
+                        disabled={draftBusy || cancellingBuffer}
                         onClick={() => handleUndoDraft(selectedAction)}
                         className="inline-flex items-center gap-1 text-neutral-500 transition-colors hover:text-neutral-900"
                       >
@@ -1349,17 +1467,19 @@ export function WorkbenchView({
               {/* Borderless Spacious Textarea */}
               <textarea
                 rows={3}
+                aria-label="回复草稿"
+                readOnly={draftBusy}
                 value={selectedEditor.text}
                 onChange={(e) =>
                   handleTextChange(selectedAction, e.target.value)
                 }
                 onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canSend) {
+                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing && !e.repeat && canSend) {
                     e.preventDefault();
                     void handleApprove(selectedAction);
                   }
                 }}
-                placeholder="修改回复内容，或直接按 ⌘↵ 发送..."
+                placeholder="请填写并核对回复内容"
                 className="block w-full resize-none bg-transparent px-4 py-3 text-[14px] leading-[1.6] text-neutral-900 placeholder:text-neutral-400 focus:outline-none"
               />
 
@@ -1372,7 +1492,7 @@ export function WorkbenchView({
                       <button
                         key={btn.preset}
                         type="button"
-                        disabled={selectedPolishingPreset !== null}
+                        disabled={draftBusy || awaitingCancellation}
                         onClick={() =>
                           void handlePolish(selectedAction, btn.preset)
                         }
@@ -1389,6 +1509,12 @@ export function WorkbenchView({
                   <div className="ml-1 flex min-w-[140px] flex-1 items-center gap-1 rounded-full px-2 py-0.5 focus-within:bg-[#f7f7f6]">
                     <input
                       type="text"
+                      disabled={draftBusy}
+                      onFocus={() => {
+                        if (selectedAction.status === "buffering") {
+                          void ensureBufferCancelled(selectedAction, "已撤回自动发送，转为人工编辑");
+                        }
+                      }}
                       value={selectedCustomInstruction}
                       onChange={(e) =>
                         setCustomInstructionByActionId((prev) => ({
@@ -1397,7 +1523,7 @@ export function WorkbenchView({
                         }))
                       }
                       onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
+                        if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !e.repeat && !awaitingCancellation) {
                           e.preventDefault();
                           void handlePolish(
                             selectedAction,
@@ -1412,7 +1538,7 @@ export function WorkbenchView({
                     {selectedCustomInstruction.trim() && (
                       <button
                         type="button"
-                        disabled={selectedPolishingPreset !== null}
+                        disabled={draftBusy || awaitingCancellation}
                         onClick={() =>
                           void handlePolish(
                             selectedAction,
@@ -1437,7 +1563,7 @@ export function WorkbenchView({
                   <button
                     type="button"
                     disabled={
-                      selectedSubmittingReject || selectedSubmittingSend
+                      draftBusy || cancellingBuffer
                     }
                     onClick={() => void handleReject(selectedAction)}
                     className="rounded-full px-3 py-1.5 text-[12.5px] text-neutral-500 transition-colors hover:bg-neutral-100 hover:text-neutral-900 disabled:opacity-40"
@@ -1463,7 +1589,7 @@ export function WorkbenchView({
                       <ArrowUp className="h-3.5 w-3.5" strokeWidth={2.2} />
                     )}
                     <span>
-                      {selectedAction.riskLevel === "L3" ? "核验发送" : "发送"}
+                      {isSimulation ? "模拟发送" : selectedAction.riskLevel === "L3" ? "核验发送" : "发送"}
                     </span>
                   </button>
                 </div>

@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>EchoRelay · 企微消息捕捉与发送复核</title>
+<style>
+:root{color-scheme:light;--ink:#122f32;--text:#375256;--soft:#586e72;--teal:#076751;--rule:#d7e3df;--mint:#e8f5ed;--red:#973d27;--sand:#fff2e9;--brick:#592b22;--paper:#f5f7f4;--card:#fff;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.68 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft Yahei",sans-serif;letter-spacing:.008em}
+button{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible,summary:focus-visible{outline:3px solid #c7821e;outline-offset:4px}
+button{appearance:none}
+h1,h2,h3,p,ol,ul,dl,dd{margin:0}
+button,div,section,article,header,main,aside{min-width:0}
+h1,h2,h3{line-height:1.34;letter-spacing:-.035em}
+p,li,dd{color:var(--text);overflow-wrap:anywhere}
+.wrap{width:min(1200px,calc(100% - 76px));margin:auto}
+.brand{display:flex;align-items:center;gap:10px;font-size:18px;font-weight:730;letter-spacing:-.025em}
+.brand svg{width:31px;height:31px}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:26px 0;border-bottom:1px solid var(--rule)}
+.nav .trail{color:var(--soft);font-size:13px;font-weight:450;letter-spacing:normal;margin-left:12px;padding-left:20px;border-left:1px solid #cbd8d5}
+.tag{font-size:12px;font-weight:590;display:inline-flex;align-items:center;gap:7px;border-radius:18px;padding:5px 12px;color:var(--red);background:#f7e8dd;white-space:nowrap}
+.tag:before{content:"";display:block;width:7px;height:7px;background:currentColor;border-radius:50%}
+.eyebrow,.num{font:600 12px/1.45 var(--mono);letter-spacing:.09em;color:var(--teal)}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:36px;align-items:center;padding:46px 0 38px}
+h1{font-size:clamp(33px,3.25vw,49px);margin:10px 0 15px;line-height:1.23}
+.intro{max-width:745px;font-size:16px}
+.hero aside{border-left:1px solid #cddbd5;padding-left:31px}
+.hero aside .big{font:570 46px/1.16 var(--mono);letter-spacing:-.09em;color:var(--teal);display:inline-block;margin-right:9px}
+.hero aside .unit{font-size:17px;font-weight:650}
+.hero aside p{font-size:13px;color:var(--soft);margin:5px 0}
+.flow{padding:22px 25px;border-radius:18px;background:#123c3b;display:flex;gap:13px;align-items:center;margin-bottom:20px}
+.flow b{font-size:15px;color:#fff;display:block;font-weight:600}
+.flow span{color:#c7dfd8;font-size:12px;line-height:1.5;display:block;margin-top:3px}
+.flow .node{flex:1}
+.flow .node:last-child{padding:10px 14px;border:1px dashed #e1bc8f;border-radius:10px;flex:.95}
+.flow .node:last-child b,.flow .node:last-child span{color:#ffe1b3}
+.arrow{height:1px;min-width:22px;position:relative;background:#82b9ab;flex:.19;margin-right:3px}
+.arrow:after{content:"";position:absolute;right:-1px;top:-3px;width:6px;height:6px;border:solid #82b9ab;border-width:1px 1px 0 0;transform:rotate(45deg)}
+.arrow.dashed{background:none;border-bottom:1px dashed #e1bc8f}
+.arrow.dashed:after{border-color:#e1bc8f}
+.cards{display:grid;grid-template-columns:.95fr 1.05fr;gap:20px;align-items:stretch}
+.card{border:1px solid var(--rule);padding:27px 29px;border-radius:19px;background:var(--card);box-shadow:0 2px 3px #162d2603}
+.sec{display:flex;align-items:center;gap:10px;margin-bottom:13px}
+.sec .num{display:inline-block;background:var(--mint);padding:4px 7px;border-radius:6px;letter-spacing:.01em}
+.sec h2{font-size:21px}
+.lead{font-size:14.5px}
+.pair{display:flex;gap:9px;align-items:center;justify-content:space-between}
+.pair small{color:var(--soft);font-size:12px}
+.estimate{list-style:none;padding:0;margin-top:17px}
+.estimate li{border-top:1px solid #e2ebe7;padding:10px 0;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:baseline}
+.estimate strong{font-family:var(--mono);font-size:16px;color:var(--teal);white-space:nowrap}
+.estimate b{font-size:14.5px;color:var(--ink);font-weight:620}
+.estimate span{display:block;font-size:13px;line-height:1.5;color:var(--soft)}
+.note{font-size:13px;color:var(--soft)}
+.btm{border-top:1px solid var(--rule);padding-top:14px;margin-top:7px}
+.controls{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:18px 0 15px}
+.controls button{border-radius:8px;border:1px solid #d8e3dd;background:#fff;font-size:13px;font-weight:550;padding:8px 5px;line-height:1.4}
+.controls button:hover{background:#eff6f3}
+.controls button[aria-pressed=true]{border-color:#0a6551;background:#0a6551;color:#fff}
+.compare{background:#f6f8f6;border-radius:11px;padding:15px 16px}
+.compare h3{font-size:16px;letter-spacing:0}
+.compare .hint{font-size:12px;color:#526e6b;margin-top:3px}
+.rounds{display:grid;grid-template-columns:60px repeat(4,1fr);gap:6px 8px;text-align:center;align-items:center;margin:11px 0 12px}
+.rounds .key{font-size:13px;font-weight:550;color:#4f6567;text-align:left}
+.rounds .roundLabel{font-size:12px;color:var(--soft)}
+.rounds .val{font:550 19px/1 var(--mono);color:#465961;background:#e8eeeb;border-radius:6px;padding:9px 0}
+.rounds .after{color:#075345;background:#d5eddf;font-weight:660}
+.rounds .val.bad{color:var(--red);background:#f5ded3}
+#explanation{font-size:14px;min-height:3.36em}
+.compare + p{margin-top:11px}
+.risk{background:var(--sand);border-color:#efccba}
+.risk .num{background:#f7dccc;color:var(--red)}
+.risk h2,.risk b{color:var(--brick)}
+.risk p{color:#724637}
+.risk-block,.step{display:flex;gap:13px;padding:14px 0}
+.risk-block+.risk-block{border-top:1px solid #f1d9cc}
+.risk-block .mark{flex-shrink:0;border-radius:50%;border:1.5px solid #b25f44;width:18px;height:18px;font:670 13px/16px var(--mono);text-align:center;color:#9f492f;margin-top:4px}
+.risk-block p,.step p{font-size:14px;margin-top:4px;line-height:1.63}
+.risk b,.step b{font-size:15px}
+.risk .live{border:1px dashed #bf775c;padding:12px 14px;margin-top:9px;border-radius:10px;font-size:13px;line-height:1.65;color:#753a27}
+.steps{padding-left:0;list-style:none;counter-reset:item}
+.step{counter-increment:item}
+.step:before{content:counter(item);font:580 14px/24px var(--mono);color:var(--teal);width:24px;height:24px;border-radius:50%;background:var(--mint);flex-shrink:0;text-align:center}
+.step+.step{border-top:1px solid #e1ece6}
+.stamp{display:flex;align-items:center;gap:18px;padding:22px 25px;margin-top:20px;background:#fff;border:1px solid var(--rule);border-radius:17px}
+.stat{flex:1}
+.stat+.stat{border-left:1px solid var(--rule);padding-left:24px}
+.stat strong{font:570 24px/1.3 var(--mono);letter-spacing:-.06em}
+.stat span{font-size:13px;line-height:1.6;color:var(--soft);display:block;margin-top:2px}
+details{border-bottom:1px solid var(--rule);padding:18px 0}
+summary{font-weight:580;cursor:pointer;color:#204845}
+table{border-collapse:collapse;width:100%;margin-top:14px;font-size:14px}
+td,th{padding:9px 10px;border-top:1px solid var(--rule);text-align:left;vertical-align:top}
+th{font-size:13px;color:var(--soft);font-weight:580}
+td:nth-child(2),td:nth-child(3){font-family:var(--mono);letter-spacing:.01em;white-space:nowrap}
+td:last-child{color:var(--text)}
+.meta{display:flex;gap:15px;justify-content:space-between;flex-wrap:wrap;margin:22px 0 40px;font-size:12px;color:var(--soft)}
+.meta span{overflow-wrap:anywhere}
+@media (max-width:1030px){.wrap{width:calc(100% - 44px)}.hero{grid-template-columns:minmax(0,1fr) 235px;gap:20px}.hero aside{padding-left:22px}.cards{gap:14px;grid-template-columns:1fr 1fr}.card{padding:22px}.controls{grid-template-columns:repeat(2,1fr)}.flow{gap:10px;padding:19px}.flow b{font-size:14px}.arrow{min-width:12px}.sec h2{font-size:19px}.stamp{gap:12px;padding:16px}.stat+.stat{padding-left:15px}}
+@media (max-width:800px){.cards{grid-template-columns:1fr}.hero{grid-template-columns:1fr;padding:29px 0 24px}.hero aside{border:0;border-top:1px solid var(--rule);padding:17px 0 0;display:grid;grid-template-columns:max-content 1fr;column-gap:19px;align-items:center}.hero aside .big {font-size:36px}.hero aside p{margin:0;line-height:1.5}.hero aside p:first-child{grid-column:1/-1;margin-bottom:5px}.hero aside div{display:flex;align-items:baseline}.flow{display:grid;grid-template-columns:1fr;gap:5px;padding:21px 24px}.flow .node{display:flex;gap:14px;align-items:baseline}.flow .node b{flex:0 0 114px}.flow .arrow{height:13px;width:1px;min-width:0;margin:0 0 1px 8px}.arrow:after{transform:rotate(135deg);right:-3px;top:auto;bottom:1px}.arrow.dashed{border-bottom:0;border-left:1px dashed #e1bc8f}.flow .node:last-child{padding:6px 8px;margin-left:-9px}.controls{grid-template-columns:repeat(4,1fr)}.stamp{display:grid;grid-template-columns:1fr 1fr;gap:20px}.stat:nth-child(3){border-left:0;padding:0}.nav .trail{display:none}table{font-size:13px}th,td{padding:8px 4px}}
+@media(max-width:520px){.wrap{width:calc(100% - 28px)}.nav{padding:18px 0}.brand{font-size:16px;gap:7px}.brand svg{width:26px}.tag{font-size:11px;padding:5px 10px}h1{font-size:clamp(25px,6.4vw,32px)}.intro{font-size:15px}.hero{gap:18px;padding-top:25px}.hero aside{grid-template-columns:1fr;row-gap:4px}.hero aside .big{font-size:35px}.flow{padding:18px}.flow .node{gap:7px}.flow .node b{flex-basis:99px}.flow span{font-size:12px}.card{padding:19px 17px}.sec{gap:8px}.sec h2{font-size:18px}.lead{font-size:14px}.controls{grid-template-columns:repeat(2,1fr)}.compare{padding:12px}.compare .pair{align-items:flex-start;flex-wrap:wrap;gap:3px}.rounds{column-gap:5px;grid-template-columns:48px repeat(4,1fr)}.rounds .roundLabel{font-size:11px}.rounds .key{font-size:12px}.estimate b{font-size:14px}.estimate strong{font-size:14px}.stamp{gap:15px;padding:18px}.stat strong{font-size:20px}.stat span{font-size:12px}
+table,tbody,tr,td{display:block}thead{display:none}td{border:0;padding:2px 0}tr{border-top:1px solid var(--rule);padding:12px 0}td:first-child{font-weight:bold}td:nth-child(2):before{content:"旧版　" }td:nth-child(3):before{content:"本版　";color:#14674f}td:nth-child(3){color:#14674f}td:last-child{margin-top:4px}.meta{font-size:11px}}
+@media print{body{background:#fff;font-size:11pt;-webkit-print-color-adjust:exact;print-color-adjust:exact}.wrap{width:100%}.nav{padding:8px 0}.hero{padding:15px 0}.flow,.stamp,.card,.risk-block,.step,tr{break-inside:avoid}.cards{display:block}.card{margin:12px 0;box-shadow:none}.controls{display:none}details{display:block}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="nav">
+<div class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="10" fill="#0c6755"/><path d="M8 10h10a5 5 0 0 1 5 5v3m1-8-1 8-6-4M24 22H14a5 5 0 0 1-5-5v-3m-1 8 1-8 6 4" fill="none" stroke="#fafdfc" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>EchoRelay<span class="trail">企业微信 · macOS 本机桥</span></div>
+<span class="tag">离线通过 · 实机待验</span>
+</header>
+<main>
+<div class="hero">
+<div><div class="eyebrow">PHASE 7　/　企微消息捕捉与发送复核</div>
+<h1>旧记录保留，新会话从草稿开始</h1>
+<p class="intro">保留 macOS 辅助功能控件树（AX）。第一次收到新会话的来信时，只生成草稿。你核对联系人，勾选白名单并重新开启自动托管后，助手才有资格回复低风险消息。</p>
+</div>
+<aside><p>首期工作量估算 · 难度中高</p><div><span class="big">19–30</span><span class="unit">人日</span></div><p>适配一个 Mac 客户端版本，含受控实机验收预留。实际工时未测。</p></aside>
+</div>
+<section aria-label="消息处理路径" class="flow">
+<div class="node"><b>发现变化</b><span>侧栏扫描 · 当前会话复查</span></div><i class="arrow"></i>
+<div class="node"><b>复核归属</b><span>选中行、标题与消息末尾</span></div><i class="arrow"></i>
+<div class="node"><b>先拟草稿</b><span>人工确认或已授权的低风险回复</span></div><i class="arrow"></i>
+<div class="node"><b>单次发送复核</b><span>离线模拟本人气泡回显</span></div><i class="arrow dashed"></i>
+<div class="node"><b>真实企微 · 待证</b><span>本机回显与对端收到分别核对</span></div>
+</section>
+<div class="cards">
+<section class="card">
+<div class="sec"><span class="num">01</span><h2>原理与投入</h2></div>
+<p class="lead">借鉴持续观察和人工接手的思路。直接读取可见控件，用户操作时让出界面。姓名、部门和画面都无法独立证明对方的账号身份。</p>
+<ul class="estimate"><li><div><b>Mac 原生控件</b><span>复核归属、避让用户、检查回显与实机适配</span></div><strong>7–11 人日</strong></li><li><div><b>本机消息桥</b><span>持久补读、断线重投、阻止重复尝试</span></div><strong>5.5–9 人日</strong></li><li><div><b>服务端、协议和界面</b><span>授权隔离、审批绑定、待核对提示</span></div><strong>5–7 人日</strong></li><li><div><b>端到端集成</b><span>故障回放、升级和桌面构建</span></div><strong>1.5–3 人日</strong></li></ul>
+<p class="note btm">首期不引入录屏、截图识字、语音或常驻事件监听。对已能读到的文字，优先修复漏读和错配。</p>
+</section>
+<section class="card">
+<div class="sec"><span class="num">02</span><h2>构造与回放</h2></div>
+<p class="lead">侧栏变化先进入本地待查队列。读取完成后，消息和投递记录一起写入数据库。服务端确认接收后才清除对应待投记录。</p>
+<div class="controls" id="choices" role="group" aria-label="选择合成场景"><button type="button" data-name="burst" aria-pressed="true">突发来信</button><button type="button" data-name="wrongHeader" aria-pressed="false">标题错位</button><button type="button" data-name="blankHeader" aria-pressed="false">标题为空</button><button type="button" data-name="readError" aria-pressed="false">读取失败</button><button type="button" data-name="samePreview" aria-pressed="false">连续同文</button><button type="button" data-name="scroll" aria-pressed="false">滚动历史</button><button type="button" data-name="namesake" aria-pressed="false">同名冲突</button><button type="button" data-name="normal" aria-pressed="false">普通来信</button></div>
+<div class="compare" aria-live="polite" aria-atomic="true">
+<div class="pair"><h3 id="scenario">六个会话同时变化</h3><small>各轮新增来信数</small></div>
+<div id="rounds" class="rounds"><span></span><span class="roundLabel">基线</span><span class="roundLabel">第 1 轮</span><span class="roundLabel">第 2 轮</span><span class="roundLabel">第 3 轮</span><span class="key">旧版</span><span class="val before">0</span><span class="val before">5</span><span class="val before">0</span><span class="val before">0</span><span class="key">本版</span><span class="val after">0</span><span class="val after">5</span><span class="val after">1</span><span class="val after">0</span></div><p id="explanation">每轮最多核对五个会话。旧版丢了第六个，新版把它留在队列中，下一轮补读。</p></div>
+<p class="note">每列代表一次合成扫描。建基线时不推送历史消息。阻断时为零，需结合场景解释。</p>
+</section>
+<section class="card risk">
+<div class="sec"><span class="num">03</span><h2>问题与风险</h2></div>
+<div class="risk-block"><span class="mark">!</span><div><b>没有稳定账号 ID</b><p>同名多行会暂停。应用重启、部门变化、会话移出列表后重现或消息断档都可能要求重新授权。同进程切换账号仍有识别盲区。</p></div></div>
+<div class="risk-block"><span class="mark">!</span><div><b>能补读的范围有限</b><p>不主动滚动找回不可见历史。切换读取仍可能改变未读状态。输入法、焦点和界面刷新时序需要实机确认。</p></div></div>
+<div class="risk-block"><span class="mark">!</span><div><b>结果不明时宁可暂停</b><p>回执丢失或发送中断时，同一来信不能再批或重发。需打开企微核对。此版本尚无人工核销入口。</p></div></div>
+<div class="live"><strong>实机未测</strong>　漏读率、发现延迟、同名识别、草稿保护、真实点击与对端送达。没有替换现用应用，也没有操作真实白名单。</div>
+</section>
+<section class="card">
+<div class="sec"><span class="num">04</span><h2>后续验收与改进</h2></div>
+<p class="lead">建议先验收草稿模式。正式自动发送保留独立的实机放行条件。</p>
+<ol class="steps">
+<li class="step"><div><b>验证识别与让出控制权</b><p>仅在获准的测试账号上，逐条比较记录。覆盖重名、换号、重复短句、输入法组合和人工切走。错归属、抢焦点或改写草稿时停用相关操作。</p></div></li>
+<li class="step"><div><b>核对本机回显与收件方记录</b><p>需要另行指定测试对象和文字。只允许一次触发，断线和重启后不重复。核对相同文本的旧气泡，避免把旧记录当成新回执。</p></div></li>
+<li class="step"><div><b>用缺测原因决定下一步</b><p>若瓶颈是发现延迟，再评估事件通知。若确有控件缺字，再单独评估局部识别的权限、隐私和收益。屏幕采集保持关闭。</p></div></li>
+</ol>
+</section>
+</div>
+<section class="stamp" aria-label="离线证据">
+<div class="stat"><strong>204 / 204</strong><span>全仓测试通过 · 0 跳过</span></div>
+<div class="stat"><strong>7 / 7</strong><span>安全测试 · 已含在全仓内</span></div>
+<div class="stat"><strong>7 / 7</strong><span>策略回放 · 高风险已拦截</span></div>
+<div class="stat"><strong>4 项</strong><span>隔离浏览器场景通过</span></div>
+</section>
+<details id="all">
+<summary>查看全部 8 组合成回放和验证边界</summary>
+<table><thead><tr><th>场景</th><th>旧版各轮</th><th>本版各轮</th><th>发生了什么</th></tr></thead>
+<tbody><tr><td>突发来信</td><td>0 · 5 · 0 · 0</td><td>0 · 5 · 1 · 0</td><td>每轮最多核对五个会话。旧版丢了第六个，新版把它留在队列中，下一轮补读。</td></tr><tr><td>标题错位</td><td>0 · 1 · 0</td><td>0 · 0 · 1</td><td>旧版把乙的旧内容记到甲名下。新版暂停，等选中行、标题和末尾一致后再收甲的新消息。</td></tr><tr><td>标题为空</td><td>0 · 1 · 0</td><td>0 · 0 · 1</td><td>新版保留待查任务，标题恢复后再接收。空标题不能证明来信归属。</td></tr><tr><td>读取失败</td><td>0 · 0 · 0 · 0</td><td>0 · 0 · 1 · 0</td><td>旧版提前更新了快照。新版保留任务，消息列表恢复后只交接一次。</td></tr><tr><td>连续同文</td><td>0 · 0</td><td>0 · 1</td><td>预览与未读数没变，消息列表确实多了一个气泡。新版只处理新增的那一句。</td></tr><tr><td>滚动历史</td><td>0 · 1 · 0</td><td>0 · 0 · 0</td><td>旧版将零未读历史当作一条来信。新版只建立基线，不自动生成待办。</td></tr><tr><td>同名冲突</td><td>0 · 2 · 0</td><td>0 · 0 · 0</td><td>旧版将两个部门的来信归到同一个姓名。新版暂停这两个会话，不能据此推断没有新消息。</td></tr><tr><td>普通来信</td><td>0 · 1 · 0</td><td>0 · 1 · 0</td><td>两版均只在出现来信的那一轮接收一次，后续没有重复待办。</td></tr></tbody></table>
+<p class="note btm">独立策略评测共 16 例。在 0.75 门槛下有 1 例误入自动回复，在评测建议值 0.9 下有 0 例。样本量有限，未改实际阈值。控件树回放、策略评测和对端送达分别验收。</p>
+<p class="note" style="margin-top:9px">macOS 26.6.2 · Swift 6.3.3 · Node v24.20.0。原生保护逻辑使用合成控件，浏览器连接临时服务和内存数据库。已核对静态网页和桌面伴随程序的构建产物，未签名安装。</p>
+</details>
+</main>
+<footer class="meta"><span>EchoRelay　/　macOS 本机桥　·　基线 8e51e66</span><span>2026-12-29 UTC　·　本地离线验证　·　待机主验收</span></footer>
+</div>
+<script type="application/json" id="observations">{"burst": {"label": "突发来信", "title": "六个会话同时变化", "why": "每轮最多核对五个会话。旧版丢了第六个，新版把它留在队列中，下一轮补读。", "flag": [2], "before": [0, 5, 0, 0], "after": [0, 5, 1, 0]}, "wrongHeader": {"label": "标题错位", "title": "侧栏是甲，正文仍是乙", "why": "旧版把乙的旧内容记到甲名下。新版暂停，等选中行、标题和末尾一致后再收甲的新消息。", "flag": [1], "before": [0, 1, 0], "after": [0, 0, 1]}, "blankHeader": {"label": "标题为空", "title": "无法读到当前会话标题", "why": "新版保留待查任务，标题恢复后再接收。空标题不能证明来信归属。", "flag": [1], "before": [0, 1, 0], "after": [0, 0, 1]}, "readError": {"label": "读取失败", "title": "消息列表暂时不可用", "why": "旧版提前更新了快照。新版保留任务，消息列表恢复后只交接一次。", "flag": [2], "before": [0, 0, 0, 0], "after": [0, 0, 1, 0]}, "samePreview": {"label": "连续同文", "title": "当前会话又收到一次相同的短句", "why": "预览与未读数没变，消息列表确实多了一个气泡。新版只处理新增的那一句。", "flag": [1], "before": [0, 0], "after": [0, 1]}, "scroll": {"label": "滚动历史", "title": "侧栏滚动后出现旧会话", "why": "旧版将零未读历史当作一条来信。新版只建立基线，不自动生成待办。", "flag": [1], "before": [0, 1, 0], "after": [0, 0, 0]}, "namesake": {"label": "同名冲突", "title": "两个同名联系人同时出现", "why": "旧版将两个部门的来信归到同一个姓名。新版暂停这两个会话，不能据此推断没有新消息。", "flag": [1], "before": [0, 2, 0], "after": [0, 0, 0]}, "normal": {"label": "普通来信", "title": "一次普通文字来信", "why": "两版均只在出现来信的那一轮接收一次，后续没有重复待办。", "flag": [], "before": [0, 1, 0], "after": [0, 1, 0]}}</script>
+<script>
+const cases = JSON.parse(document.getElementById("observations").textContent);
+const options = Array.from(document.querySelectorAll("#choices button"));
+function render(button){
+  const item=cases[button.dataset.name];
+  options.forEach(el=>el.setAttribute("aria-pressed",String(el===button)));
+  document.getElementById("scenario").textContent=item.title;
+  document.getElementById("explanation").textContent=item.why;
+  const rounds=document.getElementById("rounds");
+  rounds.replaceChildren();
+  rounds.style.gridTemplateColumns="48px repeat("+item.before.length+",minmax(0,1fr))";
+  function add(text,cls){const cell=document.createElement("span");cell.className=cls;cell.textContent=text;rounds.appendChild(cell)}
+  add("","key");
+  item.before.forEach((n,index)=>add(index===0?"基线":"第 "+index+" 轮","roundLabel"));
+  add("旧版","key");
+  item.before.forEach((n,i)=>add(n,"val"+(item.flag.includes(i)?" bad":"")));
+  add("本版","key");
+  item.after.forEach(n=>add(n,"val after"));
+}
+options.forEach(button=>button.addEventListener("click",()=>render(button)));
+render(options[0]);
+window.addEventListener("beforeprint",()=>{document.getElementById("all").open=true});
+</script>
+</body>
+</html>

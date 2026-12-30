@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -750,13 +750,17 @@ describe("Phase 6 Codex Security & Concurrency Regressions (P0-01..08, P1-01..14
     // Same-directory symlink targeting forbidden .env!
     symlinkSync(join(repoDir, ".env"), join(repoDir, "STATUS.md"));
 
-    const docRes = collectAllowlistedStatusDocs(repoDir);
-    assert.equal(docRes.samples.length, 0);
+    // Production passes the canonical workspace root. A temporary path may
+    // itself have an alias on macOS, masking the valid README in this fixture.
+    const docRes = collectAllowlistedStatusDocs(realpathSync(repoDir));
+    assert.deepEqual(docRes.samples.map((sample) => sample.filename), ["README.md"]);
+    assert.equal(docRes.samples[0]?.excerpt, "# Demo Project");
+    assert.ok(!JSON.stringify(docRes.samples).includes("neverread"));
     assert.equal(docRes.hadSecurityReject, true);
 
     // Symlinked workspace root rejected at registration
     const symRoot = join(tmpdir(), `echorelay-symroot-${Date.now()}`);
-    symlinkSync(repoDir, symRoot);
+    symlinkSync(repoDir, symRoot, "dir");
 
     // Directory with a `.git` file pointer (instead of real `.git` dir) rejected
     const fakeGitDir = mkdtempSync(join(tmpdir(), "echorelay-fakegit-"));

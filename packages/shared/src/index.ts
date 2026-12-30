@@ -90,6 +90,7 @@ export const PolicyHitCodeSchema = z.enum([
   "PROMPT_INJECTION_DETECTED",
   "UNSUPPORTED_MEDIA_TYPE",
   "AMBIGUOUS_TARGET",
+  "SEND_OUTCOME_UNKNOWN",
   "NEGATIVE_EMOTION_RISK",
   "WORKSPACE_LEAK_RISK",
   "GLOBAL_KILL_SWITCH",
@@ -254,6 +255,11 @@ export const ContactSchema = z.object({
 });
 export type Contact = z.infer<typeof ContactSchema>;
 
+/** A local, replaceable AX binding. It is never a verified account identifier. */
+export function isWeComAxBinding(channelId: string, externalId: string): boolean {
+  return channelId === "wecom-local" && externalId.startsWith("ax2_");
+}
+
 export const MessageSchema = z.object({
   id: z.string(),
   channelId: z.string(),
@@ -275,6 +281,7 @@ export const PendingActionSchema = z.object({
   channelId: z.string(),
   contactId: z.string(),
   triggerBatchId: z.string(),
+  triggerExternalMsgId: z.string().min(1).nullish(),
   triggerSummary: z.string(),
   executionPath: ExecutionPathSchema,
   toolTrace: z.array(ToolTraceEntrySchema),
@@ -769,6 +776,62 @@ export const PolishRequestSchema = z.object({
 });
 export type PolishRequest = z.infer<typeof PolishRequestSchema>;
 
+export const QuickDraftRequestSchema = z.object({
+  incomingText: z.string().trim().min(1).max(4000),
+  contactId: z.string().min(1).optional(),
+  contactName: z.string().trim().max(80).optional(),
+  privacyDomain: PrivacyDomainSchema.default("work"),
+  chatType: ChatTypeSchema.default("direct"),
+  relationTag: RelationTagSchema.default("colleague"),
+  tonePreset: TonePresetSchema.default("natural"),
+  customInstructions: z.string().max(600).default(""),
+  llmProfileId: z.string().min(1).optional(),
+});
+export type QuickDraftRequest = z.infer<typeof QuickDraftRequestSchema>;
+
+export const QuickDraftResponseSchema = z.object({
+  executionPath: ExecutionPathSchema,
+  toolTrace: z.array(ToolTraceEntrySchema),
+  riskLevel: RiskLevelSchema,
+  confidence: z.number().min(0).max(1),
+  uncertaintyReason: z.string(),
+  policyHits: z.array(PolicyHitSchema),
+  citations: z.array(CitationSchema),
+  draftCandidates: z.array(z.string()),
+  resolvedDomain: PrivacyDomainSchema,
+  resolvedProfileId: z.string(),
+  resolvedProfileName: z.string(),
+  disclosure: z.object({
+    enabled: z.boolean(),
+    tag: z.string(),
+    position: ReplyDisclosurePositionSchema,
+  }),
+});
+export type QuickDraftResponse = z.infer<typeof QuickDraftResponseSchema>;
+
+export const QuickDraftPolishRequestSchema = z.object({
+  currentText: z.string().trim().min(1).max(4000),
+  preset: PolishPresetSchema.default("polite"),
+  instruction: z.string().max(600).optional(),
+  contactId: z.string().min(1).optional(),
+  contactName: z.string().trim().max(80).optional(),
+  privacyDomain: PrivacyDomainSchema.default("work"),
+  relationTag: RelationTagSchema.default("colleague"),
+  tonePreset: TonePresetSchema.default("natural"),
+  customInstructions: z.string().max(600).default(""),
+  citations: z.array(CitationSchema).default([]),
+  llmProfileId: z.string().min(1).optional(),
+});
+export type QuickDraftPolishRequest = z.infer<typeof QuickDraftPolishRequestSchema>;
+
+export const QuickDraftPolishResponseSchema = z.object({
+  polishedText: z.string(),
+  presetUsed: PolishPresetSchema,
+  note: z.string(),
+  leakWarning: z.string().nullable().default(null),
+});
+export type QuickDraftPolishResponse = z.infer<typeof QuickDraftPolishResponseSchema>;
+
 export const ApproveActionRequestSchema = z.object({
   finalText: z.string().min(1),
   polishTag: z.string().optional(),
@@ -889,9 +952,21 @@ export const BridgeHelloFrameSchema = z.object({
     supports_disambiguation: z.boolean(),
     max_rate_per_minute: z.number().int().min(1).default(10),
     dry_run: z.boolean().optional(),
+    ax_guard: z.boolean().optional(),
   }),
 });
 export type BridgeHelloFrame = z.infer<typeof BridgeHelloFrameSchema>;
+
+// Send only aggregate health. No native identifiers, tokens or text on this path.
+export const AxHealthSchema = z.object({
+  status: z.enum(["waiting", "observing", "sidebar_unavailable", "identity_conflict",
+    "gap", "observation_incomplete", "read_pending"]),
+  ownerMode: z.enum(["standalone", "paired", "conflict"]).optional(),
+  probe: z.object({ running: z.boolean(), trusted: z.boolean() }).optional(),
+  pendingReads: z.number().int().nonnegative().safe(),
+  pendingAck: z.number().int().nonnegative().safe(),
+});
+export type AxHealth = z.infer<typeof AxHealthSchema>;
 
 export const BridgeHeartbeatFrameSchema = z.object({
   type: z.literal("bridge.heartbeat"),
@@ -927,14 +1002,37 @@ export const BridgeDeliveryReceiptFrameSchema = z.object({
   external_sent_id: z.string().nullable(),
   error_code: z.string().nullable(),
   error_message: z.string().nullable(),
+  request_digest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  delivery_state: z.enum(["not_attempted", "local_visible", "unknown", "dry_run"]).optional(),
 });
 export type BridgeDeliveryReceiptFrame = z.infer<typeof BridgeDeliveryReceiptFrameSchema>;
+
+export const BridgeLiveWeComContactSchema = z.object({
+  external_id: z.string().min(1),
+  display_name: z.string().min(1),
+  disambiguation_hint: z.string().default(""),
+  chat_type: ChatTypeSchema.default("direct"),
+  selected: z.boolean().default(false),
+  unread_count: z.number().int().nonnegative().default(0),
+});
+export type BridgeLiveWeComContact = z.infer<typeof BridgeLiveWeComContactSchema>;
+
+export const BridgeContactsSnapshotFrameSchema = z.object({
+  type: z.literal("contacts.snapshot"),
+  command_id: z.string().min(1),
+  ok: z.boolean(),
+  contacts: z.array(BridgeLiveWeComContactSchema).default([]),
+  conflict_count: z.number().int().nonnegative().default(0),
+  error_code: z.string().nullable().optional(),
+});
+export type BridgeContactsSnapshotFrame = z.infer<typeof BridgeContactsSnapshotFrameSchema>;
 
 export const BridgeInboundFrameSchema = z.discriminatedUnion("type", [
   BridgeHelloFrameSchema,
   BridgeHeartbeatFrameSchema,
   BridgeMessageReceivedFrameSchema,
   BridgeDeliveryReceiptFrameSchema,
+  BridgeContactsSnapshotFrameSchema,
 ]);
 export type BridgeInboundFrame = z.infer<typeof BridgeInboundFrameSchema>;
 
@@ -949,8 +1047,19 @@ export const ServerMessageSendFrameSchema = z.object({
   }),
   text: z.string().min(1),
   mode: z.enum(["human_approved", "auto_whitelist"]),
+  trigger_external_msg_id: z.string().min(1).optional(),
+  deadline_ms: z.number().int().positive().optional(),
+  request_digest: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 export type ServerMessageSendFrame = z.infer<typeof ServerMessageSendFrameSchema>;
+
+// One serialization for both ends. The per-command timeout is deliberately
+// separate from the immutable intent so a reconnect cannot change the payload.
+export function axRequestMaterial(frame: ServerMessageSendFrame): string {
+  const target = frame.target;
+  return JSON.stringify([frame.idempotency_key, target.external_id, target.display_name,
+    target.disambiguation_hint, frame.trigger_external_msg_id, frame.mode, frame.text]);
+}
 
 export const ServerHistoryFetchFrameSchema = z.object({
   type: z.literal("history.fetch"),
@@ -960,20 +1069,38 @@ export const ServerHistoryFetchFrameSchema = z.object({
 });
 export type ServerHistoryFetchFrame = z.infer<typeof ServerHistoryFetchFrameSchema>;
 
+export const ServerContactsListFrameSchema = z.object({
+  type: z.literal("contacts.list"),
+  command_id: z.string().min(1),
+  refresh: z.boolean().default(true),
+});
+export type ServerContactsListFrame = z.infer<typeof ServerContactsListFrameSchema>;
+
 export const ServerAckFrameSchema = z.object({
   type: z.literal("server.ack"),
   ref_id: z.string(),
   ok: z.boolean(),
   message: z.string().optional(),
+  ax_guard: z.boolean().optional(),
 });
 export type ServerAckFrame = z.infer<typeof ServerAckFrameSchema>;
 
 export const ServerOutboundFrameSchema = z.discriminatedUnion("type", [
   ServerMessageSendFrameSchema,
   ServerHistoryFetchFrameSchema,
+  ServerContactsListFrameSchema,
   ServerAckFrameSchema,
 ]);
 export type ServerOutboundFrame = z.infer<typeof ServerOutboundFrameSchema>;
+
+export const BindWeComContactRequestSchema = z.object({
+  externalId: z.string().min(1),
+  displayName: z.string().min(1),
+  disambiguationHint: z.string().default(""),
+  replyMode: ReplyModeSchema.default("draft"),
+  autoWhitelist: z.boolean().default(false),
+});
+export type BindWeComContactRequest = z.infer<typeof BindWeComContactRequestSchema>;
 
 // ── Shared Strict Read-Only Pi Agent Tool Names ────────────────────────────────
 

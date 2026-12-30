@@ -1,18 +1,21 @@
 import { execFile } from "node:child_process";
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { ServerResponse } from "node:http";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import cors from "@fastify/cors";
 import websocket from "@fastify/websocket";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { LogController, type FastifyInstance } from "fastify";
 import { z } from "zod";
 import { testLlmProfileConnectivity } from "@echo-relay/agent-runtime";
 import {
   ALLOWED_API_KEY_ENV_REGEX,
+  BindWeComContactRequestSchema,
+  isWeComAxBinding,
   ActionStatusSchema,
   ApproveActionRequestSchema,
   ChatTypeSchema,
@@ -27,6 +30,8 @@ import {
   OutboundSyncRequestSchema,
   PolishRequestSchema,
   PromoteWorkStatementRequestSchema,
+  QuickDraftPolishRequestSchema,
+  QuickDraftRequestSchema,
   ReconcileWorkRequestSchema,
   RejectActionRequestSchema,
   RelationTagSchema,
@@ -51,6 +56,7 @@ import {
   type SystemSettings,
   type TraySummary,
   type TraySummaryItem,
+  type WeComAppConnectRequest,
 } from "@echo-relay/shared";
 import { ChannelAdapterRegistry } from "./adapters/base.js";
 import { BridgeGateway } from "./adapters/bridge-gateway.js";
@@ -89,6 +95,9 @@ import {
 import { isWithinQuietHours } from "./pipeline/policy-gate.js";
 import { maskChannelForResponse, preserveMaskedChannelSecrets } from "./utils/masking.js";
 
+import { checkAccount, feishuEnvironment, restoreConfiguredChannels, weComEnvironment } from "./channel-startup.js";
+import { extractCiphertext, openWeComCallback, type WeComQuery } from "./utils/wecom-callback.js";
+
 export interface BuildServerOptions {
   dbPath?: string;
   seedDemoData?: boolean;
@@ -124,7 +133,9 @@ export interface BuiltServer {
   oneBotAdapter: OneBotV11Adapter;
   feishuAdapter: FeishuAdapter;
   weComAppAdapter: WeComAppAdapter;
-  connectFeishu: (req: FeishuConnectRequest) => Promise<Channel>;
+  connectFeishu: (req: FeishuConnectRequest, fromEnv?: boolean) => Promise<Channel>;
+  connectWeComApp: (req: WeComAppConnectRequest, fromEnv?: boolean) => Promise<Channel>;
+  restoreConnections: (env: NodeJS.ProcessEnv) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -167,6 +178,28 @@ const WeComImportHistoryRequestSchema = z.object({
   archiveDbPath: z.string().min(1).optional(),
   limit: z.number().int().min(1).max(1000).default(200),
 });
+
+// Manual imports and simulator calls cannot manufacture native bindings,
+// including calls that try to occupy a future message id before the bridge.
+function assertUnreservedInput(
+  input: { channelId: string; contactExternalId: string; externalMsgId?: string },
+  raw: unknown,
+) {
+  if (input.channelId !== "wecom-local") return;
+  const meta = (raw as { meta?: Record<string, unknown> })?.meta;
+  if (
+    isWeComAxBinding(input.channelId, input.contactExternalId.trim()) ||
+    input.externalMsgId?.trim().startsWith("axm_") ||
+    meta?.source === "wecom_native_ax" ||
+    meta?.tail_token !== undefined
+  ) {
+    throw new HttpStatusError(
+      400,
+      "本机企微的会话和消息编号仅供已核验的桥接连接使用。",
+      "AX_GUARD_REQUIRED",
+    );
+  }
+}
 
 function mapArchiveMsgType(rawType: unknown): MsgType {
   const t = String(rawType ?? "").trim().toLowerCase();
@@ -216,6 +249,16 @@ function maskSettingsForResponse(settings: SystemSettings): SystemSettings {
   };
 }
 
+function profileKey(incoming: LlmProfile, stored?: LlmProfile | null) {
+  if (incoming.apiKey?.trim() !== MASKED_API_KEY_PLACEHOLDER) return incoming.apiKey;
+  const endpoint = (p: LlmProfile) => (p.baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (!stored?.apiKey || stored.id !== incoming.id || stored.provider !== incoming.provider ||
+      endpoint(incoming) !== endpoint(stored)) {
+    throw new HttpStatusError(400, "模型配置或服务地址已变化，请重新输入对应的 API Key。", "PROFILE_KEY_REQUIRED");
+  }
+  return stored.apiKey;
+}
+
 export async function buildServer(options: BuildServerOptions = {}): Promise<BuiltServer> {
   const dbPath = options.dbPath ?? ":memory:";
   const db = openDatabase(dbPath);
@@ -249,11 +292,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   let orchestratorRef: EchoRelayOrchestrator | null = null;
   let closed = false;
 
-  const sharedBridgeToken =
-    options.bridgeToken ??
-    process.env.ECHORELAY_BRIDGE_TOKEN ??
-    process.env.BRIDGE_TOKEN ??
-    "dev-bridge-token";
+  const sharedBridgeToken = options.bridgeToken?.trim() || process.env.ECHORELAY_BRIDGE_TOKEN?.trim()
+    || process.env.BRIDGE_TOKEN?.trim() || randomBytes(32).toString("hex");
 
   const bridgeGateway = new BridgeGateway(repo, eventBus, {
     bridgeToken: sharedBridgeToken,
@@ -294,9 +334,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
 
   const oneBotAdapter = new OneBotV11Adapter(repo, eventBus, {
     accessToken:
-      options.onebotToken ??
-      process.env.ECHORELAY_ONEBOT_TOKEN ??
-      sharedBridgeToken,
+      options.onebotToken?.trim() || process.env.ECHORELAY_ONEBOT_TOKEN?.trim() || sharedBridgeToken,
     sendTimeoutMs: options.bridgeSendTimeoutMs,
     delayRangeMs: options.onebotDelayRangeMs,
     maxSendsPerMinute: options.onebotMaxSendsPerMinute,
@@ -330,7 +368,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   });
   orchestratorRef = orchestrator;
 
-  const connectFeishu = async (rawReq: FeishuConnectRequest): Promise<Channel> => {
+  const connectFeishu = async (rawReq: FeishuConnectRequest, fromEnv = false): Promise<Channel> => {
+    checkAccount(repo, "feishu-main", { appId: rawReq.appId, domain: rawReq.domain ?? "feishu" },
+      [rawReq.appSecret, rawReq.verificationToken]);
     const existingChannel = repo.getChannelById("feishu-main");
     const existingCfg = existingChannel?.config ?? {};
     const resolvedSecrets = preserveMaskedChannelSecrets(
@@ -353,6 +393,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           : rawReq.verificationToken,
     };
 
+    if (resolvedReq.appSecret === MASKED_API_KEY_PLACEHOLDER) {
+      throw new HttpStatusError(400, "请重新输入飞书应用密钥");
+    }
     await feishuAdapter.connectLongConnection(resolvedReq, {
       onInbound: async (normalized) => {
         if (closed) return;
@@ -368,9 +411,11 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           status === "online"
             ? repo.updateChannelStatus("feishu-main", "online", now, {
                 appId: resolvedReq.appId.trim(),
-                appSecret: resolvedReq.appSecret.trim(),
+                appSecret: fromEnv ? "" : resolvedReq.appSecret.trim(),
+                fromEnv,
+                autoConnect: true,
                 ownerOpenId: resolvedReq.ownerOpenId?.trim() ?? "",
-                verificationToken: resolvedReq.verificationToken?.trim() ?? "",
+                verificationToken: fromEnv ? "" : resolvedReq.verificationToken?.trim() ?? "",
                 domain: resolvedReq.domain ?? "feishu",
                 connectionMode: "ws_long_connection",
                 ...(meta ?? {}),
@@ -398,10 +443,52 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     return latest;
   };
 
+  const connectWeComApp = async (request: WeComAppConnectRequest, fromEnv = false): Promise<Channel> => {
+    checkAccount(repo, "wecom-app", { corpId: request.corpId, agentId: request.agentId },
+      [request.corpSecret, request.token, request.encodingAesKey]);
+    const saved = repo.getChannelById("wecom-app")!.config;
+    const secrets = preserveMaskedChannelSecrets({
+      corpSecret: request.corpSecret, token: request.token, encodingAesKey: request.encodingAesKey,
+    }, saved);
+    const corpSecret = String(secrets.corpSecret ?? "").trim();
+    const token = String(secrets.token ?? "").trim();
+    const encodingAesKey = String(secrets.encodingAesKey ?? "").trim();
+    if (!corpSecret || corpSecret === MASKED_API_KEY_PLACEHOLDER) {
+      throw new HttpStatusError(400, "请提供企业微信应用密钥");
+    }
+    if (Boolean(token) !== Boolean(encodingAesKey) || (encodingAesKey && !/^[A-Za-z0-9+/]{43}$/.test(encodingAesKey))) {
+      throw new HttpStatusError(400, "接收企微消息需要同时配置 Token 与 43 位 EncodingAESKey");
+    }
+    const agentId = request.agentId.trim();
+    const corpId = request.corpId.trim();
+    const { tokenExpiresAt } = await weComAppAdapter.verifyAndConnect({
+      ...request, corpId, agentId, corpSecret, token, encodingAesKey,
+    });
+    const updated = repo.updateChannelStatus("wecom-app", "online", new Date().toISOString(), {
+      corpId, agentId, tokenExpiresAt, autoConnect: true, fromEnv,
+      corpSecret: fromEnv ? "" : corpSecret,
+      token: fromEnv ? "" : token,
+      encodingAesKey: fromEnv ? "" : encodingAesKey,
+      callbackEnabled: Boolean(token && encodingAesKey),
+    })!;
+    repo.createAuditLog({ eventType: "wecom_app_connected", channelId: "wecom-app", detail: { corpId, agentId } });
+    eventBus.emit({ type: "channel.updated", payload: maskChannelForResponse(updated) });
+    return updated;
+  };
+
+  let channelEnv = process.env;
+  const restoreConnections = (env: NodeJS.ProcessEnv) => {
+    channelEnv = env;
+    return restoreConfiguredChannels({ repo, connectFeishu, connectWeComApp, oneBotAdapter }, env);
+  };
+
   // Auto-push L2/L3 approval cards to owner's Feishu mobile DM when Feishu is online & ownerOpenId is configured
   const unsubscribeFeishuCardPush = eventBus.subscribe((ev) => {
     if (closed || ev.type !== "action.created") return;
     const action = ev.payload;
+    // Authorization for the Feishu bot does not also authorize exporting
+    // simulations or conversations from other messengers to its mobile cards.
+    if (action.channelId !== "feishu-main") return;
     if (action.riskLevel !== "L2" && action.riskLevel !== "L3") return;
     if (action.status !== "pending" && action.status !== "buffering") return;
     if (!feishuAdapter.ownerOpenId || !feishuAdapter.isConfigured()) return;
@@ -427,7 +514,16 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   // P1-3: Crash recovery on startup (downgrade stale buffering/sending & reset transient bridges offline)
   orchestrator.recoverOnStartup();
 
-  const app = Fastify({ logger: options.logger ?? false });
+  for (const id of ["wecom-app", "feishu-main"]) {
+    if (repo.getChannelById(id)?.status !== "offline") repo.updateChannelStatus(id, "offline");
+  }
+
+  const app = Fastify({
+    logger: options.logger ?? false,
+    // Callback query strings carry signatures. Request bodies and auth headers
+    // must also stay outside routine logs.
+    logController: new LogController({ disableRequestLogging: true }),
+  });
 
   // Support XML callbacks (e.g. WeCom Official App callback events)
   app.addContentTypeParser(
@@ -438,13 +534,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     },
   );
 
-  const desktopSessionToken = (
-    options.desktopSessionToken ??
-    process.env.ECHORELAY_DESKTOP_TOKEN ??
-    process.env.ECHORELAY_ADMIN_TOKEN ??
-    process.env.ECHORELAY_API_TOKEN ??
-    ""
-  ).trim();
+  const desktopSessionToken = options.desktopSessionToken?.trim() ||
+    process.env.ECHORELAY_DESKTOP_TOKEN?.trim() || process.env.ECHORELAY_ADMIN_TOKEN?.trim() ||
+    process.env.ECHORELAY_API_TOKEN?.trim() || "";
   const nowProvider = options.orchestratorOptions?.nowProvider ?? (() => new Date());
 
   const isLoopbackIp = (ip: string | undefined): boolean => {
@@ -455,47 +547,35 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   // SEC-501 / P0-3 / P0-01: Enforce session auth in desktop/admin mode, Origin checks,
   // and loopback-only protection for work dashboard & scanner endpoints when unauthenticated
   app.addHook("onRequest", async (req, reply) => {
-    const rawUrl = req.url ?? "";
-    const pathname = rawUrl.split("?")[0] ?? "";
-    const originHeader = typeof req.headers.origin === "string" ? req.headers.origin : null;
-
-    if (
-      originHeader &&
-      (pathname === "/api/v1/events/stream" || pathname.startsWith("/ws/")) &&
-      !allowedOrigins.has(originHeader)
-    ) {
-      return reply.code(403).send({
-        error: "Origin not allowed",
-        errorCode: "FORBIDDEN_ORIGIN",
-      });
+    if (closed) return reply.code(503).send({ error: "Server closing" });
+    const pathname = req.routeOptions.url ?? "";
+    const origin = req.headers.origin;
+    if (origin && !allowedOrigins.has(origin)) {
+      return reply.code(403).send({ error: "Origin not allowed", errorCode: "FORBIDDEN_ORIGIN" });
+    }
+    if (req.method === "OPTIONS" || pathname === "/api/v1/health" || pathname.startsWith("/ws/")) return;
+    // Platform callbacks carry their own mandatory authentication. In particular
+    // never require the platform to know the operator's desktop/admin token.
+    if (pathname === "/api/v1/adapters/wecom/events") return;
+    if (pathname === "/api/v1/adapters/feishu/events" || pathname === "/api/v1/adapters/feishu/card-action") {
+      if (repo.getChannelById("feishu-main")?.config.autoConnect === false) {
+        return reply.code(403).send({ error: "飞书应用已断开" });
+      }
+      if (feishuAdapter.verificationToken?.trim()) return;
+      if (!feishuAdapter.allowOfflineMock) {
+        return reply.code(403).send({ error: "飞书 HTTP 回调未启用，请使用长连接或配置 Verification Token" });
+      }
     }
 
-    const isWorkSensitiveRoute =
-      pathname.startsWith("/api/v1/work/") ||
-      /^\/api\/v1\/actions\/[^/]+\/refresh-work$/.test(pathname);
-
-    if (
-      desktopSessionToken.length > 0 &&
-      req.method !== "OPTIONS" &&
-      pathname.startsWith("/api/v1/") &&
-      pathname !== "/api/v1/health"
-    ) {
-      const authHeader =
-        typeof req.headers.authorization === "string" ? req.headers.authorization.trim() : "";
+    if (desktopSessionToken) {
+      const authHeader = req.headers.authorization?.trim() ?? "";
       const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
       if (!token || !safeBearerEquals(token, desktopSessionToken)) {
-        return reply.code(401).send({
-          error: "Desktop session authorization required",
-          errorCode: "UNAUTHORIZED",
-        });
+        return reply.code(401).send({ error: "管理令牌缺失或不正确", errorCode: "UNAUTHORIZED" });
       }
-    } else if (
-      isWorkSensitiveRoute &&
-      req.method !== "OPTIONS" &&
-      !isLoopbackIp(req.ip)
-    ) {
+    } else if (!isLoopbackIp(req.ip)) {
       return reply.code(403).send({
-        error: "Work dashboard APIs require loopback access or configured Bearer token",
+        error: "管理接口仅允许本机访问。远程使用请配置 ECHORELAY_ADMIN_TOKEN。",
         errorCode: "WORK_API_LOOPBACK_ONLY",
       });
     }
@@ -557,6 +637,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     return {
       ok: true,
       status: "healthy",
+      authRequired: Boolean(desktopSessionToken),
       killSwitch: settings.globalKillSwitch,
       channelsOnline: channels.filter((c) => c.status === "online").length,
       totalChannels: channels.length,
@@ -869,6 +950,28 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     return { action };
   });
 
+  // ── Stateless Quick-Draft (Clipboard Workflow) ─────────────────────────────
+
+  app.post("/api/v1/quick-draft", async (req, reply) => {
+    const parsed = QuickDraftRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid quick-draft payload", details: parsed.error.issues });
+    }
+    return orchestrator.quickDraft(parsed.data);
+  });
+
+  app.post("/api/v1/quick-draft/polish", async (req, reply) => {
+    const parsed = QuickDraftPolishRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid quick-draft polish payload", details: parsed.error.issues });
+    }
+    return orchestrator.quickPolish(parsed.data);
+  });
+
   // ── Messages ────────────────────────────────────────────────────────────────
 
   app.get<{
@@ -890,6 +993,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .code(400)
         .send({ error: "Invalid outbound sync payload", details: parsed.error.issues });
     }
+    assertUnreservedInput(parsed.data, req.body);
     const result = await orchestrator.handleNativeOutbound(parsed.data);
     return result;
   });
@@ -911,6 +1015,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     const channel = repo.getChannelById(parsed.data.channelId);
     if (!channel) {
       return reply.code(404).send({ error: `Channel '${parsed.data.channelId}' not found` });
+    }
+    if (isWeComAxBinding(parsed.data.channelId, parsed.data.externalId.trim())) {
+      return reply.code(400).send({ error: "本机企微绑定仅能通过已核验的企微桥建立。" });
     }
     const contact = repo.upsertContact(parsed.data);
     return reply.code(201).send({ contact });
@@ -1086,6 +1193,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       }
     }
 
+    // Account selection and lifecycle belong to the connect/disconnect APIs.
+    // Generic UI preferences must not make a saved grant refer to another account.
+    const managedKeys = ["appId", "domain", "corpId", "agentId", "selfId", "ownerOpenId",
+      "autoConnect", "fromEnv", "wsUrl", "connectionMode", "callbackEnabled"];
+    if (parsed.data.config && managedKeys.some((key) => key in parsed.data.config!
+        && parsed.data.config![key] !== existing.config[key])) {
+      return reply.code(400).send({ error: "请通过通道连接和断开操作管理账号。" });
+    }
+
     const sanitizedPatch = {
       ...parsed.data,
       ...(parsed.data.config
@@ -1105,17 +1221,19 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   // ── Real Channel Connectors (Feishu WSClient, OneBot Forward WS, WeCom App & Archive) ──
 
   app.post("/api/v1/channels/feishu/connect", async (req, reply) => {
-    const parsed = FeishuConnectRequestSchema.safeParse(req.body);
+    const fromEnv = z.object({ fromEnv: z.literal(true) }).strict().safeParse(req.body).success;
+    const parsed = FeishuConnectRequestSchema.safeParse(fromEnv ? feishuEnvironment(channelEnv) : req.body);
     if (!parsed.success) {
       return reply
         .code(400)
         .send({ error: "Invalid Feishu connect payload", details: parsed.error.issues });
     }
-    const channel = await connectFeishu(parsed.data);
+    const channel = await connectFeishu({ ...parsed.data, validateRemote: true }, fromEnv);
     return { ok: true, channel: maskChannelForResponse(channel) };
   });
 
   app.post("/api/v1/channels/feishu/disconnect", async () => {
+    repo.updateChannelConfig("feishu-main", { config: { autoConnect: false } });
     const wasActive = feishuAdapter.isLongConnectionActive();
     feishuAdapter.stopLongConnection();
     const updated = repo.updateChannelStatus("feishu-main", "offline") ?? repo.getChannelById("feishu-main")!;
@@ -1139,6 +1257,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .send({ error: "Invalid OneBot connect payload", details: parsed.error.issues });
     }
     const existingCfg = repo.getChannelById("qq-onebot")?.config ?? {};
+    if (parsed.data.accessToken === MASKED_API_KEY_PLACEHOLDER &&
+        (parsed.data.wsUrl.trim() !== existingCfg.wsUrl || !existingCfg.accessToken)) {
+      return reply.code(400).send({ error: "请为新的 OneBot 地址重新输入访问令牌。" });
+    }
     const resolvedSecrets = preserveMaskedChannelSecrets(
       { accessToken: parsed.data.accessToken },
       existingCfg,
@@ -1160,61 +1282,21 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   });
 
   app.post("/api/v1/channels/wecom-app/connect", async (req, reply) => {
-    const parsed = WeComAppConnectRequestSchema.safeParse(req.body);
+    const fromEnv = z.object({ fromEnv: z.literal(true) }).strict().safeParse(req.body).success;
+    const parsed = WeComAppConnectRequestSchema.safeParse(fromEnv ? weComEnvironment(channelEnv) : req.body);
     if (!parsed.success) {
       return reply
         .code(400)
         .send({ error: "Invalid WeCom App connect payload", details: parsed.error.issues });
     }
 
-    const existingCfg = repo.getChannelById("wecom-app")?.config ?? {};
-    const resolvedSecrets = preserveMaskedChannelSecrets(
-      {
-        corpSecret: parsed.data.corpSecret,
-        encodingAesKey: parsed.data.encodingAesKey,
-      },
-      existingCfg,
-    );
-    const resolvedReq = {
-      ...parsed.data,
-      corpSecret:
-        typeof resolvedSecrets.corpSecret === "string"
-          ? resolvedSecrets.corpSecret
-          : parsed.data.corpSecret,
-      encodingAesKey:
-        typeof resolvedSecrets.encodingAesKey === "string"
-          ? resolvedSecrets.encodingAesKey
-          : parsed.data.encodingAesKey,
-    };
-
-    const { tokenExpiresAt } = await weComAppAdapter.verifyAndConnect(resolvedReq);
-    const now = new Date().toISOString();
-    const updated = repo.updateChannelStatus("wecom-app", "online", now, {
-      corpId: resolvedReq.corpId.trim(),
-      agentId: resolvedReq.agentId.trim(),
-      corpSecret: resolvedReq.corpSecret.trim(),
-      token: resolvedReq.token?.trim() ?? "",
-      encodingAesKey: resolvedReq.encodingAesKey?.trim() ?? "",
-      tokenExpiresAt,
-    })!;
-
-    repo.createAuditLog({
-      eventType: "wecom_app_connected",
-      channelId: "wecom-app",
-      detail: {
-        corpId: resolvedReq.corpId.trim(),
-        agentId: resolvedReq.agentId.trim(),
-      },
-    });
-
-    const masked = maskChannelForResponse(updated);
-    eventBus.emit({ type: "channel.updated", payload: masked });
-    return { ok: true, channel: masked };
+    const channel = await connectWeComApp({ ...parsed.data, validateRemote: true }, fromEnv);
+    return { ok: true, channel: maskChannelForResponse(channel) };
   });
 
   app.post("/api/v1/channels/wecom-app/disconnect", async () => {
     weComAppAdapter.disconnect();
-    const updated = repo.updateChannelStatus("wecom-app", "offline") ?? repo.getChannelById("wecom-app")!;
+    const updated = repo.updateChannelStatus("wecom-app", "offline", null, { autoConnect: false }) ?? repo.getChannelById("wecom-app")!;
     repo.createAuditLog({
       eventType: "wecom_app_disconnected",
       channelId: "wecom-app",
@@ -1229,11 +1311,29 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     const archivePath =
       options.wecomArchiveDbPath ??
       join(homedir(), ".local/share/wecom-bridge/archive/archive.db");
-    const builtinAxBin = join(process.cwd(), "bridges/wecom-local-bridge/dist/wecom-ax");
+    const isWindows = process.platform === "win32";
+    const nativeBinName = isWindows ? "wecom-uia.exe" : "wecom-ax";
+    const envAxBin = process.env.WECOM_AX_BIN?.trim() || "";
+    const packagedAxBin = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "..",
+      "wecom",
+      nativeBinName,
+    );
+    const builtinAxBin = join(
+      process.cwd(),
+      "bridges/wecom-local-bridge/dist",
+      nativeBinName,
+    );
     const wecomBinPath =
       options.wecomBinPath ??
-      (existsSync(builtinAxBin) ? builtinAxBin : join(homedir(), ".local/bin/wecom"));
-    const isBuiltinAxBin = wecomBinPath.endsWith("wecom-ax");
+      (envAxBin && existsSync(envAxBin)
+        ? envAxBin
+        : existsSync(packagedAxBin)
+          ? packagedAxBin
+          : existsSync(builtinAxBin)
+            ? builtinAxBin
+            : join(homedir(), ".local/bin/wecom"));
     const extraIgnoreChats = (process.env.WECOM_IGNORE_CHATS ?? "")
       .split(/[,，\n]/)
       .map((s) => s.trim())
@@ -1280,47 +1380,18 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     }
 
     const cliExists = existsSync(wecomBinPath);
-    let wecomRunning = false;
-    let axAuthorized = false;
-    let autoPrefix: string | null = null;
-    let statusSummary = "";
-
-    if (cliExists) {
-      try {
-        const { stdout, stderr } = await execFileAsync(wecomBinPath, ["status"], {
-          timeout: 4_000,
-        });
-        const combined = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
-        if (isBuiltinAxBin) {
-          const parsed = JSON.parse(stdout.trim()) as {
-            running?: boolean;
-            ax_trusted?: boolean;
-            status_summary?: string;
-          };
-          wecomRunning = Boolean(parsed.running);
-          axAuthorized = Boolean(parsed.ax_trusted);
-          statusSummary = String(parsed.status_summary ?? "").slice(0, 160);
-        } else {
-          statusSummary = combined.split("\n")[0]?.slice(0, 160) ?? "";
-          wecomRunning = combined.includes("运行中") || /running/i.test(combined);
-          axAuthorized =
-            combined.includes("AX权限: 已授权") ||
-            (combined.includes("已授权") && !combined.includes("未授权"));
-          const prefixMatch = combined.match(/自动代回前缀:\s*"([^"]+)"/);
-          if (prefixMatch) {
-            autoPrefix = prefixMatch[1];
-          }
-        }
-      } catch (err) {
-        const out =
-          err && typeof err === "object" && "stdout" in err
-            ? String((err as { stdout?: unknown }).stdout ?? "")
-            : "";
-        statusSummary = out.split("\n")[0]?.slice(0, 160) || "wecom status 检查超时或失败";
-        wecomRunning = out.includes("运行中");
-        axAuthorized = out.includes("AX权限: 已授权");
-      }
-    }
+    // An HTTP diagnostics request must never launch the CLI or another AX
+    // process. Only the current negotiated socket may report a recent probe.
+    const axHealth = bridgeGateway.getAxHealth();
+    const probe = axHealth?.ownerMode === "standalone" || axHealth?.ownerMode === "paired"
+      ? axHealth.probe : undefined;
+    const wecomRunning = probe?.running === true;
+    const axAuthorized = probe?.trusted === true;
+    const axProbed = !!probe;
+    const autoPrefix = null;
+    const statusSummary = axHealth?.ownerMode === "conflict"
+      ? "旧桥未接入或已被更改，本机操作暂停。"
+      : !probe ? "暂无本机探测结果" : probe.running ? "企业微信运行中" : "企业微信未运行";
 
     const wecomChannel = repo.getChannelById("wecom-local");
     const bridgeOnline = wecomChannel?.status === "online" && bridgeGateway.isConnected("wecom-local");
@@ -1342,14 +1413,132 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       cliExists,
       wecomRunning,
       axAuthorized,
+      axProbed,
+      axGuardNegotiated: bridgeGateway.hasAxGuard(),
+      axHealth,
       autoPrefix,
       statusSummary,
       bridgeOnline,
       bridgeDryRun,
-      liveSendCommand: "./scripts/start-wecom-live.sh",
-      axSettingsCommand:
-        'open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"',
+      hostPlatform: process.platform,
+      liveSendCommand: isWindows ? "" : "./scripts/start-wecom-live.sh",
+      axSettingsCommand: isWindows
+        ? ""
+        : 'open "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"',
     };
+  });
+
+  app.get<{ Querystring: { refresh?: string } }>(
+    "/api/v1/channels/wecom-local/live-chats",
+    async (req) => {
+      const refresh = req.query.refresh !== "false";
+      const snap = await bridgeGateway.listWeComLiveContacts(refresh);
+      const wecomContacts = repo.listContacts("wecom-local");
+      const byExternalId = new Map(wecomContacts.map((c) => [c.externalId, c]));
+      const legacyNames = new Set(
+        wecomContacts
+          .filter((c) => !isWeComAxBinding("wecom-local", c.externalId))
+          .map((c) => c.displayName.trim().toLowerCase()),
+      );
+
+      const chats = snap.contacts.map((item) => {
+        const existing = byExternalId.get(item.externalId);
+        return {
+          externalId: item.externalId,
+          displayName: item.displayName,
+          disambiguationHint: item.disambiguationHint,
+          chatType: item.chatType,
+          selected: item.selected,
+          unreadCount: item.unreadCount,
+          boundContactId: existing?.id ?? null,
+          replyMode: existing?.replyMode ?? null,
+          autoWhitelist: existing?.autoWhitelist ?? false,
+          hasLegacyHistory: legacyNames.has(item.displayName.trim().toLowerCase()),
+        };
+      });
+
+      const activeExternalIds = snap.ok ? snap.contacts.map((c) => c.externalId) : null;
+      const activeSet = activeExternalIds ? new Set(activeExternalIds) : null;
+      const staleBoundContactIds = activeSet
+        ? wecomContacts
+            .filter((c) => isWeComAxBinding("wecom-local", c.externalId) && !activeSet.has(c.externalId))
+            .map((c) => c.id)
+        : [];
+
+      return {
+        ok: snap.ok,
+        bridgeOnline: snap.bridgeOnline,
+        bridgeDryRun: snap.bridgeDryRun,
+        conflictCount: snap.conflictCount,
+        errorCode: snap.errorCode,
+        chats,
+        activeExternalIds,
+        staleBoundContactIds,
+      };
+    },
+  );
+
+  app.post("/api/v1/channels/wecom-local/bind", async (req, reply) => {
+    const parsed = BindWeComContactRequestSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      return reply
+        .code(400)
+        .send({ error: "Invalid WeCom bind payload", details: parsed.error.issues });
+    }
+    if (!bridgeGateway.isConnected("wecom-local") || !bridgeGateway.hasAxGuard()) {
+      return reply.code(409).send({
+        error: "企微本机桥未连接或未完成安全握手，请确认企业微信与桌面桥正在运行。",
+        errorCode: "AX_BRIDGE_OFFLINE",
+      });
+    }
+    const live = bridgeGateway.getVerifiedLiveBinding(parsed.data.externalId.trim());
+    if (!live) {
+      return reply.code(409).send({
+        error: "该企微会话绑定已失效，请刷新企微列表后重新选择。",
+        errorCode: "AX_BINDING_STALE",
+      });
+    }
+    if (
+      live.displayName !== parsed.data.displayName ||
+      live.disambiguationHint !== parsed.data.disambiguationHint
+    ) {
+      return reply.code(409).send({
+        error: "该企微会话的姓名或部门已变化，请刷新企微列表后重新核对。",
+        errorCode: "AX_IDENTITY_CHANGED",
+      });
+    }
+
+    let contact = repo.upsertContact({
+      channelId: "wecom-local",
+      externalId: live.externalId,
+      displayName: live.displayName,
+      disambiguationHint: live.disambiguationHint,
+      chatType: live.chatType,
+    });
+
+    if (
+      parsed.data.replyMode !== contact.replyMode ||
+      parsed.data.autoWhitelist !== contact.autoWhitelist
+    ) {
+      contact =
+        repo.updateContact(contact.id, {
+          replyMode: parsed.data.replyMode,
+          autoWhitelist: parsed.data.autoWhitelist,
+        }) ?? contact;
+    }
+
+    repo.createAuditLog({
+      eventType: "wecom_contact_bound",
+      channelId: "wecom-local",
+      detail: {
+        contactId: contact.id,
+        chatType: contact.chatType,
+        replyMode: contact.replyMode,
+        autoWhitelist: contact.autoWhitelist,
+      },
+    });
+
+    return reply.code(200).send({ ok: true, contact });
   });
 
   app.post("/api/v1/channels/wecom-local/import-history", async (req, reply) => {
@@ -1381,6 +1570,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     let importedMessages = 0;
     let skippedDuplicates = 0;
     let skippedSystemChats = 0;
+    let skippedIdentityConflicts = 0;
 
     let archiveDb: DatabaseSync | null = null;
     try {
@@ -1401,10 +1591,14 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           `
           SELECT m.id, m.chat_name, m.direction, m.sender, m.msg_type, m.text,
                  m.msg_time, m.msg_epoch, m.msg_fp, m.captured_at,
-                 c.subtitle, c.is_group, c.category
+                 c.subtitle, c.is_group, c.category, c.matches
           FROM messages m
-          JOIN chats c ON c.chat_name = m.chat_name
-          WHERE c.category != 'broadcast_channel'
+          JOIN (
+            SELECT LOWER(TRIM(chat_name)) AS name_key, COUNT(*) AS matches, MIN(subtitle) AS subtitle,
+                   MIN(is_group) AS is_group, MIN(category) AS category
+            FROM chats GROUP BY LOWER(TRIM(chat_name))
+          ) c ON c.name_key = LOWER(TRIM(m.chat_name))
+          WHERE c.matches > 1 OR c.category != 'broadcast_channel'
           ORDER BY m.id DESC
           LIMIT ?
         `,
@@ -1415,6 +1609,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       for (const row of rows.reverse()) {
         const chatName = String(row.chat_name ?? "").trim();
         if (!chatName) continue;
+        if (Number(row.matches) !== 1) {
+          skippedIdentityConflicts++;
+          continue;
+        }
         const category = row.category ? String(row.category) : undefined;
         if (isWeComSystemOrOaChat(chatName, category, extraIgnoreChats)) {
           skippedSystemChats += 1;
@@ -1423,7 +1621,26 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
 
         const isGroup = isLikelyWeComGroupName(chatName, row.is_group as boolean | number | null);
         const subtitle = String(row.subtitle ?? "");
+        const externalMsgId =
+          typeof row.msg_fp === "string" && row.msg_fp.trim() ? row.msg_fp.trim() : String(row.id);
+
+        if (repo.getMessageByExternalId("wecom-local", externalMsgId)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+
         const existingContact = repo.getContactByExternalId("wecom-local", chatName);
+        if (
+          isWeComAxBinding("wecom-local", chatName) ||
+          externalMsgId.startsWith("axm_") ||
+          (existingContact &&
+            (existingContact.displayName !== chatName ||
+              existingContact.disambiguationHint !== subtitle ||
+              existingContact.chatType !== (isGroup ? "group" : "direct")))
+        ) {
+          skippedIdentityConflicts++;
+          continue;
+        }
         const contact = repo.upsertContact({
           channelId: "wecom-local",
           externalId: chatName,
@@ -1434,16 +1651,6 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         });
         if (!existingContact) {
           importedContacts += 1;
-        }
-
-        const externalMsgId =
-          typeof row.msg_fp === "string" && row.msg_fp.trim()
-            ? row.msg_fp.trim()
-            : String(row.id);
-
-        if (repo.getMessageByExternalId("wecom-local", externalMsgId)) {
-          skippedDuplicates += 1;
-          continue;
         }
 
         const direction =
@@ -1487,6 +1694,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         importedMessages,
         skippedDuplicates,
         skippedSystemChats,
+        skippedIdentityConflicts,
         archivePath,
       },
     });
@@ -1497,6 +1705,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       importedMessages,
       skippedDuplicates,
       skippedSystemChats,
+      skippedIdentityConflicts,
       archivePath,
     };
   });
@@ -1542,11 +1751,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           }
         }
         const prev = existingById.get(incoming.id);
-        const resolvedApiKey =
-          incoming.apiKey === MASKED_API_KEY_PLACEHOLDER ? prev?.apiKey : incoming.apiKey;
         sanitizedProfiles.push({
           ...incoming,
-          apiKey: resolvedApiKey,
+          apiKey: profileKey(incoming, prev),
         });
       }
       patch.llmProfiles = sanitizedProfiles;
@@ -1593,16 +1800,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           });
         }
       }
-      const storedById =
-        repo.findLlmProfileById(inlineProfile.id) ??
-        (profileId ? repo.findLlmProfileById(profileId) : null);
-      const resolvedApiKey =
-        inlineProfile.apiKey === MASKED_API_KEY_PLACEHOLDER
-          ? storedById?.apiKey
-          : inlineProfile.apiKey;
       targetProfile = {
         ...inlineProfile,
-        apiKey: resolvedApiKey,
+        apiKey: profileKey(inlineProfile, repo.findLlmProfileById(inlineProfile.id)),
       };
     } else {
       const saved = repo.findLlmProfileById(profileId!);
@@ -1658,6 +1858,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
 
   // ── Simulator Endpoints (FR-01) ─────────────────────────────────────────────
 
+  const assertSimulator = (entry: z.infer<typeof SimulatorInjectRequestSchema>) => {
+    if (repo.getChannelById(entry.channelId)?.platform !== "simulator") {
+      throw new HttpStatusError(400, "仅可向模拟通道投递演练消息", "SIMULATOR_CHANNEL_REQUIRED");
+    }
+  };
+
   app.post("/api/v1/simulator/inject", async (req, reply) => {
     const parsed = SimulatorInjectRequestSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1665,6 +1871,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .code(400)
         .send({ error: "Invalid simulator inject payload", details: parsed.error.issues });
     }
+    assertSimulator(parsed.data);
     const result = await orchestrator.ingestMessage(parsed.data);
     return result;
   });
@@ -1676,6 +1883,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .code(400)
         .send({ error: "Invalid simulator batch payload", details: parsed.error.issues });
     }
+    for (const entry of parsed.data.messages) assertSimulator(entry);
     const results = [];
     for (let i = 0; i < parsed.data.messages.length; i += 1) {
       if (i > 0 && parsed.data.intervalMs > 0) {
@@ -1708,35 +1916,30 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     if (!normalized) {
       return { ok: true, ignored: true };
     }
-    const ingested = await orchestrator.ingestMessage(normalized);
-    return { ok: true, ignored: false, ...ingested };
-  });
-
-  // ── WeCom Official App Callback Events ──────────────────────────────────────
-
-  app.get<{ Querystring: { echostr?: string } }>("/api/v1/adapters/wecom/events", async (req, reply) => {
-    if (req.query.echostr) {
-      return reply.type("text/plain").code(200).send(req.query.echostr);
-    }
+    await orchestrator.ingestMessage(normalized, { waitForAction: false });
     return { ok: true };
   });
 
-  app.post("/api/v1/adapters/wecom/events", async (req, reply) => {
-    const body = req.body as string | Record<string, unknown> | undefined;
-    if (body && typeof body === "object" && !Array.isArray(body)) {
-      if (typeof body.challenge === "string") {
-        return reply.code(200).send({ challenge: body.challenge });
-      }
-      if (typeof body.echostr === "string") {
-        return reply.code(200).send({ echostr: body.echostr });
-      }
+  // ── WeCom Official App Callback Events ──────────────────────────────────────
+  app.get<{ Querystring: WeComQuery }>("/api/v1/adapters/wecom/events", async (req, reply) => {
+    const challenge = openWeComCallback(weComAppAdapter, req.query, req.query.echostr);
+    return reply.type("text/plain").send(challenge);
+  });
+
+  app.post<{ Querystring: WeComQuery }>("/api/v1/adapters/wecom/events", async (req, reply) => {
+    const xml = openWeComCallback(weComAppAdapter, req.query, extractCiphertext(req.body));
+    const normalized = weComAppAdapter.parseCallbackPayload(xml, "wecom-app");
+    if (!normalized && !/<MsgType>\s*(?:<!\[CDATA\[event\]\]>|event)\s*<\/MsgType>/i.test(xml)) {
+      throw new HttpStatusError(400, "企微回调消息缺少必要字段或接收方不匹配");
     }
-    const normalized = weComAppAdapter.parseCallbackPayload(body, "wecom-app");
-    if (!normalized) {
-      return { ok: true, ignored: true };
+    if (normalized) {
+      if (normalized.meta?.agentId !== weComAppAdapter.agentId ||
+          normalized.meta?.toUserName !== weComAppAdapter.corpId) {
+        throw new HttpStatusError(403, "企微回调接收方与应用不一致");
+      }
+      await orchestrator.ingestMessage(normalized, { waitForAction: false });
     }
-    const ingested = await orchestrator.ingestMessage(normalized);
-    return { ok: true, ignored: false, ...ingested };
+    return reply.type("text/plain").send("success");
   });
 
   // ── Phase 6: Core Work Dashboard & Live Work-Progress Memory APIs ───────────
@@ -2009,6 +2212,8 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     feishuAdapter,
     weComAppAdapter,
     connectFeishu,
+    connectWeComApp,
+    restoreConnections,
     close,
   };
 }

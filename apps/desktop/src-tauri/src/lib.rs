@@ -62,6 +62,14 @@ struct ManagedProcess {
 impl ManagedProcess {
     fn shutdown(&mut self) {
         self._stdin_keepalive.take();
+        // Allow the sidecar to persist pending work and close SQLite on EOF.
+        for _ in 0..40 {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -70,6 +78,7 @@ impl ManagedProcess {
 struct AppState {
     api_base_url: String,
     api_token: String,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     bridge_token: String,
     server_proc: Mutex<Option<ManagedProcess>>,
     wecom_proc: Mutex<Option<ManagedProcess>>,
@@ -81,7 +90,7 @@ struct AppState {
 
 pub fn generate_session_token() -> String {
     let mut bytes = [0u8; 32];
-    let _ = getrandom::getrandom(&mut bytes);
+    getrandom::getrandom(&mut bytes).expect("OS randomness unavailable for desktop session");
     let mut hex = String::with_capacity(64);
     for b in bytes {
         use std::fmt::Write;
@@ -134,7 +143,7 @@ pub fn compute_overlay_top_right(
     (x, y)
 }
 
-fn resolve_node_binary(app: &AppHandle) -> PathBuf {
+fn resolve_node_binary(app: &AppHandle) -> Option<PathBuf> {
     let exe_name = if cfg!(target_os = "windows") {
         "echorelay-node.exe"
     } else {
@@ -145,7 +154,7 @@ fn resolve_node_binary(app: &AppHandle) -> PathBuf {
         if let Some(dir) = curr.parent() {
             let sibling = dir.join(exe_name);
             if sibling.exists() {
-                return sibling;
+                return Some(sibling);
             }
         }
     }
@@ -153,22 +162,26 @@ fn resolve_node_binary(app: &AppHandle) -> PathBuf {
     if let Ok(res_dir) = app.path().resource_dir() {
         let candidate = res_dir.join(exe_name);
         if candidate.exists() {
-            return candidate;
+            return Some(candidate);
         }
     }
 
-    // Dev fallback: binaries/echorelay-node-* in src-tauri
-    let dev_bin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    if let Ok(entries) = std::fs::read_dir(&dev_bin_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with("echorelay-node-") {
-                return entry.path();
+    // Never depend on the builder's filesystem or a system Node in a release.
+    #[cfg(debug_assertions)]
+    {
+        let dev_bin_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        if let Ok(entries) = std::fs::read_dir(&dev_bin_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with("echorelay-node-") {
+                    return Some(entry.path());
+                }
             }
         }
+        Some(PathBuf::from("node"))
     }
-
-    PathBuf::from("node")
+    #[cfg(not(debug_assertions))]
+    None
 }
 
 fn resolve_resource_file(app: &AppHandle, rel: &str) -> Option<PathBuf> {
@@ -182,11 +195,15 @@ fn resolve_resource_file(app: &AppHandle, rel: &str) -> Option<PathBuf> {
             return Some(nested);
         }
     }
-    let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("resources")
-        .join(rel);
-    if dev_path.exists() {
-        return Some(dev_path);
+    // Never mask missing installed resources with files from the build machine.
+    #[cfg(debug_assertions)]
+    {
+        let dev_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(rel);
+        if dev_path.exists() {
+            return Some(dev_path);
+        }
     }
     None
 }
@@ -204,7 +221,8 @@ fn spawn_sidecar_server(
     api_token: &str,
     bridge_token: &str,
 ) -> Result<(String, ManagedProcess), String> {
-    let node_bin = resolve_node_binary(app);
+    let node_bin = resolve_node_binary(app)
+        .ok_or_else(|| "Bundled Node runtime not found. Reinstall EchoRelay.".to_string())?;
     let server_script = resolve_resource_file(app, "server/server.mjs")
         .ok_or_else(|| "Bundled server/server.mjs not found in resources".to_string())?;
 
@@ -317,6 +335,15 @@ fn show_main_window_internal(app: &AppHandle, action_id: Option<String>) {
     }
 }
 
+fn show_main_window_quick_draft(app: &AppHandle) {
+    show_main_window_internal(app, None);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.eval(
+            "window.dispatchEvent(new CustomEvent('echorelay:open-quick-draft'));",
+        );
+    }
+}
+
 fn open_os_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -387,18 +414,79 @@ fn toggle_kill_switch_async(api_base: String, token: String) {
     });
 }
 
-#[cfg(target_os = "macos")]
-fn start_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
-    let mut guard = state.wecom_proc.lock().unwrap();
-    if guard.is_some() {
-        return true;
-    }
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn wecom_win_send_opted_in() -> bool {
+    std::env::var("ECHORELAY_WECOM_WIN_ALLOW_SEND").unwrap_or_default() == "true"
+}
 
-    let node_bin = resolve_node_binary(app);
-    let Some(bridge_script) = resolve_resource_file(app, "wecom/wecom-bridge.mjs") else {
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn wecom_helper_usable(path: &Path) -> bool {
+    let Ok(file) = path.metadata() else {
         return false;
     };
-    let ax_bin = resolve_resource_file(app, "wecom/wecom-ax");
+    if !file.is_file() || file.len() == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if file.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn resolve_wecom_helper(app: &AppHandle) -> Option<PathBuf> {
+    let rel = if cfg!(target_os = "windows") {
+        "wecom/wecom-uia.exe"
+    } else {
+        "wecom/wecom-ax"
+    };
+    resolve_resource_file(app, rel).filter(|path| wecom_helper_usable(path))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+enum WecomBridgeStatus {
+    MissingHelper,
+    StartFailed,
+    Stopped,
+    Running,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn wecom_toggle_menu_label(
+    status: WecomBridgeStatus,
+    is_windows: bool,
+    win_allow_send: bool,
+) -> &'static str {
+    use WecomBridgeStatus::*;
+    match (status, is_windows && !win_allow_send) {
+        (MissingHelper, _) => "企业微信本机桥：原生助手缺失或不可执行，请重新安装",
+        (StartFailed, _) => "企业微信本机桥：启动失败（点击重试）",
+        (Running, true) => "企业微信本机桥（只读）：运行中（点击停止）",
+        (Stopped, true) => "企业微信本机桥（只读）：已停止（点击启动）",
+        (Running, false) => "企业微信本机桥：运行中（点击停止）",
+        (Stopped, false) => "企业微信本机桥：已停止（点击启动）",
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn start_wecom_bridge(app: &AppHandle, state: &AppState) -> WecomBridgeStatus {
+    let mut guard = state.wecom_proc.lock().unwrap();
+    if guard.is_some() {
+        return WecomBridgeStatus::Running;
+    }
+    let Some(ax_bin) = resolve_wecom_helper(app) else {
+        return WecomBridgeStatus::MissingHelper;
+    };
+    let Some(node_bin) = resolve_node_binary(app) else {
+        return WecomBridgeStatus::StartFailed;
+    };
+    let Some(bridge_script) = resolve_resource_file(app, "wecom/wecom-bridge.mjs") else {
+        return WecomBridgeStatus::StartFailed;
+    };
     let ws_url = format!(
         "{}/ws/bridge/wecom-local",
         state.api_base_url.replace("http://", "ws://")
@@ -409,6 +497,13 @@ fn start_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
         dir.join("wecom_ax_state.db")
     });
 
+    let win_allow_send = cfg!(target_os = "windows") && wecom_win_send_opted_in();
+    let dry_run_env = if cfg!(target_os = "windows") && !win_allow_send {
+        "true"
+    } else {
+        "false"
+    };
+
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&bridge_script)
         .env("ECHORELAY_RUN_WECOM_BRIDGE_CLI", "true")
@@ -416,17 +511,20 @@ fn start_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
         .env("ECHORELAY_BRIDGE_TOKEN", &state.bridge_token)
         .env("ECHORELAY_EXIT_ON_PARENT_EOF", "true")
         .env("WECOM_TRANSPORT", "native_ax")
-        .env("WECOM_BRIDGE_DRY_RUN", "false")
+        .env("WECOM_AX_BIN", ax_bin)
+        .env("WECOM_BRIDGE_DRY_RUN", dry_run_env)
         .env("WECOM_LIVE_POLL", "true")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    apply_no_window_flags(&mut cmd);
+
+    if win_allow_send {
+        cmd.env("WECOM_WIN_ALLOW_SEND", "true");
+    }
 
     if let Some(state_db) = wecom_state_db {
         cmd.env("WECOM_AX_STATE_DB", state_db);
-    }
-    if let Some(ax_path) = ax_bin {
-        cmd.env("WECOM_AX_BIN", ax_path);
     }
 
     if let Ok(mut child) = cmd.spawn() {
@@ -435,21 +533,21 @@ fn start_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
             child,
             _stdin_keepalive: stdin_keepalive,
         });
-        return true;
+        return WecomBridgeStatus::Running;
     }
-    false
+    WecomBridgeStatus::StartFailed
 }
 
-#[cfg(target_os = "macos")]
-fn toggle_wecom_bridge_macos(app: &AppHandle, state: &AppState) -> bool {
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn toggle_wecom_bridge(app: &AppHandle, state: &AppState) -> WecomBridgeStatus {
     {
         let mut guard = state.wecom_proc.lock().unwrap();
         if let Some(mut proc) = guard.take() {
             proc.shutdown();
-            return false;
+            return WecomBridgeStatus::Stopped;
         }
     }
-    start_wecom_bridge_macos(app, state)
+    start_wecom_bridge(app, state)
 }
 
 fn spawn_tray_watcher(app: AppHandle, state: Arc<AppState>) {
@@ -523,10 +621,10 @@ fn spawn_tray_watcher(app: AppHandle, state: Arc<AppState>) {
                     let is_expanded = state.overlay_expanded.load(Ordering::Relaxed);
 
                     if let Some(overlay) = app.get_webview_window("overlay") {
+                        let was_visible = overlay.is_visible().unwrap_or(false);
                         if summary.should_popup_overlay {
                             if !dismissed_same {
-                                let is_visible = overlay.is_visible().unwrap_or(false);
-                                if !is_visible || sig != last_signature {
+                                if !was_visible || sig != last_signature {
                                     if !is_expanded {
                                         position_overlay_top_right(
                                             &app,
@@ -557,6 +655,10 @@ fn spawn_tray_watcher(app: AppHandle, state: Arc<AppState>) {
                         } else if !is_expanded {
                             // Suppressed by focus/quiet hours or disabled
                             let _ = overlay.hide();
+                        }
+                        if sig != last_signature || (!was_visible && overlay.is_visible().unwrap_or(false)) {
+                            // Wake suspended webviews without activating them or injecting message data.
+                            let _ = overlay.eval("window.dispatchEvent(new Event('echorelay:overlay-refresh'))");
                         }
                     }
 
@@ -635,7 +737,7 @@ fn open_external_url(url: String) -> Result<(), String> {
 fn open_accessibility_settings(app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        if let Some(ax_bin) = resolve_resource_file(&app, "wecom/wecom-ax") {
+        if let Some(ax_bin) = resolve_wecom_helper(&app) {
             let _ = Command::new(ax_bin).args(["status", "--prompt"]).status();
         }
         return open_os_url(
@@ -688,7 +790,7 @@ async fn pick_workspace_folders() -> Result<Vec<String>, String> {
 
         #[cfg(target_os = "windows")]
         {
-            let ps_script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要登记的本地项目目录'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
+            let ps_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '选择要登记的本地项目目录'; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
             let mut cmd = Command::new("powershell");
             cmd.args(["-NoProfile", "-STA", "-Command", ps_script]);
             cmd.creation_flags(CREATE_NO_WINDOW);
@@ -759,7 +861,8 @@ pub fn run() {
         .setup(|app| {
             let api_token = generate_session_token();
             let bridge_token =
-                std::env::var("ECHORELAY_BRIDGE_TOKEN").unwrap_or_else(|_| generate_session_token());
+                std::env::var("ECHORELAY_BRIDGE_TOKEN").ok()
+                    .filter(|token| !token.trim().is_empty()).unwrap_or_else(generate_session_token);
 
             let (api_base_url, server_proc) =
                 spawn_sidecar_server(app.handle(), &api_token, &bridge_token)
@@ -781,6 +884,13 @@ pub fn run() {
 
             // Build system tray menu
             let open_main = MenuItem::with_id(app, "open_main", "打开 EchoRelay 主工作台", true, None::<&str>)?;
+            let quick_draft = MenuItem::with_id(
+                app,
+                "quick_draft",
+                "快捷拟稿助手（任意 IM 通用）",
+                true,
+                None::<&str>,
+            )?;
             let toggle_overlay =
                 MenuItem::with_id(app, "toggle_overlay", "显示 / 隐藏悬浮审批小图标", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
@@ -802,24 +912,30 @@ pub fn run() {
             let sep3 = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "退出 EchoRelay", true, None::<&str>)?;
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let wecom_toggle_item = {
-                let auto_start =
-                    std::env::var("ECHORELAY_AUTO_START_WECOM").unwrap_or_default() != "false"
-                        && std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE").is_err();
-                let running = if auto_start {
-                    start_wecom_bridge_macos(app.handle(), &state)
+                let auto_start = if cfg!(target_os = "windows") {
+                    std::env::var("ECHORELAY_AUTO_START_WECOM").unwrap_or_default() == "true"
+                        && std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE").is_err()
                 } else {
-                    false
+                    std::env::var("ECHORELAY_AUTO_START_WECOM").unwrap_or_default() != "false"
+                        && std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE").is_err()
+                };
+                let status = if auto_start {
+                    start_wecom_bridge(app.handle(), &state)
+                } else if resolve_wecom_helper(app.handle()).is_none() {
+                    WecomBridgeStatus::MissingHelper
+                } else {
+                    WecomBridgeStatus::Stopped
                 };
                 MenuItem::with_id(
                     app,
                     "wecom_toggle",
-                    if running {
-                        "企业微信本机桥：运行中（点击停止）"
-                    } else {
-                        "企业微信本机桥：已停止（点击启动）"
-                    },
+                    wecom_toggle_menu_label(
+                        status,
+                        cfg!(target_os = "windows"),
+                        wecom_win_send_opted_in(),
+                    ),
                     true,
                     None::<&str>,
                 )?
@@ -839,6 +955,7 @@ pub fn run() {
                     app,
                     &[
                         &open_main,
+                        &quick_draft,
                         &toggle_overlay,
                         &sep1,
                         &presence_away,
@@ -858,11 +975,38 @@ pub fn run() {
                 )?
             };
 
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "windows")]
+            let menu = {
+                let sep_win = PredefinedMenuItem::separator(app)?;
+                Menu::with_items(
+                    app,
+                    &[
+                        &open_main,
+                        &quick_draft,
+                        &toggle_overlay,
+                        &sep1,
+                        &presence_away,
+                        &presence_active,
+                        &presence_focus,
+                        &sep2,
+                        &privacy_sender,
+                        &privacy_count,
+                        &privacy_full,
+                        &kill_switch,
+                        &sep_win,
+                        &wecom_toggle_item,
+                        &sep3,
+                        &quit,
+                    ],
+                )?
+            };
+
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let menu = Menu::with_items(
                 app,
                 &[
                     &open_main,
+                    &quick_draft,
                     &toggle_overlay,
                     &sep1,
                     &presence_away,
@@ -885,6 +1029,7 @@ pub fn run() {
                     let state_ref = state.clone();
                     move |app, event| match event.id.as_ref() {
                         "open_main" => show_main_window_internal(app, None),
+                        "quick_draft" => show_main_window_quick_draft(app),
                         "toggle_overlay" => {
                             if let Some(ov) = app.get_webview_window("overlay") {
                                 if ov.is_visible().unwrap_or(false) {
@@ -934,14 +1079,14 @@ pub fn run() {
                             state_ref.api_base_url.clone(),
                             state_ref.api_token.clone(),
                         ),
-                        #[cfg(target_os = "macos")]
+                        #[cfg(any(target_os = "macos", target_os = "windows"))]
                         "wecom_toggle" => {
-                            let running = toggle_wecom_bridge_macos(app, &state_ref);
-                            let _ = wecom_toggle_item.set_text(if running {
-                                "企业微信本机桥：运行中（点击停止）"
-                            } else {
-                                "企业微信本机桥：已停止（点击启动）"
-                            });
+                            let status = toggle_wecom_bridge(app, &state_ref);
+                            let _ = wecom_toggle_item.set_text(wecom_toggle_menu_label(
+                                status,
+                                cfg!(target_os = "windows"),
+                                wecom_win_send_opted_in(),
+                            ));
                         }
                         #[cfg(target_os = "macos")]
                         "wecom_ax" => {
@@ -979,7 +1124,7 @@ pub fn run() {
             // when not yet trusted so EchoRelay appears directly in System Settings -> Accessibility.
             #[cfg(target_os = "macos")]
             if std::env::var("ECHORELAY_DESKTOP_SMOKE_FILE").is_err() {
-                if let Some(ax_bin) = resolve_resource_file(app.handle(), "wecom/wecom-ax") {
+                if let Some(ax_bin) = resolve_wecom_helper(app.handle()) {
                     std::thread::spawn(move || {
                         std::thread::sleep(Duration::from_millis(1200));
                         let _ = Command::new(ax_bin).args(["status", "--prompt"]).status();
@@ -1069,5 +1214,56 @@ mod tests {
         let (x, y) = compute_overlay_top_right(0.0, 0.0, 1920.0, 356.0, 38.0, 16.0);
         assert_eq!(x, 1548.0);
         assert_eq!(y, 38.0);
+    }
+
+    #[test]
+    fn rejects_missing_or_unusable_wecom_helper() {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("echorelay-helper-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("helper");
+        assert!(!wecom_helper_usable(&helper));
+        assert!(!wecom_helper_usable(&dir));
+        fs::write(&helper, b"").unwrap();
+        assert!(!wecom_helper_usable(&helper));
+        fs::write(&helper, b"fixture, never executed").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(!wecom_helper_usable(&helper));
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(wecom_helper_usable(&helper));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn formats_os_specific_wecom_bridge_tray_labels() {
+        use WecomBridgeStatus::*;
+        for windows in [false, true] {
+            assert!(wecom_toggle_menu_label(MissingHelper, windows, false).contains("请重新安装"));
+            assert!(wecom_toggle_menu_label(StartFailed, windows, false).contains("点击重试"));
+        }
+        assert_eq!(
+            wecom_toggle_menu_label(Running, false, false),
+            "企业微信本机桥：运行中（点击停止）"
+        );
+        assert_eq!(
+            wecom_toggle_menu_label(Stopped, false, false),
+            "企业微信本机桥：已停止（点击启动）"
+        );
+        assert_eq!(
+            wecom_toggle_menu_label(Stopped, true, false),
+            "企业微信本机桥（只读）：已停止（点击启动）"
+        );
+        assert_eq!(
+            wecom_toggle_menu_label(Running, true, false),
+            "企业微信本机桥（只读）：运行中（点击停止）"
+        );
+        assert_eq!(
+            wecom_toggle_menu_label(Running, true, true),
+            "企业微信本机桥：运行中（点击停止）"
+        );
     }
 }

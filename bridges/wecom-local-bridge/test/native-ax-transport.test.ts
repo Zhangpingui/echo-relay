@@ -17,7 +17,13 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
     ];
     const messagesByChat: Record<string, WeComAxMessageItem[]> = {
       张敏: [
-        { direction: "inbound", sender: "张敏", text: "昨天那份文档看到了", msg_type: "text", time_text: "09:00" },
+        {
+          direction: "inbound",
+          sender: "张敏",
+          text: "昨天那份文档看到了",
+          msg_type: "text",
+          time_text: "09:00",
+        },
       ],
       项目研发群: [
         { direction: "inbound", sender: "林工", text: "早安", msg_type: "text", time_text: "09:01" },
@@ -27,13 +33,19 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
     const runner: AxCommandRunner = async (args) => {
       if (args[0] === "chats") {
         pollRound += 1;
-        return { ok: true, count: chatsState.length, chats: chatsState };
+        return { ok: true, context_id: "process", count: chatsState.length, chats: chatsState };
       }
-      if (args[0] === "read") {
+      if (args[0] === "read-verified") {
         const chatName = args[1];
         return {
           ok: true,
           chat_name: chatName,
+          active_header: chatName,
+          at_bottom: true,
+          verified: true,
+          context_id: "process",
+          subtitle: chatsState.find((r) => r.name === chatName)!.subtitle,
+          tail_token: "test",
           messages: messagesByChat[chatName] ?? [],
         };
       }
@@ -42,7 +54,7 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
 
     const transport = new NativeAxWeComTransport({
       stateDbPath: ":memory:",
-      dryRun: true,
+      dryRun: false, // Only a synthetic runner can receive these live-read requests.
       execRunner: runner,
     });
 
@@ -98,123 +110,114 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
     }
   });
 
-  it("findMatchingContacts surfaces duplicate display names and sendText enforces dry-run and propagates AMBIGUOUS_TARGET", async () => {
+  it("surfaces duplicate names without granting either a name-only dry-run receipt", async () => {
     const calls: string[][] = [];
-    const runner: AxCommandRunner = async (args) => {
-      calls.push(args);
-      if (args[0] === "chats") {
+    const transport = new NativeAxWeComTransport({
+      stateDbPath: ":memory:",
+      dryRun: true,
+      execRunner: async (args) => {
+        calls.push(args);
         return {
           ok: true,
+          context_id: "process",
           chats: [
             { name: "张伟", subtitle: "研发一部" },
             { name: "张伟", subtitle: "市场部" },
           ],
         };
-      }
-      if (args[0] === "send" && args[1] === "张伟" && !args.includes("--subtitle")) {
-        return {
-          ok: false,
-          error_code: "AMBIGUOUS_TARGET",
-          error_message: "存在多个同名联系人",
-        };
-      }
-      if (args[0] === "send" && args[1] === "张伟" && args.includes("--subtitle")) {
-        return {
-          ok: true,
-          dry_run: args.includes("--dry-run"),
-          external_sent_id: "wecom_ax_dryrun_test123",
-        };
-      }
-      return { ok: false, error_code: "UNKNOWN" };
-    };
-
-    const transport = new NativeAxWeComTransport({
-      stateDbPath: ":memory:",
-      dryRun: true,
-      execRunner: runner,
+      },
     });
-
     try {
       const candidates = await transport.findMatchingContacts("张伟", "");
       assert.equal(candidates.length, 2);
-
-      const blocked = await transport.sendText(
-        { externalId: "张伟", displayName: "张伟", disambiguationHint: "" },
-        "你好",
-        "human_approved",
-      );
-      assert.equal(blocked.ok, false);
-      assert.equal(blocked.errorCode, "AMBIGUOUS_TARGET");
-
-      const okDry = await transport.sendText(
-        { externalId: "张伟", displayName: "张伟", disambiguationHint: "研发一部" },
-        "收到，我核对一下",
-        "human_approved",
-      );
-      assert.equal(okDry.ok, true);
-      assert.equal(okDry.externalSentId, "wecom_ax_dryrun_test123");
-      assert.ok(
-        calls.some((c) => c[0] === "send" && c.includes("--subtitle") && c.includes("--dry-run")),
+      for (const hint of ["", "研发一部"]) {
+        const blocked = await transport.sendText(
+          { externalId: "张伟", displayName: "张伟", disambiguationHint: hint },
+          "收到，我核对一下",
+          "human_approved",
+        );
+        assert.equal(blocked.ok, false);
+        assert.equal(blocked.errorCode, "AX_GUARD_REQUIRED");
+        assert.equal(blocked.externalSentId, null);
+      }
+      assert.deepEqual(
+        calls.map((c) => c[0]),
+        ["chats"],
       );
     } finally {
       transport.close();
     }
   });
 
-  it("serializes concurrent pollNewMessages and sendText via axLock so WeCom UI is never raced", async () => {
+  it("serializes concurrent pollNewMessages and guarded sendText via axLock", async () => {
     const timeline: string[] = [];
     let inFlight = 0;
     let maxConcurrent = 0;
-
+    let unread = 0;
     const runner: AxCommandRunner = async (args) => {
       inFlight += 1;
       maxConcurrent = Math.max(maxConcurrent, inFlight);
-      timeline.push(`start:${args[0]}`);
-      await new Promise((r) => setTimeout(r, 25));
-      timeline.push(`end:${args[0]}`);
+      timeline.push("start:" + args[0]);
+      await new Promise((r) => setTimeout(r, 10));
+      timeline.push("end:" + args[0]);
       inFlight -= 1;
-
-      if (args[0] === "chats") {
+      if (args[0] === "chats")
         return {
           ok: true,
-          chats: [{ name: "陈工", subtitle: "", preview: "在吗", unread_count: 1 }],
+          context_id: "process",
+          chats: [{ name: "陈工", subtitle: "", preview: "在吗", unread_count: unread }],
         };
-      }
-      if (args[0] === "read") {
-        return { ok: true, chat_name: "陈工", messages: [] };
-      }
-      if (args[0] === "send") {
-        return { ok: true, dry_run: true, external_sent_id: "wecom_ax_dryrun_mutex" };
-      }
-      return { ok: false, error_code: "UNKNOWN" };
+      if (args[0] === "read-verified")
+        return {
+          ok: true,
+          context_id: "process",
+          chat_name: "陈工",
+          subtitle: "",
+          at_bottom: true,
+          verified: true,
+          active_header: "陈工",
+          tail_token: "fixture",
+          messages: [{ direction: "inbound", text: "在吗", msg_type: "text" }],
+        };
+      if (args[0] === "send-verified")
+        return { ok: true, delivery_state: "local_visible", external_sent_id: "mock-receipt" };
+      return { ok: false };
     };
-
     const transport = new NativeAxWeComTransport({
       stateDbPath: ":memory:",
-      dryRun: true,
+      dryRun: false,
       execRunner: runner,
     });
-
     try {
+      await transport.pollNewMessages();
+      unread++;
+      const [frame] = await transport.pollNewMessages();
+      transport.confirmInbound(frame.event_id);
+      timeline.length = 0;
       const [pollRes, sendRes] = await Promise.all([
         transport.pollNewMessages(),
         transport.sendText(
-          { externalId: "陈工", displayName: "陈工", disambiguationHint: "" },
+          { externalId: frame.contact.external_id, displayName: "陈工", disambiguationHint: "" },
           "收到，马上看",
           "human_approved",
+          {
+            triggerExternalMsgId: frame.external_msg_id,
+            idempotencyKey: "mutex",
+            deadlineMs: Date.now() + 5000,
+            isCurrent: () => true,
+          },
         ),
       ]);
       assert.equal(pollRes.length, 0);
       assert.equal(sendRes.ok, true);
       assert.equal(maxConcurrent, 1, "AX subprocess calls must never overlap");
-      // poll's chats + read must finish completely before send starts
       assert.deepEqual(timeline, [
         "start:chats",
         "end:chats",
-        "start:read",
-        "end:read",
-        "start:send",
-        "end:send",
+        "start:chats",
+        "end:chats",
+        "start:send-verified",
+        "end:send-verified",
       ]);
     } finally {
       transport.close();
@@ -223,20 +226,36 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
 
   it("never re-emits older historical rows when direction/time_text shifts above already-seen tail messages, while still emitting repeated tail phrases", async () => {
     let chatsState: WeComAxChatItem[] = [
-      { name: "王敏", subtitle: "", preview: "收到", unread_count: 1 },
+      { name: "王敏", selected: true, subtitle: "", preview: "收到", unread_count: 1 },
     ];
     let messagesState: WeComAxMessageItem[] = [
-      { direction: "outbound", sender: "Me", text: "等我弄好了发群里", msg_type: "text", time_text: "1:00" },
+      {
+        direction: "outbound",
+        sender: "Me",
+        text: "等我弄好了发群里",
+        msg_type: "text",
+        time_text: "1:00",
+      },
       { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "1:01" },
       { direction: "outbound", sender: "Me", text: "收到", msg_type: "text", time_text: "1:02" },
     ];
 
     const runner: AxCommandRunner = async (args) => {
       if (args[0] === "chats") {
-        return { ok: true, count: chatsState.length, chats: chatsState };
+        return { ok: true, context_id: "process", count: chatsState.length, chats: chatsState };
       }
-      if (args[0] === "read") {
-        return { ok: true, chat_name: "王敏", messages: messagesState };
+      if (args[0] === "read-verified") {
+        return {
+          ok: true,
+          chat_name: "王敏",
+          messages: messagesState,
+          at_bottom: true,
+          verified: true,
+          context_id: "process",
+          subtitle: "",
+          active_header: "王敏",
+          tail_token: "fixture",
+        };
       }
       return { ok: false, error_code: "UNKNOWN" };
     };
@@ -253,9 +272,15 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
 
       // Tick 2: Simulate midnight relabeling ("1:00" -> "昨天 1:00") AND an older message above tail
       // shifting direction, PLUS a brand-new repeated phrase "好的" at the very bottom tail!
-      chatsState = [{ name: "王敏", subtitle: "", preview: "好的", unread_count: 1 }];
+      chatsState = [{ name: "王敏", selected: true, subtitle: "", preview: "好的", unread_count: 1 }];
       messagesState = [
-        { direction: "inbound", sender: "王敏", text: "等我弄好了发群里", msg_type: "text", time_text: "昨天 1:00" },
+        {
+          direction: "inbound",
+          sender: "王敏",
+          text: "等我弄好了发群里",
+          msg_type: "text",
+          time_text: "昨天 1:00",
+        },
         { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "昨天 1:01" },
         { direction: "outbound", sender: "Me", text: "收到", msg_type: "text", time_text: "昨天 1:02" },
         { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "00:05" },
@@ -268,7 +293,7 @@ describe("NativeAxWeComTransport (Open-Source Built-in macOS AX Engine)", () => 
 
       // Tick 3: Simulate viewport sliding down (oldest rows pushed off top + timestamp header changing
       // "昨天 1:01" -> "昨天 1:02" -> "") AND another repeated "好的" at the bottom tail (unread 1 -> 2)!
-      chatsState = [{ name: "王敏", subtitle: "", preview: "好的", unread_count: 2 }];
+      chatsState = [{ name: "王敏", selected: true, subtitle: "", preview: "好的", unread_count: 2 }];
       messagesState = [
         { direction: "outbound", sender: "Me", text: "收到", msg_type: "text", time_text: "" },
         { direction: "inbound", sender: "王敏", text: "好的", msg_type: "text", time_text: "昨天 1:02" },

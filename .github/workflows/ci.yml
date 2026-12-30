@@ -22,17 +22,26 @@ jobs:
           node-version: "24"
           cache: "npm"
 
+      - name: Setup Rust stable (native UIA helper crate tests & Windows build)
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install dependencies
         run: npm ci
 
       - name: Build all 6 workspaces
         run: npm run build
 
+      - name: Test native Windows UIA helper crate (wecom-uia)
+        run: cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml
+
       - name: Typecheck all 6 workspaces
         run: npm run typecheck
 
       - name: Run full unit & integration test suite
         run: npm test
+
+      - name: Smoke test production server, web, approval and loopback OneBot
+        run: npm run smoke
 
       - name: Run security red-team suite
         run: npm run test:security
@@ -54,33 +63,24 @@ jobs:
 
       - name: Smoke-test Docker container (server :4100 + web :3100)
         run: |
+          set -eu
+          export ECHORELAY_ADMIN_TOKEN="$(openssl rand -hex 32)"
           docker run -d --name echo-relay-ci \
-            -p 4100:4100 -p 3100:3100 \
-            -e ECHORELAY_SEED_DEMO=false \
-            echo-relay:ci
-
-          ok=0
-          for i in $(seq 1 30); do
-            s_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:4100/api/v1/channels || echo 000)
-            w_code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:3100 || echo 000)
-            if [ "$s_code" = "200" ] && [ "$w_code" = "200" ]; then
-              ok=1
-              break
-            fi
-            sleep 1
-          done
-
-          if [ "$ok" != "1" ]; then
-            echo "Docker smoke test failed (server=$s_code web=$w_code)"
-            docker logs echo-relay-ci
-            docker rm -f echo-relay-ci || true
-            exit 1
-          fi
-
-          contacts=$(curl -s http://127.0.0.1:4100/api/v1/contacts)
-          echo "Docker contacts payload: $contacts"
-          echo "$contacts" | grep -q '"contacts":\[\]'
-          docker rm -f echo-relay-ci
+            -p 127.0.0.1:4100:4100 -p 127.0.0.1:3100:3100 \
+            -e ECHORELAY_ADMIN_TOKEN -e ECHORELAY_SEED_DEMO=false echo-relay:ci
+          trap 'docker logs echo-relay-ci && docker rm -f echo-relay-ci' EXIT
+          api=http://127.0.0.1:4100/api/v1
+          # Docker can accept TCP before Node is ready, then close without an HTTP response.
+          curl --retry-all-errors --retry 20 --retry-delay 1 --max-time 5 -fsS "$api/health" | grep -q '"authRequired":true'
+          curl --retry-all-errors --retry 20 --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:3100/ -o /tmp/echo-web.html
+          grep -q 'name="echorelay-api"' /tmp/echo-web.html
+          test "$(curl -s -o /dev/null -w "%{http_code}" "$api/contacts")" = "401"
+          curl -fsS -H "Authorization: Bearer $ECHORELAY_ADMIN_TOKEN" "$api/contacts" | grep -q '"contacts":\[\]'
+          curl -fsS -X PATCH -H "Authorization: Bearer $ECHORELAY_ADMIN_TOKEN" -H "Content-Type: application/json" \
+            -d '{"debounceMs":0}' "$api/settings" > /dev/null
+          curl -fsS -H "Authorization: Bearer $ECHORELAY_ADMIN_TOKEN" -H "Content-Type: application/json" \
+            -d '{"contactExternalId":"demo","contactName":"Demo","content":"Hello"}' \
+            "$api/simulator/inject" | grep -q '"status":"pending"'
 
   desktop-check:
     runs-on: ubuntu-latest
@@ -104,8 +104,6 @@ jobs:
 
       - name: Build static web export & Node 24 sidecar bundles
         run: |
-          npm --workspace=@echo-relay/shared run build
-          npm --workspace=@echo-relay/agent-runtime run build
           npm run desktop:web
           test -f apps/web/out/index.html
           test -f apps/web/out/overlay/index.html
@@ -115,8 +113,8 @@ jobs:
         run: |
           TMP_RUN=$(mktemp -d)
           cp apps/desktop/src-tauri/resources/server/server.mjs "$TMP_RUN/server.mjs"
-          TOKEN="ci-desktop-token-9911"
-          (cd "$TMP_RUN" && ECHORELAY_DESKTOP_MODE=true ECHORELAY_DESKTOP_TOKEN="$TOKEN" ECHORELAY_ALLOW_DYNAMIC_PORT=true ECHORELAY_DB_PATH="$TMP_RUN/test.db" PORT=0 node "$TMP_RUN/server.mjs" > "$TMP_RUN/srv.log" 2>&1) &
+          TOKEN="$(openssl rand -hex 32)"
+          (cd "$TMP_RUN" && exec env ECHORELAY_DESKTOP_MODE=true ECHORELAY_DESKTOP_TOKEN="$TOKEN" ECHORELAY_ALLOW_DYNAMIC_PORT=true ECHORELAY_DB_PATH="$TMP_RUN/test.db" PORT=0 node "$TMP_RUN/server.mjs" > "$TMP_RUN/srv.log" 2>&1) &
           SPID=$!
           for i in $(seq 1 25); do
             if grep -q "ECHORELAY_READY" "$TMP_RUN/srv.log" 2>/dev/null; then break; fi
@@ -134,4 +132,4 @@ jobs:
 
       - name: Run Rust Tauri 2 unit tests
         working-directory: apps/desktop/src-tauri
-        run: cargo test
+        run: cargo test --locked

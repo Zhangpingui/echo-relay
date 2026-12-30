@@ -4,7 +4,9 @@
 
 ---
 
-## 1. SQLite 核心表结构（7 张主表 + 2 张 FTS5 索引表）
+## 1. 初版 SQLite 核心表结构
+
+以下 SQL 用来说明早期设计，安装时由服务端自动建表和迁移。当前结构（包括待拟稿队列 `draft_queue`）见 [database.ts](../apps/server/src/db/database.ts)，读写规则见 [repository.ts](../apps/server/src/db/repository.ts)，实际请求和响应格式见 [共享协议](../packages/shared/src/index.ts)。工作台只显示保存凭据的掩码，数据库文件仍可能含有密钥原文。
 
 ```sql
 -- 1. 通道实例表：管理模拟器、飞书、企微、外部 Bridge 等通道配置与健康状态
@@ -17,7 +19,7 @@ CREATE TABLE IF NOT EXISTS channels (
     privacy_domain  TEXT NOT NULL DEFAULT 'personal', -- 'work' | 'personal' (隔离跨域记忆检索)
     llm_profile_id  TEXT NOT NULL DEFAULT 'default',  -- 绑定 pi-ai 模型路由（支持本地 Ollama / 云端）
     default_mode    TEXT NOT NULL DEFAULT 'draft', -- 'auto' | 'draft' | 'observe' | 'mute'
-    config_json     TEXT NOT NULL DEFAULT '{}',    -- 脱敏配置（凭据优先读 env 或本地安全存储）
+    config_json     TEXT NOT NULL DEFAULT '{}',    -- 通道配置，可含本机保存的凭据
     last_heartbeat  TEXT,
     created_at      TEXT NOT NULL,
     updated_at      TEXT NOT NULL

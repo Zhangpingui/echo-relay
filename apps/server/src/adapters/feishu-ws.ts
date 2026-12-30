@@ -9,7 +9,7 @@ import type {
   PolishPreset,
 } from "@echo-relay/shared";
 import { HttpStatusError } from "../pipeline/orchestrator.js";
-import type { ChannelAdapter, SendMessageParams, SendMessageResult } from "./base.js";
+import { unknownSendOutcome, type ChannelAdapter, type SendMessageParams, type SendMessageResult } from "./base.js";
 
 // ── Feishu Event Normalization (FR-12.1, SEC-13, TC-108) ───────────────────────
 
@@ -105,7 +105,8 @@ export function parseFeishuReceiveEvent(
 
   const sender = payload.event?.sender;
   const message = payload.event?.message;
-  if (!message || !message.message_id || !message.chat_id) {
+  if (typeof message?.message_id !== "string" || !message.message_id.trim() ||
+      typeof message.chat_id !== "string" || !message.chat_id.trim()) {
     return null;
   }
 
@@ -119,7 +120,7 @@ export function parseFeishuReceiveEvent(
     return null;
   }
 
-  const chatType: ChatType = message.chat_type === "group" ? "group" : "direct";
+  const chatType: ChatType = message.chat_type === "group" || message.chat_type === "topic" ? "group" : "direct";
   const rawMessageType = message.message_type ?? "unknown";
   const msgType = normalizeFeishuMsgType(rawMessageType);
 
@@ -175,7 +176,7 @@ export function parseFeishuReceiveEvent(
         : rawCreateTime
       : null;
   const timestamp =
-    normalizedMs !== null ? new Date(normalizedMs).toISOString() : new Date().toISOString();
+    normalizedMs !== null && normalizedMs <= 8.64e15 ? new Date(normalizedMs).toISOString() : new Date().toISOString();
 
   return {
     channelId: options.channelId ?? "feishu-main",
@@ -279,7 +280,9 @@ export function buildFeishuApprovalCard(
       tag: "div",
       text: {
         tag: "lark_md",
-        content: `**对方来信（${contactName}）**:\n> ${action.triggerSummary.replace(/\n/g, "\n> ")}`,
+        content: suppressSensitiveOutbound
+          ? "🔒 已隐藏高风险来信，请在本机工作台查看。"
+          : `**对方来信（${contactName}）**:\n> ${action.triggerSummary.replace(/\n/g, "\n> ")}`,
       },
     },
     {
@@ -394,6 +397,9 @@ export interface FeishuCardActionPayload {
   challenge?: string;
   token?: string;
   header?: { token?: string };
+  operator?: { open_id?: string };
+  open_id?: string;
+  event?: Pick<FeishuCardActionPayload, "operator" | "action">;
   action?: {
     value?: {
       op?: string;
@@ -438,9 +444,10 @@ export async function handleFeishuCardAction(
   payload: FeishuCardActionPayload,
   orchestrator: FeishuCardActionOrchestrator,
   verificationToken?: string,
+  ownerOpenId?: string,
 ): Promise<FeishuCardActionResult> {
   // P1-4: Verify token BEFORE answering challenge
-  const incomingToken = payload.token ?? payload.header?.token;
+  const incomingToken = payload.header?.token ?? payload.token;
   if (verificationToken && incomingToken !== verificationToken) {
     return {
       statusCode: 401,
@@ -452,7 +459,12 @@ export async function handleFeishuCardAction(
     return { statusCode: 200, body: { challenge: payload.challenge } };
   }
 
-  const val = payload.action?.value ?? {
+  const operator = payload.event?.operator?.open_id ?? payload.operator?.open_id ?? payload.open_id;
+  if (ownerOpenId && operator !== ownerOpenId) {
+    return { statusCode: 403, body: { ok: false, error: "只有指定的飞书审批人可以操作此卡片。" } };
+  }
+
+  const val = payload.event?.action?.value ?? payload.action?.value ?? {
     op: payload.op,
     actionId: payload.actionId,
     finalText: payload.finalText,
@@ -471,7 +483,7 @@ export async function handleFeishuCardAction(
   }
 
   const existing = orchestrator.getAction(val.actionId);
-  if (!existing) {
+  if (!existing || existing.channelId !== "feishu-main") {
     return {
       statusCode: 404,
       body: { ok: false, error: `Action '${val.actionId}' not found` },
@@ -498,7 +510,11 @@ export async function handleFeishuCardAction(
         finalText: existing.selectedDraft,
         polishTag: "feishu_card_approve",
       });
-      const banner = res.ok ? "✅ 已审批并发送" : `⚠️ 发送失败（${res.errorCode ?? "ERROR"}）`;
+      const banner = res.ok
+        ? "✅ 已审批并发送"
+        : res.errorCode === "SEND_OUTCOME_UNKNOWN"
+          ? "⚠️ 发送结果待核对，请查看原会话，勿重复发送。"
+          : `⚠️ 发送失败（${res.errorCode ?? "ERROR"}）`;
       const card = buildFeishuApprovalCard(res.action, banner);
       return {
         statusCode: 200,
@@ -578,6 +594,7 @@ const FEISHU_HTTP_TIMEOUT_MS = 10_000;
 export interface FeishuWSClientLike {
   start(params: { eventDispatcher: lark.EventDispatcher }): Promise<void>;
   close(params?: { force?: boolean }): void;
+  getConnectionStatus?(): { state: string };
 }
 
 export type FeishuWSClientFactory = (params: {
@@ -585,6 +602,11 @@ export type FeishuWSClientFactory = (params: {
   appSecret: string;
   domain: lark.Domain;
   loggerLevel: lark.LoggerLevel;
+  onReady: () => void;
+  onError: (err: Error) => void;
+  onReconnecting: () => void;
+  onReconnected: () => void;
+  handshakeTimeoutMs: number;
 }) => FeishuWSClientLike;
 
 export interface FeishuLongConnectionHooks {
@@ -634,18 +656,24 @@ export class FeishuAdapter implements ChannelAdapter {
   private readonly sendFn?: (params: SendMessageParams) => Promise<SendMessageResult>;
   private readonly wsClientFactory?: FeishuWSClientFactory;
   private readonly fetchFn?: typeof fetch;
+  private readonly configuredBotOpenId?: string;
   private wsClient: FeishuWSClientLike | null = null;
   private eventDispatcher: lark.EventDispatcher | null = null;
   private statusChangeHook?: (status: ChannelStatus, meta?: Record<string, unknown>) => void;
   private cachedToken: CachedTenantToken | null = null;
   private connected = false;
+  private stopped = false;
+  private generation = 0;
+  private connectAttempt = 0;
+  private cancelHandshake?: () => void;
 
   constructor(options: FeishuAdapterOptions = {}) {
     this.appId = options.appId ?? process.env.FEISHU_APP_ID;
     this.appSecret = options.appSecret ?? process.env.FEISHU_APP_SECRET;
     this.ownerOpenId = options.ownerOpenId ?? process.env.FEISHU_OWNER_OPEN_ID;
     this.verificationToken = options.verificationToken ?? process.env.FEISHU_VERIFICATION_TOKEN;
-    this.botOpenId = options.botOpenId ?? process.env.FEISHU_BOT_OPEN_ID;
+    this.configuredBotOpenId = (options.botOpenId ?? process.env.FEISHU_BOT_OPEN_ID)?.trim() || undefined;
+    this.botOpenId = this.configuredBotOpenId;
     this.domain =
       options.domain ?? (process.env.FEISHU_DOMAIN === "lark" ? "lark" : "feishu");
     this.allowOfflineMock = options.allowOfflineMock ?? false;
@@ -671,6 +699,7 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   verifyEventToken(payload: { token?: string; header?: { token?: string } }): boolean {
+    if (this.stopped) return false;
     if (!this.verificationToken) return true;
     const token = payload.token ?? payload.header?.token;
     return token === this.verificationToken;
@@ -691,7 +720,11 @@ export class FeishuAdapter implements ChannelAdapter {
     payload: FeishuCardActionPayload,
     orchestrator: FeishuCardActionOrchestrator,
   ): Promise<FeishuCardActionResult> {
-    return handleFeishuCardAction(payload, orchestrator, this.verificationToken);
+    if (this.stopped) return { statusCode: 403, body: { ok: false, error: "飞书连接已断开。" } };
+    if (!payload.challenge && !this.allowOfflineMock && !this.ownerOpenId?.trim()) {
+      return { statusCode: 403, body: { ok: false, error: "请先指定飞书审批人，或在主工作台操作。" } };
+    }
+    return handleFeishuCardAction(payload, orchestrator, this.verificationToken, this.ownerOpenId);
   }
 
   private async fetchTenantAccessToken(
@@ -736,7 +769,7 @@ export class FeishuAdapter implements ChannelAdapter {
         appSecret,
         domain,
         token: tokenJson.tenant_access_token,
-        expiresAtMs: Date.now() + Math.max(60, expireSec - 300) * 1000,
+        expiresAtMs: Date.now() + Math.max(0, expireSec - Math.min(300, expireSec / 2)) * 1000,
       };
     } catch (err) {
       if (err instanceof HttpStatusError) throw err;
@@ -761,15 +794,36 @@ export class FeishuAdapter implements ChannelAdapter {
     ) {
       return this.cachedToken.token;
     }
+    const generation = this.generation;
     const fresh = await this.fetchTenantAccessToken(this.appId, this.appSecret, this.domain);
+    if (generation !== this.generation) throw new HttpStatusError(409, "飞书连接已变更");
     this.cachedToken = fresh;
     return fresh.token;
+  }
+
+  private async getBotOpenId(token: CachedTenantToken | null): Promise<string | undefined> {
+    if (this.configuredBotOpenId || !token) return this.configuredBotOpenId;
+    try {
+      const response = await this.getFetch()(`${this.getApiBaseUrl(token.domain)}/open-apis/bot/v3/info`, {
+        headers: { Authorization: `Bearer ${token.token}` },
+        signal: AbortSignal.timeout(3_000),
+      });
+      const info = (await response.json()) as { code?: number; bot?: { open_id?: string } };
+      if (response.ok && info.code === 0 && typeof info.bot?.open_id === "string") {
+        return info.bot.open_id.trim() || undefined;
+      }
+    } catch {
+      // Direct messages remain usable. Do not treat arbitrary group mentions as ours.
+    }
+    return undefined;
   }
 
   async connectLongConnection(
     req: FeishuConnectRequest,
     hooks: FeishuLongConnectionHooks,
   ): Promise<{ appId: string; domain: "feishu" | "lark"; ownerOpenId?: string }> {
+    const attempt = ++this.connectAttempt;
+    this.cancelHandshake?.();
     const domain: "feishu" | "lark" = req.domain === "lark" ? "lark" : "feishu";
     const appId = req.appId.trim();
     const appSecret = req.appSecret.trim();
@@ -780,11 +834,15 @@ export class FeishuAdapter implements ChannelAdapter {
     if (req.validateRemote !== false) {
       verifiedToken = await this.fetchTenantAccessToken(appId, appSecret, domain);
     }
+    if (attempt !== this.connectAttempt) throw new HttpStatusError(409, "飞书连接已取消");
+    const botOpenId = await this.getBotOpenId(verifiedToken);
+    if (attempt !== this.connectAttempt) throw new HttpStatusError(409, "飞书连接已取消");
 
     const eventDispatcher = new lark.EventDispatcher({
       verificationToken: verificationToken ?? "",
     }).register({
       "im.message.receive_v1": async (data) => {
+        if (this.wsClient !== wsClient || !this.connected) return;
         const wrapped: FeishuReceiveEventPayload = {
           schema: "2.0",
           header: {
@@ -806,9 +864,15 @@ export class FeishuAdapter implements ChannelAdapter {
         }
       },
       "card.action.trigger": async (data: FeishuCardActionPayload) => {
+        if (this.wsClient !== wsClient || !this.connected) {
+          return { toast: { type: "warning", content: "飞书连接已变更，操作未执行。" } };
+        }
+        // SDK event.token is a card-update token, not the webhook verification token.
         const res = await hooks.onCardAction({
           ...data,
-          token: data.token ?? this.verificationToken,
+          token: verificationToken,
+          operator: data.event?.operator ?? data.operator,
+          action: data.event?.action ?? data.action,
         });
         if (res.body && typeof res.body === "object" && "card" in res.body) {
           return {
@@ -826,49 +890,67 @@ export class FeishuAdapter implements ChannelAdapter {
       },
     });
 
-    const sdkDomain = domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu;
-    const wsClient = this.wsClientFactory
-      ? this.wsClientFactory({
-          appId,
-          appSecret,
-          domain: sdkDomain,
-          loggerLevel: lark.LoggerLevel.warn,
-        })
-      : new lark.WSClient({
-          appId,
-          appSecret,
-          domain: sdkDomain,
-          loggerLevel: lark.LoggerLevel.warn,
-        });
-
-    // Cleanly close any prior long connection before starting the new one
-    if (this.wsClient) {
-      try {
-        this.wsClient.close({ force: true });
-      } catch {
-        // ignore
-      }
-      this.wsClient = null;
-      this.eventDispatcher = null;
-      this.connected = false;
-    }
+    // SDK start() returns after scheduling the handshake. Only onReady proves
+    // that Feishu accepted it. Keep the previous session until this one is ready.
+    let ready!: () => void;
+    let fail!: (err: Error) => void;
+    const handshake = new Promise<void>((resolve, reject) => {
+      ready = resolve;
+      fail = reject;
+    });
+    const changeStatus = (status: ChannelStatus) => {
+      if (this.wsClient !== wsClient) return;
+      this.connected = status === "online";
+      this.stopped = !this.connected;
+      this.generation++;
+      hooks.onStatusChange?.(status, { mode: "ws_long_connection" });
+    };
+    const options: Parameters<FeishuWSClientFactory>[0] = {
+      appId,
+      appSecret,
+      domain: domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu,
+      loggerLevel: lark.LoggerLevel.warn,
+      handshakeTimeoutMs: FEISHU_HTTP_TIMEOUT_MS,
+      onReady: ready,
+      onError: () => {
+        fail(new HttpStatusError(502, "飞书长连接握手失败，请检查订阅方式和应用权限。"));
+        changeStatus("offline");
+      },
+      onReconnecting: () => changeStatus("degraded"),
+      onReconnected: () => changeStatus("online"),
+    };
+    const wsClient: FeishuWSClientLike = this.wsClientFactory
+      ? this.wsClientFactory(options)
+      : new lark.WSClient(options);
+    const timer = setTimeout(() => {
+      fail(new HttpStatusError(504, "飞书长连接握手超时，请检查网络和订阅方式。"));
+    }, options.handshakeTimeoutMs);
+    const cancel = () => fail(new HttpStatusError(409, "飞书连接已取消"));
+    this.cancelHandshake = cancel;
 
     try {
-      await wsClient.start({ eventDispatcher });
+      void wsClient.start({ eventDispatcher }).then(() => {
+        // Earlier embedded clients complete the handshake in start() itself.
+        if (!wsClient.getConnectionStatus || wsClient.getConnectionStatus().state === "connected") ready();
+      }).catch(fail);
+      await handshake;
+      if (attempt !== this.connectAttempt) throw new HttpStatusError(409, "飞书连接已取消");
     } catch (err) {
-      try {
-        wsClient.close({ force: true });
-      } catch {
-        // ignore
-      }
+      wsClient.close({ force: true });
       if (err instanceof HttpStatusError) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new HttpStatusError(502, `飞书长连接启动失败: ${msg}`);
+      throw new HttpStatusError(502, "飞书长连接启动失败，请检查配置。");
+    } finally {
+      clearTimeout(timer);
+      if (this.cancelHandshake === cancel) this.cancelHandshake = undefined;
     }
 
+    const previous = this.wsClient;
+    this.generation++;
+    this.stopped = false;
     this.appId = appId;
     this.appSecret = appSecret;
     this.ownerOpenId = ownerOpenId;
+    this.botOpenId = botOpenId;
     this.verificationToken = verificationToken;
     this.domain = domain;
     this.cachedToken = verifiedToken;
@@ -876,6 +958,7 @@ export class FeishuAdapter implements ChannelAdapter {
     this.eventDispatcher = eventDispatcher;
     this.statusChangeHook = hooks.onStatusChange;
     this.connected = true;
+    previous?.close({ force: true });
 
     hooks.onStatusChange?.("online", {
       appId,
@@ -888,6 +971,10 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   stopLongConnection(): void {
+    this.connectAttempt++;
+    this.cancelHandshake?.();
+    this.generation++;
+    this.stopped = true;
     const existing = this.wsClient;
     this.wsClient = null;
     this.eventDispatcher = null;
@@ -903,15 +990,18 @@ export class FeishuAdapter implements ChannelAdapter {
     }
 
     this.statusChangeHook?.("offline", { mode: "ws_long_connection" });
+    this.statusChangeHook = undefined;
   }
 
   async pushApprovalCardToOwner(action: PendingAction): Promise<FeishuApprovalCardPushResult> {
-    if (!this.ownerOpenId || !this.isConfigured()) {
+    if (!this.connected || !this.ownerOpenId || !this.isConfigured()) {
       return { ok: false, skipped: true };
     }
 
     try {
+      const generation = this.generation;
       const token = await this.getValidTenantAccessToken(false);
+      if (generation !== this.generation) return { ok: false, skipped: true };
       const card = buildFeishuApprovalCard(action);
       const fetchImpl = this.getFetch();
       const controller = new AbortController();
@@ -940,10 +1030,10 @@ export class FeishuAdapter implements ChannelAdapter {
           data?: { message_id?: string };
           msg?: string;
         };
-        if (!res.ok || json.code !== 0) {
+        if (!res.ok || json.code !== 0 || !json.data?.message_id?.trim()) {
           return {
             ok: false,
-            errorCode: `FEISHU_CARD_ERR_${json.code ?? res.status}`,
+            errorCode: json.code === 0 ? "FEISHU_CARD_NO_RECEIPT" : `FEISHU_CARD_ERR_${json.code ?? res.status}`,
             errorMessage: json.msg ?? "Failed to push Feishu approval card",
           };
         }
@@ -964,8 +1054,13 @@ export class FeishuAdapter implements ChannelAdapter {
   }
 
   async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
+    const offline: SendMessageResult = {
+      ok: false, externalSentId: null, errorCode: "FEISHU_OFFLINE",
+      errorMessage: "飞书连接已断开或切换，请重新确认连接。",
+    };
+    if (this.stopped) return offline;
     if (this.sendFn) {
-      return this.sendFn(params);
+      return params.beforeDispatch?.() ?? this.sendFn(params);
     }
 
     // P1-4: Gate simulated offline send explicitly behind `allowOfflineMock`
@@ -986,8 +1081,13 @@ export class FeishuAdapter implements ChannelAdapter {
       };
     }
 
+    if (!this.connected) return offline;
     try {
+      const generation = this.generation;
       const token = await this.getValidTenantAccessToken(false);
+      if (generation !== this.generation) return offline;
+      const cancelled = params.beforeDispatch?.();
+      if (cancelled) return cancelled;
 
       // P1-4: Use chat_id whenever chatType === 'group' OR externalId starts with 'oc_'
       const receiveIdType =
@@ -1021,7 +1121,8 @@ export class FeishuAdapter implements ChannelAdapter {
           data?: { message_id?: string };
           msg?: string;
         };
-        if (!sendRes.ok || sendJson.code !== 0) {
+        if (!Number.isInteger(sendJson.code)) return unknownSendOutcome();
+        if (sendJson.code !== 0) {
           return {
             ok: false,
             externalSentId: null,
@@ -1030,12 +1131,11 @@ export class FeishuAdapter implements ChannelAdapter {
           };
         }
 
-        return {
-          ok: true,
-          externalSentId: sendJson.data?.message_id ?? `feishu_${randomUUID().slice(0, 12)}`,
-          errorCode: null,
-          errorMessage: null,
-        };
+        const messageId = sendJson.data?.message_id;
+        if (!sendRes.ok || typeof messageId !== "string" || !messageId.trim()) return unknownSendOutcome();
+        return { ok: true, externalSentId: messageId, errorCode: null, errorMessage: null };
+      } catch {
+        return unknownSendOutcome();
       } finally {
         clearTimeout(timer);
       }

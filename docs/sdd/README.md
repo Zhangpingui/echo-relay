@@ -29,6 +29,9 @@
 | **Phase 4** | 日常实战加固：群聊防插嘴、原生回复自动消待办+被动学习、办公/离开/静默时段、真实 RAG 降噪与 LLM 一键测通 | [phase-4/PRD.md](./phase-4/PRD.md) | [phase-4/TEST-SPEC.md](./phase-4/TEST-SPEC.md) | **已完成 · 全量测试通过** |
 | **Phase 5** | Tauri 2 一体化桌面端、桌面悬浮小图标与免切窗快捷审批（静态前端 + Node 24 Sidecar + `/overlay` + 跨平台打包） | [phase-5/PRD.md](./phase-5/PRD.md) | [phase-5/TEST-SPEC.md](./phase-5/TEST-SPEC.md) | **已完成 · 双轮 Codex 审查与实机验证通过** |
 | **Phase 6** | 活体工作进展记忆层与核心工作大盘（独立工作台账 + 两阶段增量对账 + 漂移队列 + 4 级 ACL + 方案 2 受控浅探 + PolicyGate 5 道新闸门） | [phase-6/PRD.md](./phase-6/PRD.md) | [phase-6/TEST-SPEC.md](./phase-6/TEST-SPEC.md) | **开发中 · 已冻结 v1.0 规格** |
+| **Phase 7** | macOS 企微来信核对、人工接管与发送回执 · [讨论及估算](./phase-7/DECISIONS.md) | [phase-7/PRD.md](./phase-7/PRD.md) | [phase-7/TEST-SPEC.md](./phase-7/TEST-SPEC.md) | [离线验证通过](./phase-7/COMPLETION-AUDIT.md) · [交互回放](./phase-7/企微消息捕捉与发送复核.html) · **实机与机主验收待确认** |
+| **Phase 8** | 统一企微本机桥、旧客户端只读接入与安全回退 · [切换手册](./phase-8/MIGRATION.md) | [phase-8/PRD.md](./phase-8/PRD.md) | [phase-8/TEST-SPEC.md](./phase-8/TEST-SPEC.md) | [离线验收记录](./phase-8/COMPLETION-AUDIT.md) · [接入示意](./phase-8/企微桥统一接入与验收.html) |
+| **Phase 9** | 开源部署、通道恢复与自动回复验收 | [phase-9/PRD.md](./phase-9/PRD.md) | [phase-9/TEST-SPEC.md](./phase-9/TEST-SPEC.md) | [部署与回复流程验收](./phase-9/COMPLETION-AUDIT.md) · [使用说明](../../README.md) |
 
 ---
 

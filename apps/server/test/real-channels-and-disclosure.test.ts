@@ -10,6 +10,7 @@ import {
   MASKED_API_KEY_PLACEHOLDER,
   type ServerSseEvent,
 } from "@echo-relay/shared";
+import { callbackFixture, callbackKey, callbackToken } from "./wecom-callback.fixture.js";
 import { buildServer } from "../src/app.js";
 
 function sleep(ms: number): Promise<void> {
@@ -472,6 +473,23 @@ describe("Real Channels & Deterministic Assistant Disclosure Tag", () => {
       assert.equal(fsChannel.config.appSecret, MASKED_API_KEY_PLACEHOLDER);
       assert.equal(fsChannel.config.verificationToken, MASKED_API_KEY_PLACEHOLDER);
 
+      // Approval on Feishu is scoped to the Feishu account. A simulation
+      // must neither post a real card nor accept edits through its webhook.
+      const beforeSimulation = fetchCalls.length;
+      const simulation = await srv.orchestrator.ingestMessage({
+        channelId: "sim-work", contactName: "合成来信", contactExternalId: "sim-person",
+        externalMsgId: "sim-no-card", content: "请垫付 3000 元",
+      });
+      assert.equal(simulation.action?.riskLevel, "L3");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(fetchCalls.length, beforeSimulation);
+      const rejectedCard = await srv.feishuAdapter.handleCardAction({
+        token: "verify-tok-secret", operator: { open_id: "ou_owner_999" },
+        op: "reject", actionId: simulation.action!.id,
+      }, srv.orchestrator);
+      assert.equal(rejectedCard.statusCode, 404);
+      assert.equal(srv.orchestrator.getAction(simulation.action!.id)?.status, "pending");
+
       // 3. Dispatch real WS im.message.receive_v1 event via EventDispatcher -> creates L2 action AND auto-pushes card to ownerOpenId!
       await (capturedDispatcher as lark.EventDispatcher).invoke(
         {
@@ -527,6 +545,7 @@ describe("Real Channels & Deterministic Assistant Disclosure Tag", () => {
             event_type: "card.action.trigger",
           },
           event: {
+            operator: { open_id: "ou_owner_999" },
             action: {
               value: {
                 op: "approve",
@@ -627,8 +646,8 @@ describe("Real Channels & Deterministic Assistant Disclosure Tag", () => {
           corpId: "ww123456",
           agentId: "1000002",
           corpSecret: "real-corp-secret",
-          token: "cb-tok",
-          encodingAesKey: "aes-key-secret-43chars",
+          token: callbackToken,
+          encodingAesKey: callbackKey,
           validateRemote: true,
         },
       });
@@ -658,22 +677,23 @@ describe("Real Channels & Deterministic Assistant Disclosure Tag", () => {
         "</xml>",
       ].join("");
 
+      const signed = callbackFixture(xmlBody);
       const evtRes = await srv.app.inject({
         method: "POST",
-        url: "/api/v1/adapters/wecom/events",
+        url: signed.url,
         headers: { "content-type": "application/xml" },
-        payload: xmlBody,
+        payload: signed.body,
       });
       assert.equal(evtRes.statusCode, 200);
-      const evtBody = evtRes.json();
-      assert.equal(evtBody.ok, true);
-      assert.equal(evtBody.ignored, false);
-      assert.ok(evtBody.action?.id);
+      assert.equal(evtRes.body, "success");
+      await srv.orchestrator.waitForIdle();
+      const [action] = srv.repo.listPendingActions({ channelId: "wecom-app" });
+      assert.ok(action?.id);
 
       // 4. Approve action -> dispatches real WeCom /cgi-bin/message/send WITH 【AI助手代回】 prefix!
       const approveRes = await srv.app.inject({
         method: "POST",
-        url: `/api/v1/actions/${evtBody.action.id}/approve`,
+        url: `/api/v1/actions/${action.id}/approve`,
         payload: { finalText: "在 B 座 401 会议室。" },
       });
       assert.equal(approveRes.statusCode, 200);

@@ -29,3 +29,23 @@ data/
 .DS_Store
 *.log
 npm-debug.log*
+
+# Native bridge and packaging outputs
+bridges/wecom-local-bridge/native/wecom-uia/target/
+*.dmg
+*.msi
+# Private runtime state and machine-specific verification
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.db-journal
+*.pem
+*.p12
+*.key
+.superpowers/
+docs/sdd/phase-8/LIVE-AUDIT.md
+docs/sdd/phase-8/live-evidence.json
+docs/sdd/phase-8/企微桥实机验收.html

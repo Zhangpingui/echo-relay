@@ -58,6 +58,7 @@ export function analyzeStyleFeedback(repo: EchoRelayRepository): AnalyzeStyleFee
     cList.push(fb);
     byContactTone.set(contactKey, cList);
 
+    if (repo.getContactById(fb.contactId)?.channelId === "wecom-local") continue;
     const relKey = `${fb.relationTag}::${tag}`;
     const rList = byRelationTone.get(relKey) ?? [];
     rList.push(fb);
@@ -129,7 +130,12 @@ export function analyzeStyleFeedback(repo: EchoRelayRepository): AnalyzeStyleFee
 
     const contact = repo.getContactById(fb.contactId);
     const channel = contact ? repo.getChannelById(contact.channelId) : null;
-    const scope = channel ? `domain:${channel.privacyDomain}` : "global";
+    const scope =
+      contact?.channelId === "wecom-local"
+        ? `contact:${contact.id}`
+        : channel
+          ? `domain:${channel.privacyDomain}`
+          : "global";
     const key = `${scope}::${normInstr}`;
 
     const bucket = byInstruction.get(key) ?? { raw: fb.userInstruction.trim(), scope, items: [] };
@@ -169,7 +175,12 @@ export function analyzeStyleFeedback(repo: EchoRelayRepository): AnalyzeStyleFee
 
     const contact = repo.getContactById(fb.contactId);
     const channel = contact ? repo.getChannelById(contact.channelId) : null;
-    const scope = channel ? `domain:${channel.privacyDomain}` : "global";
+    const scope =
+      contact?.channelId === "wecom-local"
+        ? `contact:${contact.id}`
+        : channel
+          ? `domain:${channel.privacyDomain}`
+          : "global";
     const key = `${scope}::${normFinal}`;
 
     const bucket = byFinalTemplate.get(key) ?? {
@@ -257,9 +268,10 @@ export function acceptLearningSuggestion(
         : transitioned.suggestionType === "faq_template"
           ? "faq"
           : "persona";
+    const owner = transitioned.contactId ? repo.getContactById(transitioned.contactId) : null;
     appliedMemory = repo.createMemory({
       memoryType,
-      scope: transitioned.scope || "global",
+      scope: owner?.channelId === "wecom-local" ? `contact:${owner.id}` : transitioned.scope || "global",
       title: transitioned.title,
       content: transitioned.content,
       priority: 80,

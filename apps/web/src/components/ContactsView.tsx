@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   Channel,
   Contact,
@@ -8,6 +8,7 @@ import type {
   Platform,
   RelationTag,
   ReplyMode,
+  SystemSettings,
   TonePreset,
   UpdateContactRequest,
   WorkItem,
@@ -18,15 +19,28 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Link2,
   Loader2,
+  RefreshCw,
   RotateCcw,
   Save,
   Search,
   Sparkles,
   Users,
+  X,
 } from "lucide-react";
-import { draftLatestForContact, updateContact } from "@/lib/api";
 import {
+  bindWeComContact,
+  draftLatestForContact,
+  getWeComLiveChats,
+  updateContact,
+  type WeComLiveChatItem,
+  type WeComLiveChatsResponse,
+} from "@/lib/api";
+import {
+  contactBindingKind,
+  channelSendHold,
+  hasRealModelBinding,
   RELATION_LABELS,
   REPLY_MODE_SHORT,
   TONE_LABELS,
@@ -35,6 +49,7 @@ import {
 interface ContactsViewProps {
   contacts: Contact[];
   channels: Channel[];
+  settings?: SystemSettings | null;
   workItems?: WorkItem[];
   onContactUpdated: (updated: Contact) => void;
   onDraftCreated?: (action: PendingAction) => void;
@@ -168,9 +183,24 @@ function formatChannelSource(channel: Channel | undefined): string {
   return channel.displayName.replace(/\s*\([^)]*\)\s*/g, "").trim();
 }
 
+export function autoReplyHold(channel: Channel | undefined, settings?: SystemSettings | null): string | null {
+  if (!channel) return "通道状态待核对";
+  const hold = channelSendHold(channel);
+  if (hold) return hold;
+  if (channel.platform !== "simulator" && settings && !hasRealModelBinding(channel, settings)) {
+    return "Mock 模型需人工确认";
+  }
+  if (settings?.globalKillSwitch) return "已全局熔断";
+  if (settings?.presenceMode === "focus" || (settings?.presenceMode === "active" && settings.l1OnlyWhenAway)) {
+    return "当前在位状态暂停自动回复";
+  }
+  return null;
+}
+
 export function ContactsView({
   contacts,
   channels,
+  settings,
   workItems = [],
   onContactUpdated,
   onDraftCreated,
@@ -186,12 +216,130 @@ export function ContactsView({
   const [savingId, setSavingId] = useState<string | null>(null);
   const [draftingId, setDraftingId] = useState<string | null>(null);
   const [savedFlashId, setSavedFlashId] = useState<string | null>(null);
+  const [liveChats, setLiveChats] = useState<WeComLiveChatsResponse | null>(null);
+  const liveChatRequest = useRef(0);
+  const [liveChatsLoading, setLiveChatsLoading] = useState<boolean>(false);
+  const [liveChatsError, setLiveChatsError] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState<boolean>(false);
+  const [pickerQuery, setPickerQuery] = useState<string>("");
+  const [bindingExternalId, setBindingExternalId] = useState<string | null>(null);
 
   const channelMap = useMemo(() => {
     const map = new Map<string, Channel>();
     for (const ch of channels) map.set(ch.id, ch);
     return map;
   }, [channels]);
+
+  const wecomLocalChannel = channelMap.get("wecom-local");
+  const wecomLocalOnline = wecomLocalChannel?.status === "online";
+  const wecomBridgeDryRun = useMemo(() => {
+    if (liveChats?.bridgeOnline) return liveChats.bridgeDryRun;
+    if (!wecomLocalChannel || wecomLocalChannel.status !== "online") return false;
+    const caps = wecomLocalChannel.config?.capabilities;
+    if (!caps || typeof caps !== "object") return false;
+    const rec = caps as Record<string, unknown>;
+    return rec.dry_run !== false || rec.send_text !== true;
+  }, [liveChats, wecomLocalChannel]);
+
+  const activeWeComExternalIds = useMemo<ReadonlySet<string> | null>(() => {
+    if (!wecomLocalOnline || !liveChats?.ok || !liveChats.activeExternalIds) return null;
+    return new Set(liveChats.activeExternalIds);
+  }, [liveChats, wecomLocalOnline]);
+
+  const wecomAutoHold = wecomBridgeDryRun
+    ? "本机桥只读，暂不代发"
+    : autoReplyHold(wecomLocalChannel, settings);
+
+  const loadWeComLiveChats = useCallback(async (refresh = true) => {
+    const request = ++liveChatRequest.current;
+    setLiveChatsLoading(true);
+    setLiveChatsError(null);
+    try {
+      const res = await getWeComLiveChats(refresh);
+      if (request === liveChatRequest.current) setLiveChats(res);
+    } catch (err) {
+      if (request !== liveChatRequest.current) return;
+      setLiveChats(null);
+      setLiveChatsError(err instanceof Error ? err.message : "读取企微会话列表失败");
+    } finally {
+      if (request === liveChatRequest.current) setLiveChatsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!wecomLocalOnline) {
+      liveChatRequest.current += 1;
+      setLiveChatsLoading(false);
+      setLiveChats(null);
+      return;
+    }
+    void loadWeComLiveChats(false);
+  }, [wecomLocalOnline, loadWeComLiveChats]);
+
+  const openWeComPicker = (initialQuery = "") => {
+    setPickerQuery(initialQuery);
+    setPickerOpen(true);
+    void loadWeComLiveChats(true);
+  };
+
+  const handleBindLiveChat = async (
+    item: WeComLiveChatItem,
+    replyMode: ReplyMode,
+    autoWhitelist: boolean,
+  ) => {
+    setBindingExternalId(item.externalId);
+    try {
+      const { contact } = await bindWeComContact({
+        externalId: item.externalId,
+        displayName: item.displayName,
+        disambiguationHint: item.disambiguationHint,
+        replyMode,
+        autoWhitelist,
+      });
+      onContactUpdated(contact);
+      resetRowDraft(contact.id);
+      setLiveChats((prev) =>
+        prev
+          ? {
+              ...prev,
+              chats: prev.chats.map((c) =>
+                c.externalId === item.externalId
+                  ? {
+                      ...c,
+                      boundContactId: contact.id,
+                      replyMode: contact.replyMode,
+                      autoWhitelist: contact.autoWhitelist,
+                    }
+                  : c,
+              ),
+            }
+          : prev,
+      );
+      onNotify(
+        contact.replyMode === "auto" && contact.autoWhitelist
+          ? `已保存「${contact.displayName}」的托管规则，${wecomAutoHold ?? "仅符合条件的 L1 消息可自动回复"}。`
+          : `已绑定「${contact.displayName}」（${REPLY_MODE_SHORT[contact.replyMode]}）`,
+        "success",
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "绑定企微联系人失败";
+      onNotify(msg, "error");
+      void loadWeComLiveChats(true);
+    } finally {
+      setBindingExternalId(null);
+    }
+  };
+
+  const filteredLiveChats = useMemo(() => {
+    const items = liveChats?.chats ?? [];
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (c) =>
+        c.displayName.toLowerCase().includes(q) ||
+        c.disambiguationHint.toLowerCase().includes(q),
+    );
+  }, [liveChats, pickerQuery]);
 
   const resolvePlatform = (contact: Contact): Platform =>
     channelMap.get(contact.channelId)?.platform ?? "wecom";
@@ -376,12 +524,13 @@ export function ContactsView({
 
   const handleSaveRow = async (contact: Contact) => {
     const draft = getRowDraft(contact);
+    const binding = contactBindingKind(contact, contacts, activeWeComExternalIds);
+    const canManage = binding !== "history" && binding !== "stale";
     const body: UpdateContactRequest = {
       relationTag: draft.relationTag,
-      replyMode: draft.replyMode,
-      autoWhitelist: draft.autoWhitelist,
+      ...(canManage ? { replyMode: draft.replyMode, autoWhitelist: draft.autoWhitelist } : {}),
       tonePreset: draft.tonePreset,
-      disambiguationHint: draft.disambiguationHint,
+      ...(binding ? {} : { disambiguationHint: draft.disambiguationHint.trim() }),
       customInstructions: draft.customInstructions,
       allowedProjectIds: draft.allowedProjectIds,
     };
@@ -395,7 +544,13 @@ export function ContactsView({
         () => setSavedFlashId((curr) => (curr === contact.id ? null : curr)),
         1500,
       );
-      onNotify(`已保存 ${updated.displayName}`, "success");
+      const hold = updated.channelId === "wecom-local"
+        ? wecomAutoHold
+        : autoReplyHold(channelMap.get(updated.channelId), settings);
+      const detail = updated.replyMode !== "auto" || !canManage ? ""
+        : !updated.autoWhitelist ? "，未勾选白名单，仍需人工确认"
+        : hold ? `，${hold}` : "，仅符合条件的 L1 消息可自动回复";
+      onNotify(`已保存 ${updated.displayName}${detail}`, "success");
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "保存失败", "error");
     } finally {
@@ -543,11 +698,23 @@ export function ContactsView({
               </div>
               <p className="text-[12.5px] leading-relaxed text-neutral-500">
                 {platformStats.onlineByPlatform[appFilter]
-                  ? "通道已在线，收到消息或导入历史会话后会自动归类到这里。"
+                  ? appFilter === "wecom" && wecomLocalOnline
+                    ? "企微本机桥已在线，可以直接从当前企微会话列表选择联系人绑定，无需等对方先发消息。"
+                    : "通道已在线，收到消息或导入历史会话后会自动归类到这里。"
                   : PLATFORM_APP_META[appFilter].connectHint}
               </p>
-              {onGoToSettingsChannels && (
-                <div className="pt-1">
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {appFilter === "wecom" && wecomLocalChannel && (
+                  <button
+                    type="button"
+                    onClick={() => openWeComPicker()}
+                    className="btn-primary"
+                  >
+                    <Link2 className="h-3.5 w-3.5" />
+                    <span>从企微列表绑定</span>
+                  </button>
+                )}
+                {onGoToSettingsChannels && (
                   <button
                     type="button"
                     onClick={onGoToSettingsChannels}
@@ -558,8 +725,8 @@ export function ContactsView({
                     </span>
                     <ArrowRight className="h-3.5 w-3.5" />
                   </button>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           ) : (
             <div className="space-y-2">
@@ -568,6 +735,18 @@ export function ContactsView({
                   ? "没有符合当前筛选条件的联系人"
                   : "暂无已同步联系人"}
               </div>
+              {!hasSubFilters && (
+                <div className="flex flex-wrap justify-center gap-2">
+                  {wecomLocalChannel && (
+                    <button type="button" onClick={() => openWeComPicker()} className="btn-secondary">
+                      <Link2 className="h-3.5 w-3.5" />从企微列表绑定
+                    </button>
+                  )}
+                  {onGoToSettingsChannels && (
+                    <button type="button" onClick={onGoToSettingsChannels} className="btn-secondary">配置消息通道</button>
+                  )}
+                </div>
+              )}
               {hasSubFilters && (
                 <button
                   type="button"
@@ -608,15 +787,37 @@ export function ContactsView({
                     {section.online ? "在线" : "离线"}
                   </span>
                 </div>
-                <div className="font-mono text-[11.5px] tabular-nums text-neutral-400">
-                  {section.items.length} 位
-                  {section.directCount > 0 && section.groupCount > 0
-                    ? ` · ${section.directCount} 私聊 · ${section.groupCount} 群聊`
-                    : section.groupCount > 0
-                      ? " · 群聊"
-                      : ""}
+                <div className="flex items-center gap-2.5">
+                  {section.platform === "wecom" && wecomLocalChannel && (
+                    <button
+                      type="button"
+                      onClick={() => openWeComPicker()}
+                      className="btn-secondary py-1 text-[12px]"
+                      title="直接从当前企业微信侧栏会话列表中选择任意联系人绑定，无需等对方先发消息"
+                    >
+                      <Link2 className="h-3.5 w-3.5 text-neutral-600" />
+                      <span>从企微列表绑定</span>
+                    </button>
+                  )}
+                  <div className="font-mono text-[11.5px] tabular-nums text-neutral-400">
+                    {section.items.length} 位
+                    {section.directCount > 0 && section.groupCount > 0
+                      ? ` · ${section.directCount} 私聊 · ${section.groupCount} 群聊`
+                      : section.groupCount > 0
+                        ? " · 群聊"
+                        : ""}
+                  </div>
                 </div>
               </div>
+
+              {section.platform === "wecom" && wecomBridgeDryRun && (
+                <div className="flex items-center gap-2 border-b border-amber-200/70 bg-amber-50/80 px-4 py-2 text-[12px] text-amber-900">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <span>
+                    企微本机桥当前处于只读保护模式：可绑定联系人并配置自动托管，但暂不会实际代发消息。
+                  </span>
+                </div>
+              )}
 
               {/* Contacts Under This App */}
               <div className="divide-y divide-black/[0.06]">
@@ -627,13 +828,19 @@ export function ContactsView({
                   const channel = channelMap.get(contact.channelId);
                   const platform = resolvePlatform(contact);
                   const sourceLabel = formatChannelSource(channel);
-                  const ambiguityReason = getAmbiguityReason(
+                  const binding = contactBindingKind(contact, contacts, activeWeComExternalIds);
+                  const historical = binding === "history";
+                  const staleBinding = binding === "stale";
+                  const ambiguityReason = binding ? null : getAmbiguityReason(
                     contact,
                     draft.disambiguationHint,
                   );
                   const isSaving = savingId === contact.id;
                   const justSaved = savedFlashId === contact.id;
                   const isGroup = contact.chatType === "group";
+                  const autoHold = contact.channelId === "wecom-local"
+                    ? wecomAutoHold ?? (binding && !activeWeComExternalIds ? "绑定待核对" : null)
+                    : autoReplyHold(channel, settings);
 
                   return (
                     <div key={contact.id} className="px-4 py-3.5">
@@ -668,6 +875,28 @@ export function ContactsView({
                               <span className="truncate text-[13.5px] font-medium text-neutral-950">
                                 {contact.displayName}
                               </span>
+                              {binding && (
+                                <span
+                                  className={
+                                    historical
+                                      ? "rounded bg-neutral-100 px-1.5 py-px text-[11px] text-neutral-500"
+                                      : staleBinding
+                                        ? "rounded bg-amber-50 px-1.5 py-px text-[11px] text-amber-800"
+                                        : "rounded bg-sky-50 px-1.5 py-px text-[11px] text-sky-700"
+                                  }
+                                  title={
+                                    staleBinding
+                                      ? "该会话编号已不在当前企微侧栏绑定中，无法代发，请重新绑定"
+                                      : undefined
+                                  }
+                                >
+                                  {historical
+                                    ? "历史记录"
+                                    : staleBinding
+                                      ? "绑定已失效"
+                                      : activeWeComExternalIds ? "本机绑定" : "绑定待核对"}
+                                </span>
+                              )}
                               {isGroup && (
                                 <span className="rounded bg-neutral-100 px-1.5 py-px text-[10.5px] text-neutral-500">
                                   群聊
@@ -690,20 +919,27 @@ export function ContactsView({
                               {sourceLabel ? ` · ${sourceLabel}` : ""} ·{" "}
                               {RELATION_LABELS[draft.relationTag]} ·{" "}
                               {TONE_LABELS[draft.tonePreset]}
-                              {draft.autoWhitelist && draft.replyMode === "auto"
-                                ? " · 白名单自动发"
-                                : ""}
+                              {staleBinding
+                                ? " · 原编号已失效，需重新绑定"
+                                : dirty
+                                  ? " · 有改动待保存"
+                                : !historical && draft.replyMode === "auto"
+                                  ? !draft.autoWhitelist
+                                    ? " · 未勾选白名单，仍需确认"
+                                    : ambiguityReason ? " · 重名待核实"
+                                    : autoHold ? ` · ${autoHold}` : " · 已授权白名单 L1 缓冲"
+                                  : ""}
                             </div>
                           </div>
                         </button>
 
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            disabled={draftingId !== null}
+                            disabled={draftingId !== null || dirty || isSaving}
                             onClick={() => void handleDraftLatest(contact)}
                             className="btn-secondary py-1 text-[12px]"
-                            title="基于该联系人最新消息立即调用大模型起草回复"
+                            title={dirty ? "请先保存或撤销联系人改动" : "为最新来信起草回复"}
                           >
                             {draftingId === contact.id ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
@@ -713,14 +949,29 @@ export function ContactsView({
                             <span>拟草稿</span>
                           </button>
 
-                          <select
+                          {historical ? (
+                            <span className="text-xs text-neutral-500">仅供参考</span>
+                          ) : staleBinding ? (
+                            <button
+                              type="button"
+                              onClick={() => openWeComPicker(contact.displayName)}
+                              className="btn-secondary border-amber-300 bg-amber-50/80 py-1 text-[12px] text-amber-900 hover:bg-amber-100/80"
+                            >
+                              <Link2 className="h-3 w-3" />
+                              <span>重新绑定</span>
+                            </button>
+                          ) : <select
                             aria-label={`${contact.displayName} 托管模式`}
                             value={draft.replyMode}
-                            onChange={(e) =>
+                            disabled={isSaving}
+                            onChange={(e) => {
+                              const replyMode = e.currentTarget.value as ReplyMode;
                               patchRowDraft(contact, {
-                                replyMode: e.target.value as ReplyMode,
-                              })
-                            }
+                                replyMode,
+                                ...(replyMode !== "auto" ? { autoWhitelist: false } : {}),
+                              });
+                              if (replyMode === "auto") setExpandedId(contact.id);
+                            }}
                             className="workbench-select py-1 text-[12px]"
                           >
                             {REPLY_MODE_OPTIONS.map((m) => (
@@ -728,12 +979,13 @@ export function ContactsView({
                                 {REPLY_MODE_SHORT[m]}
                               </option>
                             ))}
-                          </select>
+                          </select>}
 
                           {dirty && (
                             <>
                               <button
                                 type="button"
+                                disabled={isSaving}
                                 onClick={() => resetRowDraft(contact.id)}
                                 className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
                                 title="撤销"
@@ -742,7 +994,7 @@ export function ContactsView({
                               </button>
                               <button
                                 type="button"
-                                disabled={isSaving}
+                                disabled={savingId !== null || bindingExternalId !== null}
                                 onClick={() => void handleSaveRow(contact)}
                                 className="btn-primary py-1 text-[12px]"
                               >
@@ -766,7 +1018,16 @@ export function ContactsView({
                       </div>
 
                       {expanded && (
-                        <div className="mt-4 space-y-3 border-t border-black/[0.06] pt-4 pl-7">
+                        <fieldset disabled={isSaving} className="mt-4 space-y-3 border-t border-black/[0.06] pt-4 pl-7">
+                          {binding && (
+                            <p className="text-[12.5px] leading-5 text-neutral-600">
+                              {historical
+                                ? "旧历史可查看、拟稿。原有托管设置不会转给新会话，请在新的本机绑定上授权。"
+                                : staleBinding
+                                  ? "该会话编号已不在当前企微侧栏绑定中（会话滚出可见列表或重启企微后会触发安全换号），请点「重新绑定」建立新绑定。"
+                                  : "本机会话默认只拟草稿。要自动回复，请先核对姓名和部门，选择自动托管并勾选白名单，再保存。建议在企微中置顶长期托管的联系人。"}
+                            </p>
+                          )}
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                             <div>
                               <label className="mb-1 block text-[12px] text-neutral-500">
@@ -817,12 +1078,13 @@ export function ContactsView({
                               <input
                                 type="text"
                                 value={draft.disambiguationHint}
+                                readOnly={binding !== null}
                                 onChange={(e) =>
                                   patchRowDraft(contact, {
                                     disambiguationHint: e.target.value,
                                   })
                                 }
-                                placeholder="如：研发一部"
+                                placeholder={binding ? "企微未显示部门" : "如：研发一部"}
                                 className={`workbench-input py-1.5 text-[13px] ${
                                   ambiguityReason
                                     ? "border-rose-300 bg-rose-50/40"
@@ -854,6 +1116,7 @@ export function ContactsView({
                             />
                           </div>
 
+                          {!historical && !staleBinding && draft.replyMode === "auto" && <div className="space-y-1">
                           <label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-neutral-700">
                             <input
                               type="checkbox"
@@ -866,9 +1129,15 @@ export function ContactsView({
                               className="h-3.5 w-3.5 rounded accent-neutral-900"
                             />
                             <span>
-                              允许白名单 L1 缓冲自动回复（需配合「自动托管」模式）
+                              加入白名单，允许符合条件的 L1 消息在缓冲后自动回复
                             </span>
                           </label>
+                          <p className="text-[12px] text-amber-800">
+                            {!draft.autoWhitelist ? "未勾选白名单，保存后仍需人工确认。" :
+                              autoHold ? `${autoHold}。托管规则将保存，条件满足后才可能自动回复。` :
+                              "保存后，其他风险级别的消息仍需人工确认。"}
+                          </p>
+                          </div>}
 
                           {workItems.length > 0 && (() => {
                             const contactChannel = channels.find((ch) => ch.id === contact.channelId);
@@ -924,7 +1193,7 @@ export function ContactsView({
                               </div>
                             );
                           })()}
-                        </div>
+                        </fieldset>
                       )}
                     </div>
                   );
@@ -956,6 +1225,240 @@ export function ContactsView({
                 )}
               </div>
             )}
+        </div>
+      )}
+
+      {/* 4. Proactive Live WeCom Contact Binding Picker Modal */}
+      {pickerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px]"
+          onClick={() => setPickerOpen(false)}
+        >
+          <div
+            className="flex max-h-[82vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-black/[0.06] px-5 py-4">
+              <div>
+                <h3 className="text-[15px] font-semibold text-neutral-950">
+                  从企业微信列表绑定联系人
+                </h3>
+                <p className="mt-0.5 text-[12px] text-neutral-500">
+                  直接选择企微当前可见会话进行绑定或开启自动托管，无需等对方先发消息
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={liveChatsLoading || bindingExternalId !== null}
+                  onClick={() => void loadWeComLiveChats(true)}
+                  className="btn-secondary py-1 text-[12px]"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${liveChatsLoading ? "animate-spin" : ""}`}
+                  />
+                  <span>刷新列表</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPickerOpen(false)}
+                  aria-label="关闭弹窗"
+                  className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2.5 border-b border-black/[0.06] bg-[#fafaf9] px-5 py-3">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400"
+                  strokeWidth={1.75}
+                />
+                <input
+                  type="text"
+                  value={pickerQuery}
+                  onChange={(e) => setPickerQuery(e.target.value)}
+                  placeholder="按姓名或部门筛选企微会话..."
+                  className="workbench-input bg-white py-1.5 pl-8 text-[13px]"
+                />
+              </div>
+              <p className="text-[11.5px] leading-relaxed text-neutral-500">
+                仅列出企业微信左侧当前可见、无同名冲突的会话。若未看到目标联系人，请先在企微中滚动或打开该会话后再点「刷新列表」；长期自动托管的联系人建议在企微中置顶，避免滚出列表触发安全换号。
+              </p>
+              {liveChats?.bridgeOnline && liveChats.bridgeDryRun && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-amber-200/80 bg-amber-50 px-3 py-1.5 text-[11.5px] text-amber-900">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                  <span>
+                    企微桥只读，可保存托管规则。发送权限、模型和风险条件均满足后才能自动回复。
+                  </span>
+                </div>
+              )}
+              {(liveChats?.conflictCount ?? 0) > 0 && (
+                <div className="text-[11.5px] text-amber-800">
+                  检测到 {liveChats?.conflictCount} 组同名会话，为防止误发已暂不列出。
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-y-auto px-5 py-3">
+              {liveChatsLoading ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-neutral-500">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <span>正在读取企业微信会话列表...</span>
+                </div>
+              ) : liveChatsError ? (
+                <div className="py-10 text-center text-[13px] text-rose-600">
+                  {liveChatsError}
+                </div>
+              ) : !liveChats?.bridgeOnline ? (
+                <div className="space-y-1.5 py-10 text-center">
+                  <div className="text-[13.5px] font-medium text-neutral-800">
+                    企微本机桥未连接
+                  </div>
+                  <p className="text-[12px] text-neutral-500">
+                    请确认企业微信桌面端与 EchoRelay 企微桥正在运行后再刷新。
+                  </p>
+                </div>
+              ) : !liveChats.ok ? (
+                <div className="space-y-1.5 py-10 text-center">
+                  <div className="text-[13.5px] font-medium text-neutral-800">
+                    暂时无法读取企微会话列表
+                  </div>
+                  <p className="text-[12px] text-neutral-500">
+                    请确认企业微信主窗口已打开，本机桥已获得读取会话的权限（错误码 {liveChats.errorCode ?? "UNKNOWN"}）。
+                  </p>
+                </div>
+              ) : filteredLiveChats.length === 0 ? (
+                <div className="py-10 text-center text-[13px] text-neutral-500">
+                  {pickerQuery.trim()
+                    ? `当前企微可见列表中没有匹配「${pickerQuery.trim()}」的会话，请先在企微中滚动或打开该会话后再点刷新`
+                    : "当前企业微信左侧未识别到可绑定的联系人会话"}
+                </div>
+              ) : (
+                <div className="divide-y divide-black/[0.06] rounded-xl border border-black/[0.08]">
+                  {filteredLiveChats.map((item) => {
+                    const isBusy = bindingExternalId === item.externalId;
+                    const isAutoBound =
+                      Boolean(item.boundContactId) &&
+                      item.replyMode === "auto" &&
+                      item.autoWhitelist;
+                    const isBound = Boolean(item.boundContactId);
+
+                    return (
+                      <div
+                        key={item.externalId}
+                        className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3"
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-neutral-100 text-[12px] font-medium text-neutral-700">
+                            {item.chatType === "group" ? (
+                              <Users className="h-3.5 w-3.5 text-neutral-500" />
+                            ) : (
+                              item.displayName.slice(0, 1)
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="truncate text-[13.5px] font-medium text-neutral-950">
+                                {item.displayName}
+                              </span>
+                              {item.selected && (
+                                <span className="rounded bg-emerald-50 px-1.5 py-px text-[10.5px] text-emerald-700">
+                                  当前打开
+                                </span>
+                              )}
+                              {item.chatType === "group" && (
+                                <span className="rounded bg-neutral-100 px-1.5 py-px text-[10.5px] text-neutral-500">
+                                  群聊
+                                </span>
+                              )}
+                              {item.disambiguationHint && (
+                                <span className="text-[12px] text-neutral-400">
+                                  {item.disambiguationHint}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[11.5px] text-neutral-400">
+                              {isAutoBound
+                                ? `白名单规则已保存 · ${wecomAutoHold ?? "仅限符合条件的 L1 消息"}`
+                                : isBound
+                                  ? `已建立本机绑定 · 当前模式：${item.replyMode ? REPLY_MODE_SHORT[item.replyMode] : "仅草稿"}`
+                                  : item.hasLegacyHistory
+                                    ? "未绑定本机会话（存在同名旧历史，绑定后独立授权）"
+                                    : "未绑定本机会话"}
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          {isAutoBound ? (
+                            <>
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700">
+                                <Check className="h-3 w-3" />
+                                已存托管规则
+                              </span>
+                              <button
+                                type="button"
+                                disabled={bindingExternalId !== null}
+                                onClick={() =>
+                                  void handleBindLiveChat(item, "draft", false)
+                                }
+                                className="btn-ghost py-1 text-[11.5px]"
+                              >
+                                改为仅草稿
+                              </button>
+                            </>
+                          ) : isBound ? (
+                            <button
+                              type="button"
+                              disabled={bindingExternalId !== null}
+                              onClick={() =>
+                                void handleBindLiveChat(item, "auto", true)
+                              }
+                              className="btn-primary py-1 text-[12px]"
+                            >
+                              {isBusy && (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              )}
+                              <span>开启自动托管</span>
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                disabled={bindingExternalId !== null}
+                                onClick={() =>
+                                  void handleBindLiveChat(item, "draft", false)
+                                }
+                                className="btn-secondary py-1 text-[12px]"
+                              >
+                                仅绑定
+                              </button>
+                              <button
+                                type="button"
+                                disabled={bindingExternalId !== null}
+                                onClick={() =>
+                                  void handleBindLiveChat(item, "auto", true)
+                                }
+                                className="btn-primary py-1 text-[12px]"
+                              >
+                                {isBusy && (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                )}
+                                <span>绑定并开启自动托管</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

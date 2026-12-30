@@ -1,7 +1,10 @@
 import type {
   ApproveActionRequest,
+  AxHealth,
   AuditLog,
+  BindWeComContactRequest,
   Channel,
+  ChatType,
   Contact,
   CreateMemoryRequest,
   CreateWorkItemRequest,
@@ -15,9 +18,14 @@ import type {
   PendingAction,
   PolishRequest,
   PromoteWorkStatementRequest,
+  QuickDraftPolishRequest,
+  QuickDraftPolishResponse,
+  QuickDraftRequest,
+  QuickDraftResponse,
   ReconcileWorkRequest,
   RejectActionRequest,
   ReplayEvaluationReport,
+  ReplyMode,
   ServerSseEvent,
   SimulatorInjectRequest,
   StyleFeedback,
@@ -39,7 +47,7 @@ import type {
 import { fetchDesktopRuntimeConfig } from "@/lib/desktop-bridge";
 
 const DEFAULT_API_BASE = (
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:4100"
+  process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:4100"
 ).replace(/\/+$/, "");
 
 let runtimeApiBaseUrl = DEFAULT_API_BASE;
@@ -96,6 +104,10 @@ export async function initializeRuntimeApiConfig(): Promise<{
         return;
       }
 
+      // npm start supplies this public origin at request time. Static Tauri
+      // builds receive their URL and session token exclusively through IPC.
+      const publicOrigin = document.querySelector<HTMLMetaElement>('meta[name="echorelay-api"]')?.content;
+      if (publicOrigin) runtimeApiBaseUrl = publicOrigin;
       // 2. Window-injected runtime variables
       if (window.__ECHORELAY_API_BASE__) {
         const valid = validateLoopbackApiBase(window.__ECHORELAY_API_BASE__);
@@ -108,7 +120,7 @@ export async function initializeRuntimeApiConfig(): Promise<{
       // 3. Validated loopback ?api= query override (strictly no token in URL!)
       const params = new URLSearchParams(window.location.search);
       const queryApi = params.get("api");
-      if (queryApi) {
+      if (queryApi && !runtimeApiToken) {
         const valid = validateLoopbackApiBase(queryApi);
         if (valid) runtimeApiBaseUrl = valid;
       }
@@ -191,6 +203,10 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
     } else if (typeof parsed === "string" && parsed.trim()) {
       errorMessage = parsed;
     }
+    if (response.status === 401 && typeof window !== "undefined" &&
+        (parsed as { errorCode?: string } | null)?.errorCode === "UNAUTHORIZED") {
+      window.dispatchEvent(new Event("echorelay:unauthorized"));
+    }
     throw new ApiError(response.status, errorMessage, parsed);
   }
 
@@ -201,14 +217,31 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
 export interface HealthResponse {
   ok?: boolean;
+  authRequired?: boolean;
   status?: string;
   uptimeMs?: number;
   version?: string;
   [key: string]: unknown;
 }
 
+// Keep this in page memory only. The ordinary fetch and streaming SSE paths
+// share the same authorization header without storing it in URLs or storage.
+export async function unlockWorkbench(token: string): Promise<void> {
+  await initializeRuntimeApiConfig();
+  const base = getApiBaseUrl();
+  const origin = new URL(base);
+  if (origin.protocol !== "https:" && !validateLoopbackApiBase(base)) {
+    throw new Error("远程访问管理接口需要 HTTPS。");
+  }
+  await apiFetch("/api/v1/channels", {
+    headers: { Authorization: "Bearer " + token },
+    redirect: "error",
+  });
+  runtimeApiToken = token;
+}
+
 export function getHealth(): Promise<HealthResponse> {
-  return apiFetch<HealthResponse>("/api/v1/health");
+  return apiFetch<HealthResponse>("/api/v1/health", { signal: AbortSignal.timeout(8000) });
 }
 
 export function getTraySummary(options?: {
@@ -342,6 +375,26 @@ export function rejectAction(
       body: JSON.stringify(body),
     },
   );
+}
+
+// ── Stateless Quick-Draft (Clipboard Workflow) ─────────────────────────────────
+
+export function quickDraft(
+  body: QuickDraftRequest,
+): Promise<QuickDraftResponse> {
+  return apiFetch<QuickDraftResponse>("/api/v1/quick-draft", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function quickPolish(
+  body: QuickDraftPolishRequest,
+): Promise<QuickDraftPolishResponse> {
+  return apiFetch<QuickDraftPolishResponse>("/api/v1/quick-draft/polish", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
 }
 
 // ── Contacts ───────────────────────────────────────────────────────────────────
@@ -518,7 +571,7 @@ export interface ChannelConnectionResponse {
 }
 
 export function connectFeishu(
-  body: FeishuConnectRequest,
+  body: FeishuConnectRequest | { fromEnv: true },
 ): Promise<ChannelConnectionResponse> {
   return apiFetch<ChannelConnectionResponse>(
     "/api/v1/channels/feishu/connect",
@@ -560,7 +613,7 @@ export function disconnectOneBot(): Promise<ChannelConnectionResponse> {
 }
 
 export function connectWeComApp(
-  body: WeComAppConnectRequest,
+  body: WeComAppConnectRequest | { fromEnv: true },
 ): Promise<ChannelConnectionResponse> {
   return apiFetch<ChannelConnectionResponse>(
     "/api/v1/channels/wecom-app/connect",
@@ -590,10 +643,14 @@ export interface WeComLocalDiagnosticsResponse {
   cliExists: boolean;
   wecomRunning: boolean;
   axAuthorized: boolean;
+  axProbed: boolean;
+  axGuardNegotiated: boolean;
+  axHealth: AxHealth | null;
   autoPrefix: string | null;
   statusSummary: string;
   bridgeOnline: boolean;
   bridgeDryRun: boolean;
+  hostPlatform?: string;
   liveSendCommand: string;
   axSettingsCommand: string;
 }
@@ -604,12 +661,54 @@ export function getWeComLocalDiagnostics(): Promise<WeComLocalDiagnosticsRespons
   );
 }
 
+export interface WeComLiveChatItem {
+  externalId: string;
+  displayName: string;
+  disambiguationHint: string;
+  chatType: ChatType;
+  selected: boolean;
+  unreadCount: number;
+  boundContactId: string | null;
+  replyMode: ReplyMode | null;
+  autoWhitelist: boolean;
+  hasLegacyHistory: boolean;
+}
+
+export interface WeComLiveChatsResponse {
+  ok: boolean;
+  bridgeOnline: boolean;
+  bridgeDryRun: boolean;
+  conflictCount: number;
+  errorCode: string | null;
+  chats: WeComLiveChatItem[];
+  activeExternalIds: string[] | null;
+  staleBoundContactIds: string[];
+}
+
+export function getWeComLiveChats(refresh = true): Promise<WeComLiveChatsResponse> {
+  const qs = refresh ? "?refresh=true" : "?refresh=false";
+  return apiFetch<WeComLiveChatsResponse>(`/api/v1/channels/wecom-local/live-chats${qs}`);
+}
+
+export function bindWeComContact(
+  body: BindWeComContactRequest,
+): Promise<{ ok: boolean; contact: Contact }> {
+  return apiFetch<{ ok: boolean; contact: Contact }>(
+    "/api/v1/channels/wecom-local/bind",
+    {
+      method: "POST",
+      body: JSON.stringify(body),
+    },
+  );
+}
+
 export interface WeComArchiveImportResponse {
   ok: boolean;
   importedContacts: number;
   importedMessages: number;
   skippedDuplicates: number;
   skippedSystemChats?: number;
+  skippedIdentityConflicts?: number;
   archivePath: string;
 }
 
@@ -865,6 +964,7 @@ export function subscribeEvents({
         cache: "no-store",
         signal: controller.signal,
       });
+      if (res.status === 401) window.dispatchEvent(new Event("echorelay:unauthorized"));
       if (!res.ok || !res.body) {
         throw new Error(`SSE HTTP ${res.status}`);
       }

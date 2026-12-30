@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { rustReleaseEnv } from "./bundle-desktop.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const tauriRoot = join(repoRoot, "apps", "desktop", "src-tauri");
@@ -61,6 +62,42 @@ async function bundleEntry({ entry, outfile, label }) {
   console.log(`[desktop-sidecar] Bundled ${label} -> ${outfile} (${sizeKb} KB)`);
 }
 
+// Web builds may skip the native compiler. A desktop release that offers
+// the local bridge must ship a freshly built helper for its target OS.
+export function stageDesktopHelper({
+  targetTriple,
+  platform = process.platform,
+  bridgeDir = join(repoRoot, "bridges", "wecom-local-bridge"),
+  outputDir = wecomOutDir,
+}) {
+  const target = targetTriple.includes("windows") ? "win32" :
+    targetTriple.includes("apple-darwin") ? "darwin" : null;
+  if (!target) return;
+  const name = target === "win32" ? "wecom-uia.exe" : "wecom-ax";
+  const destination = join(outputDir, name);
+  rmSync(destination, { force: true });
+  if (platform !== target) {
+    throw new Error(`Cannot build ${name} on ${platform}. Prepare ${targetTriple} on a ${target} host.`);
+  }
+  try {
+    execFileSync(process.execPath, [join(bridgeDir, "scripts", "build-native.mjs"), "--require-native"], {
+      cwd: bridgeDir,
+      stdio: "inherit",
+      env: rustReleaseEnv(),
+    });
+    const source = join(bridgeDir, "dist", name);
+    const file = statSync(source, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.size === 0) throw new Error(`Missing or empty native helper: ${source}`);
+    mkdirSync(outputDir, { recursive: true });
+    copyFileSync(source, destination);
+    if (target === "darwin") chmodSync(destination, 0o755);
+    console.log(`[desktop-sidecar] Copied ${name} -> ${destination}`);
+  } catch (cause) {
+    rmSync(destination, { force: true });
+    throw new Error(`Desktop preparation requires a working ${name} for ${targetTriple}.`, { cause });
+  }
+}
+
 async function main() {
   const skipNodeBin = process.argv.includes("--skip-node-bin");
   const targetTriple = detectTargetTriple();
@@ -93,31 +130,21 @@ async function main() {
     label: "WeCom Local Bridge",
   });
 
-  // 3. On macOS, compile/copy native Swift wecom-ax helper (220 KB) into resources/wecom/
-  if (process.platform === "darwin") {
-    const buildNativeScript = join(
-      repoRoot,
-      "bridges",
-      "wecom-local-bridge",
-      "scripts",
-      "build-native.mjs",
-    );
-    try {
-      execFileSync(process.execPath, [buildNativeScript], {
-        cwd: repoRoot,
-        stdio: "inherit",
-      });
-    } catch {
-      console.warn("[desktop-sidecar] Skipping optional macOS wecom-ax compilation.");
-    }
-    const axBin = join(repoRoot, "bridges", "wecom-local-bridge", "dist", "wecom-ax");
-    if (existsSync(axBin)) {
-      const destAx = join(wecomOutDir, "wecom-ax");
-      copyFileSync(axBin, destAx);
-      chmodSync(destAx, 0o755);
-      console.log(`[desktop-sidecar] Copied macOS wecom-ax -> ${destAx}`);
-    }
+  // Keep the legacy migration tool independent of npm and the source tree.
+  // Its relative ../compat/client.cjs path is identical in source and bundle.
+  if (process.platform === "darwin" && !isWinTarget) {
+    const bridge = join(repoRoot, "bridges", "wecom-local-bridge");
+    await bundleEntry({
+      entry: join(bridge, "scripts", "wecom-unify.ts"),
+      outfile: join(wecomOutDir, "scripts", "wecom-unify.mjs"),
+      label: "WeCom migration CLI",
+    });
+    mkdirSync(join(wecomOutDir, "compat"), { recursive: true });
+    copyFileSync(join(bridge, "compat", "client.cjs"), join(wecomOutDir, "compat", "client.cjs"));
   }
+
+  // 3. Compile and stage the required macOS / Windows native helper.
+  stageDesktopHelper({ targetTriple });
 
   // 4. Stage standalone Node 24 sidecar binary for Tauri externalBin
   if (!skipNodeBin) {
@@ -139,7 +166,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error("[desktop-sidecar] Failed:", err);
-  process.exit(1);
-});
+if (import.meta.main ?? (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url))) {
+  main().catch((err) => {
+    console.error("[desktop-sidecar] Failed:", err);
+    process.exit(1);
+  });
+}

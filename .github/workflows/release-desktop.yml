@@ -36,17 +36,34 @@ jobs:
 
       - name: Build static web export & Node 24 sidecar
         run: |
-          npm --workspace=@echo-relay/shared run build
-          npm --workspace=@echo-relay/agent-runtime run build
           npm run desktop:web
           npm run desktop:prepare
 
+      - name: Verify staged macOS WeCom AX helper
+        if: matrix.os == 'macos-latest'
+        run: test -x apps/desktop/src-tauri/resources/wecom/wecom-ax
+
+      - name: Verify staged Windows WeCom UIA helper
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "apps/desktop/src-tauri/resources/wecom/wecom-uia.exe")) {
+            Write-Error "Missing staged apps/desktop/src-tauri/resources/wecom/wecom-uia.exe"
+            exit 1
+          }
+
+      - name: Test platform-specific native code
+        run: |
+          cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
       - name: Build Tauri 2 Desktop Installer (macOS)
         if: matrix.os == 'macos-latest'
-        working-directory: apps/desktop
         run: |
-          npx -y @tauri-apps/cli@2 build --bundles app
+          npm run desktop:bundle -- --bundles app
+          cd apps/desktop
           codesign --force --deep --sign - src-tauri/target/release/bundle/macos/EchoRelay.app
+          codesign --verify --deep --strict src-tauri/target/release/bundle/macos/EchoRelay.app
           mkdir -p src-tauri/target/release/bundle/dmg
           hdiutil create -volname "EchoRelay" \
             -srcfolder src-tauri/target/release/bundle/macos/EchoRelay.app \
@@ -55,8 +72,7 @@ jobs:
 
       - name: Build Tauri 2 Desktop Installer (Windows)
         if: matrix.os == 'windows-latest'
-        working-directory: apps/desktop
-        run: npx -y @tauri-apps/cli@2 build --bundles nsis,msi
+        run: npm run desktop:bundle -- --bundles nsis,msi
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4

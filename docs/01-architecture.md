@@ -10,7 +10,7 @@
 
 | 维度 | 选定方案 | 放弃的方案与原因 |
 | :--- | :--- | :--- |
-| **部署与分发形态** | 个人单机自托管（开源后 `pnpm install && pnpm dev` 一条命令启动），支持可选 Docker | 放弃多租户 SaaS 架构：免除租户隔离与云端隐私顾虑，聊天记录完全留在用户本地 |
+| **部署与分发形态** | 个人单机自托管。开发时运行 `npm ci` 和 `npm run dev`，部署时参考 [README](../README.md) | 本地 SQLite 保存会话。接入外部模型或审批通道后，相关上下文会发送给已配置的服务 |
 | **前后端技术栈** | **全栈 TypeScript Monorepo**（`apps/server` + `apps/web` + `packages/shared`） | 放弃双语言栈：单运行时对开源用户最友好，前后端与桥接器 100% 共享类型，直接原生复用 Pi Agent 生态 |
 | **Agent 底座选型** | 基于 **`@earendil-works/pi-ai` + `@earendil-works/pi-agent-core`**（v0.74+ 官方新命名空间）二开 | **严禁直接套用 `pi-coding-agent` 默认工具集**（其内置 `read/write/edit/bash` 面向本地写代码，接外部 IM 存在严重越权风险） |
 | **存储与检索** | **Node 24 原生 `node:sqlite`（WAL + FTS5 全文 + 轻量向量表）** | 零外部数据库依赖，且避免 `better-sqlite3` 跨平台 C++ 编译报错；Repository 层抽象保留未来扩展 Postgres 能力 |
@@ -111,12 +111,12 @@
 
 ---
 
-## 6. 开源 Monorepo 目录结构（`pnpm` Workspaces）
+## 6. 开源 Monorepo 目录结构（`npm` Workspaces）
 
 ```text
 .
-├── package.json                       # pnpm monorepo 根配置（一键启动 dev / test / build）
-├── pnpm-workspace.yaml
+├── package.json                       # npm monorepo 根配置（一键启动 dev / test / build）
+├── package-lock.json
 ├── README.md                          # 5 分钟快速启动说明 + 安全与合规声明
 ├── docker-compose.yml                 # 可选一键容器化部署
 ├── docs/                              # 架构、Schema、Bridge 协议与路线图文档

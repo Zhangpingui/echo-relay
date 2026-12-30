@@ -140,6 +140,10 @@ export function initializeSchema(db: DatabaseSync): void {
       UNIQUE(channel_id, external_msg_id)
     );
 
+    CREATE TABLE IF NOT EXISTS draft_queue (
+      message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+    );
+
     CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
       message_id UNINDEXED,
       contact_id UNINDEXED,
@@ -355,6 +359,18 @@ export function initializeSchema(db: DatabaseSync): void {
       }
     };
 
+    ensureColumn("pending_actions", "trigger_external_msg_id", "trigger_external_msg_id TEXT");
+    ensureColumn("pending_actions", "ax_claimed", "ax_claimed INTEGER NOT NULL DEFAULT 0");
+    db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_ax_trigger_once ON pending_actions(contact_id, trigger_external_msg_id) WHERE ax_claimed = 1");
+    // Older releases reserved only AX sends. Preserve any existing reservation
+    // and protect identifiable sends upgraded from other adapters as well.
+    db.exec(`
+      UPDATE OR IGNORE pending_actions SET ax_claimed=1
+      WHERE ax_claimed=0 AND trigger_external_msg_id IS NOT NULL
+        AND (status IN ('approved','auto_sent') OR
+          (status='sending' AND channel_id IN (SELECT id FROM channels WHERE platform!='simulator')) OR
+          (status='failed' AND instr(policy_hits_json, '"SEND_OUTCOME_UNKNOWN"')>0))
+    `);
     ensureColumn(
       "contacts",
       "allowed_project_ids_json",
@@ -464,7 +480,7 @@ export function ensureBaseFixtures(db: DatabaseSync): void {
       "work",
       "default",
       "draft",
-      JSON.stringify({ description: "企业微信官方自建应用 API 通道（配置 CorpID / AgentID / CorpSecret 即可实时收发）" }),
+      JSON.stringify({ description: "企业微信自建应用。发送需要企业与应用凭证，接收还需配置加密回调。" }),
       null,
       now,
       now,

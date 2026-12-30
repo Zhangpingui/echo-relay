@@ -4,14 +4,16 @@
 
 ---
 
-## 本机开发环境实测基线（2026-12-25 实时探测）
+## 开发环境
 
-| 组件 | 实测状态 | 说明 |
-| :--- | :--- | :--- |
-| Node.js 运行时 | **已就绪**（`Node v24.20.0`） | 内置 `node:sqlite`（`DatabaseSync`）已实测可用，零原生编译依赖 |
-| 包管理器 `npm` / `pnpm` | **支持 `npm` workspace（默认）与可选 `pnpm`** | 标准 `package-lock.json` 零额外安装即可运行 |
-| Pi Agent 依赖 | 需在线安装 `@earendil-works/pi-ai`、`@earendil-works/pi-agent-core` | 官方已从 `@mariozechner/*` 迁移至 `@earendil-works/*`（v0.74+） |
-| 本机企微桥能力 | **已就绪**（`~/.local/bin/wecom` 存在） | Phase 1 可直接以独立外部 Bridge 方式接入，不污染开源核心 |
+以下各阶段记录最初的设计目标，当前安装命令、部署方式和功能限制见 [README](../README.md)。
+
+| 组件 | 运行要求 |
+| --- | --- |
+| Web 与 API | Node.js 24、npm 和内置的 `node:sqlite` |
+| 项目依赖 | 在仓库根目录运行 `npm ci`，使用锁定版本的工作区依赖 |
+| 本机企微桥 | 可选。macOS 使用系统辅助功能，Windows 使用 UI Automation。需要在目标机具备对应的原生工具和权限 |
+| 模拟器 | 无需真实聊天账号或模型密钥 |
 
 ---
 
@@ -21,7 +23,7 @@
 
 ### 核心任务清单
 1. **Monorepo 与共享类型 (`packages/shared`)**
-   - `pnpm` workspace 初始化，统一定义消息、联系人、PendingAction、PolicyHit、Bridge WS 协议的 TypeScript/Zod Schema。
+   - `npm` workspace 初始化，统一定义消息、联系人、PendingAction、PolicyHit、Bridge WS 协议的 TypeScript/Zod Schema。
 2. **受控 Pi Agent 运行时 (`packages/agent-runtime`)**
    - 接入 `@earendil-works/pi-ai` 与 `@earendil-works/pi-agent-core`（含零 Key 可运行的 `MockProvider` 便于离线开发与 CI 测试）。
    - 实现 `convertToLlm` 零信任围栏（`<untrusted_im_message>` + `privacy_domain` 过滤）。

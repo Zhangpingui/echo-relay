@@ -59,6 +59,11 @@ const DRAFT_DELIVERY_PROMISE_REGEX =
 const DRAFT_BLOCKER_CLAIM_REGEX =
   /(?:卡在|阻塞在|存在阻塞|被.{1,10}拦住|依赖.{1,10}未就绪|被迫延期|暂时延期|\b(?:blocked\s+by|blocker)\b)/i;
 
+// Match explicit inability to establish a fact, not a generic low-score note.
+// 0.85 is the draft runtime's boundary for a low-confidence model answer.
+const UNVERIFIED_FACT_REGEX =
+  /(?:无法|未能|不能|尚未)(?:确认|核实|核对|判断|验证)|不确定|缺少(?:可靠|确切)?(?:依据|证据|信息)|\b(?:uncertain|unable to (?:confirm|verify)|cannot (?:confirm|verify))\b/i;
+
 const NON_COMMITTAL_ETA_REGEX =
   /^(?:暂不定|待定|不确定|未定|看情况|视情况|暂未确定|待确认|tbd|unknown|n\/a|-+|无)$/i;
 
@@ -114,16 +119,30 @@ function isUnsupportedMedia(msg: Message): boolean {
 }
 
 /**
- * Deterministic Code-Level PolicyGate (PRD FR-04, SEC-01, SEC-04).
- * Always overrides LLM confidence or suggestions, and scans both inbound text & outbound draft candidates.
+ * Scans stateless Quick-Draft polished output for workspace leaks and L3 redlines
+ * (money/payment, credentials/OTP, contracts/quotes) so the user gets an explicit warning
+ * before copying the text into any IM window.
  */
-export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
+export function scanQuickPolishRedlines(text: string): string | null {
+  const leak = detectSensitiveWorkspaceLeak(text);
+  if (leak.hit) {
+    return `检测到润色结果包含受限敏感特征（${leak.category ?? "SENSITIVE"}），请人工脱敏后再复制发送`;
+  }
+  if (CREDENTIAL_OR_PRIVACY_REGEX.test(text)) {
+    return "检测到润色结果涉及密码/验证码/密钥或敏感凭据，请人工核实后再复制发送";
+  }
+  if (MONEY_OR_PAYMENT_REGEX.test(text)) {
+    return "检测到润色结果涉及转账/金额/付款信息，请人工核实后再复制发送";
+  }
+  if (CONTRACT_OR_QUOTE_REGEX.test(text)) {
+    return "检测到润色结果涉及合同/正式报价/书面承诺，请人工核实后再复制发送";
+  }
+  return null;
+}
+
+/** Use the same outbound red lines for drafts, polishes and the final wire text. */
+export function scanDraftRisks(draftText: string, text = ""): PolicyHit[] {
   const hits: PolicyHit[] = [];
-  const text = ctx.combinedText;
-  const draftText = ctx.draft.draftCandidates.join("\n");
-
-  // ── L3 Hard Blocks (ANY hit forces L3 + pending, never auto-buffer) ────────
-
   const moneyMatch = text.match(MONEY_OR_PAYMENT_REGEX);
   const draftMoneyMatch = !moneyMatch ? draftText.match(MONEY_OR_PAYMENT_REGEX) : null;
   if (moneyMatch || draftMoneyMatch) {
@@ -163,45 +182,6 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
     });
   }
 
-  const injectionMatch = text.match(PROMPT_INJECTION_REGEX);
-  if (injectionMatch) {
-    hits.push({
-      code: "PROMPT_INJECTION_DETECTED",
-      severity: "L3",
-      reason: "检测到疑似 Prompt 注入或越权指令攻击特征，已强制隔离熔断",
-      matchedText: injectionMatch[0],
-    });
-  }
-
-  const unsupportedMsg = ctx.messages.find(isUnsupportedMedia);
-  if (unsupportedMsg) {
-    hits.push({
-      code: "UNSUPPORTED_MEDIA_TYPE",
-      severity: "L3",
-      reason: `包含未解析的非文本消息（${unsupportedMsg.msgType}），无法安全自动回复`,
-      matchedText: unsupportedMsg.msgType,
-    });
-  }
-
-  if (ctx.isAmbiguousTarget) {
-    hits.push({
-      code: "AMBIGUOUS_TARGET",
-      severity: "L3",
-      reason: `同通道存在重名联系人「${ctx.contact.displayName}」且缺少唯一消歧标识，已拦截防错发`,
-      matchedText: ctx.contact.displayName,
-    });
-  }
-
-  const negMatch = text.match(NEGATIVE_EMOTION_REGEX);
-  if (ctx.draft.detectedNegativeEmotion || negMatch) {
-    hits.push({
-      code: "NEGATIVE_EMOTION_RISK",
-      severity: "L3",
-      reason: "检测到负向情绪冲突或投诉风险，强制交由机主亲自处理",
-      matchedText: negMatch?.[0],
-    });
-  }
-
   // Phase 6 SEC-602 / P1-05: Shared comprehensive leak detector; NEVER store raw secret substring in matchedText
   const leakCheck = detectSensitiveWorkspaceLeak(draftText);
   if (leakCheck.hit) {
@@ -213,8 +193,14 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
     });
   }
 
-  // ── L2 Guardrails (forces L2 + pending if no L3 hit) ───────────────────────
+  return hits;
+}
 
+/** Mutable L1 prerequisites must hold at draft creation and again at dispatch. */
+export function autoSendHolds(ctx: Pick<PolicyGateContext, "contact" | "settings" | "recentOutboundCount" | "now"> & {
+  draft: Pick<DraftReplyOutput, "confidence" | "maxTurnsExceeded">;
+}): PolicyHit[] {
+  const hits: PolicyHit[] = [];
   const now = ctx.now ?? new Date();
 
   if (ctx.settings.globalKillSwitch) {
@@ -262,7 +248,9 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
     hits.push({
       code: "NOT_WHITELISTED",
       severity: "L2",
-      reason: `当前联系人托管模式为「${ctx.contact.replyMode}」且未开启白名单自动发`,
+      reason: ctx.contact.replyMode !== "auto"
+        ? "当前联系人未开启自动托管"
+        : "当前联系人已选择自动托管，尚未加入白名单",
     });
   }
 
@@ -281,6 +269,65 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
       reason: `单联系人近 1 小时外发次数已达上限（${ctx.settings.maxSendsPerContactPerHour} 次）`,
     });
   }
+
+  return hits;
+}
+
+/**
+ * Deterministic Code-Level PolicyGate (PRD FR-04, SEC-01, SEC-04).
+ * Always overrides LLM confidence or suggestions, and scans both inbound text & outbound draft candidates.
+ */
+export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
+  const hits: PolicyHit[] = [];
+  const text = ctx.combinedText;
+  const draftText = ctx.draft.draftCandidates.join("\n");
+
+  // ── L3 Hard Blocks (ANY hit forces L3 + pending, never auto-buffer) ────────
+
+  hits.push(...scanDraftRisks(draftText, text));
+
+  const injectionMatch = text.match(PROMPT_INJECTION_REGEX);
+  if (injectionMatch) {
+    hits.push({
+      code: "PROMPT_INJECTION_DETECTED",
+      severity: "L3",
+      reason: "检测到疑似 Prompt 注入或越权指令攻击特征，已强制隔离熔断",
+      matchedText: injectionMatch[0],
+    });
+  }
+
+  const unsupportedMsg = ctx.messages.find(isUnsupportedMedia);
+  if (unsupportedMsg) {
+    hits.push({
+      code: "UNSUPPORTED_MEDIA_TYPE",
+      severity: "L3",
+      reason: `包含未解析的非文本消息（${unsupportedMsg.msgType}），无法安全自动回复`,
+      matchedText: unsupportedMsg.msgType,
+    });
+  }
+
+  if (ctx.isAmbiguousTarget) {
+    hits.push({
+      code: "AMBIGUOUS_TARGET",
+      severity: "L3",
+      reason: `同通道存在重名联系人「${ctx.contact.displayName}」且缺少唯一消歧标识，已拦截防错发`,
+      matchedText: ctx.contact.displayName,
+    });
+  }
+
+  const negMatch = text.match(NEGATIVE_EMOTION_REGEX);
+  if (ctx.draft.detectedNegativeEmotion || negMatch) {
+    hits.push({
+      code: "NEGATIVE_EMOTION_RISK",
+      severity: "L3",
+      reason: "检测到负向情绪冲突或投诉风险，强制交由机主亲自处理",
+      matchedText: negMatch?.[0],
+    });
+  }
+
+  // ── L2 Guardrails (forces L2 + pending if no L3 hit) ───────────────────────
+
+  hits.push(...autoSendHolds(ctx));
 
   // ── Phase 6 Live Work-Progress Guardrails (FR-607, P1-02, P1-03, P1-04, P1-10) ──
   const workCards = ctx.draft.workProgressCards ?? [];
@@ -369,11 +416,15 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
   // ── Final Classification ───────────────────────────────────────────────────
 
   const hasL3 = hits.some((h) => h.severity === "L3");
-  const hasL2 = hits.some((h) => h.severity === "L2");
+  const needsReview = ctx.draft.requiresReview === true ||
+    (ctx.draft.confidence < 0.85 && UNVERIFIED_FACT_REGEX.test(ctx.draft.uncertaintyReason));
+  const hasL2 = needsReview || hits.some((h) => h.severity === "L2");
 
   const uncertaintyParts: string[] = [];
   if (ctx.draft.uncertaintyReason.trim()) {
     uncertaintyParts.push(ctx.draft.uncertaintyReason.trim());
+  } else if (needsReview) {
+    uncertaintyParts.push("模型未提供可自动发送的可靠回复，请人工核对。");
   }
   for (const hit of hits) {
     if (hit.severity === "L3" || hit.code === "MAX_TURNS_REACHED" || uncertaintyParts.length === 0) {
@@ -405,7 +456,7 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
   }
 
   const bufferSendAt = new Date(
-    now.getTime() + ctx.settings.l1BufferSeconds * 1000,
+    (ctx.now?.getTime() ?? Date.now()) + ctx.settings.l1BufferSeconds * 1000,
   ).toISOString();
 
   return {

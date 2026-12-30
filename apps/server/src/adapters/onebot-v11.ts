@@ -6,7 +6,7 @@ import type { EchoRelayRepository } from "../db/repository.js";
 import type { EventBus } from "../pipeline/event-bus.js";
 import { HttpStatusError } from "../pipeline/orchestrator.js";
 import { maskChannelForResponse } from "../utils/masking.js";
-import type { ChannelAdapter, SendMessageParams, SendMessageResult } from "./base.js";
+import { unknownSendOutcome, type ChannelAdapter, type SendMessageParams, type SendMessageResult } from "./base.js";
 
 // ── OneBot v11 Event Types & Normalization (FR-30, TC-301..305) ────────────────
 
@@ -64,6 +64,11 @@ export interface OneBotNormalizedInbound {
 
 const CQ_TAG_REGEX = /\[CQ:([a-z0-9_-]+)(?:,([^\]]*))?\]/gi;
 
+function platformId(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() || undefined;
+  return Number.isSafeInteger(value) ? String(value) : undefined;
+}
+
 function mapCqMediaType(cqType: string): MsgType | null {
   switch (cqType.toLowerCase()) {
     case "image":
@@ -106,12 +111,14 @@ export function parseOneBotEvent(
   event: OneBotEventPayload,
   channelId: string = "qq-onebot",
 ): OneBotNormalizedInbound | null {
-  if (event.post_type !== "message") {
+  if (event.post_type !== "message" || (event.message_type !== "private" && event.message_type !== "group")) {
     return null;
   }
 
-  const selfId = event.self_id !== undefined ? String(event.self_id) : undefined;
-  const userId = event.user_id !== undefined ? String(event.user_id) : undefined;
+  const selfId = platformId(event.self_id);
+  const userId = platformId(event.user_id);
+  const externalMsgId = platformId(event.message_id);
+  if (!externalMsgId || !userId) return null;
 
   // Drop bot/self echo events strictly
   if (selfId && userId && selfId === userId) {
@@ -119,12 +126,9 @@ export function parseOneBotEvent(
   }
 
   const isGroup = event.message_type === "group";
-  const groupId = event.group_id !== undefined ? String(event.group_id) : undefined;
+  const groupId = platformId(event.group_id);
 
   if (isGroup && !groupId) {
-    return null;
-  }
-  if (!isGroup && !userId) {
     return null;
   }
 
@@ -175,7 +179,8 @@ export function parseOneBotEvent(
       }
     }
 
-    plainText = rawStr.replace(CQ_TAG_REGEX, "").trim();
+    plainText = rawStr.replace(CQ_TAG_REGEX, "")
+      .replaceAll("&#91;", "[").replaceAll("&#93;", "]").replaceAll("&amp;", "&").trim();
   }
 
   let msgType: MsgType = "text";
@@ -190,24 +195,23 @@ export function parseOneBotEvent(
 
   const chatType: ChatType = isGroup ? "group" : "direct";
   const senderName =
-    event.sender?.card?.trim() ||
-    event.sender?.nickname?.trim() ||
-    (userId ? `QQ用户(${userId})` : "QQ用户");
-  const contactExternalId = isGroup ? groupId! : userId!;
+    (typeof event.sender?.card === "string" && event.sender.card.trim()) ||
+    (typeof event.sender?.nickname === "string" && event.sender.nickname.trim()) ||
+    `QQ用户(${userId})`;
+  const contactExternalId = isGroup ? groupId! : userId;
   const contactName = isGroup
-    ? event.group_name?.trim() || `QQ群(${groupId})`
+    ? (typeof event.group_name === "string" && event.group_name.trim()) || `QQ群(${groupId})`
     : senderName;
 
   const rawTime = Number(event.time);
   const timestamp =
-    Number.isFinite(rawTime) && rawTime > 0
+    Number.isFinite(rawTime) && rawTime > 0 && rawTime <= 8.64e15
       ? new Date(rawTime < 1e11 ? rawTime * 1000 : rawTime).toISOString()
       : new Date().toISOString();
 
   return {
     channelId,
-    externalMsgId:
-      event.message_id !== undefined ? String(event.message_id) : `ob_${randomUUID().slice(0, 12)}`,
+    externalMsgId,
     chatType,
     contactExternalId,
     contactName,
@@ -231,16 +235,17 @@ export function parseOneBotEvent(
 export interface OneBotV11AdapterOptions {
   accessToken: string;
   sendTimeoutMs?: number;
+  reconnectBaseMs?: number;
   delayRangeMs?: [number, number];
   maxSendsPerMinute?: number;
   onInboundMessage: (normalized: OneBotNormalizedInbound) => Promise<void>;
 }
 
 interface PendingOneBotEcho {
-  echo: string;
+  socket: WebSocket;
   channelId: string;
-  resolve: (payload: OneBotEventPayload) => void;
-  timer: ReturnType<typeof setTimeout>;
+  deadline: number;
+  finish: (payload: OneBotEventPayload | null) => void;
 }
 
 interface ConnectedOneBotClient {
@@ -248,6 +253,11 @@ interface ConnectedOneBotClient {
   socket: WebSocket;
   mode: "reverse" | "forward";
   selfId?: string;
+}
+
+interface PendingOneBotConnection {
+  socket: WebSocket;
+  events: OneBotEventPayload[];
 }
 
 function sleep(ms: number): Promise<void> {
@@ -259,6 +269,9 @@ export class OneBotV11Adapter implements ChannelAdapter {
 
   private readonly connections = new Map<string, ConnectedOneBotClient>();
   private readonly pendingEchoes = new Map<string, PendingOneBotEcho>();
+  private readonly connecting = new Map<string, PendingOneBotConnection>();
+  private readonly reconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private closed = false;
   private readonly sendTimestampsByChannel = new Map<string, number[]>();
   private readonly sendTimeoutMs: number;
   private readonly delayRangeMs: [number, number];
@@ -321,228 +334,218 @@ export class OneBotV11Adapter implements ChannelAdapter {
     action: string,
     params: Record<string, unknown>,
     timeoutMs: number,
-  ): Promise<OneBotEventPayload> {
-    const echo = `ob_echo_${randomUUID().slice(0, 12)}`;
-    return new Promise<OneBotEventPayload>((resolve) => {
-      const timer = setTimeout(() => {
+  ): Promise<OneBotEventPayload | null> {
+    const echo = `ob_echo_${randomUUID()}`;
+    return new Promise((resolve) => {
+      const finish = (payload: OneBotEventPayload | null) => {
+        clearTimeout(timer);
         this.pendingEchoes.delete(echo);
-        resolve({
-          status: "failed",
-          retcode: -1,
-          echo,
-          wording: `Timed out waiting for OneBot v11 echo response (${timeoutMs}ms)`,
-          msg: "ONEBOT_TIMEOUT",
+        resolve(payload);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      this.pendingEchoes.set(echo, { channelId, socket, deadline: Date.now() + timeoutMs, finish });
+      try {
+        socket.send(JSON.stringify({ action, params, echo }), (error) => {
+          if (error) finish(null);
         });
-      }, timeoutMs);
-
-      this.pendingEchoes.set(echo, {
-        echo,
-        channelId,
-        resolve,
-        timer,
-      });
-
-      socket.send(
-        JSON.stringify({
-          action,
-          params,
-          echo,
-        }),
-      );
+      } catch {
+        finish(null);
+      }
     });
   }
 
-  /**
-   * Forward WS Client mode: proactively dials a OneBot v11 server (e.g. NapCat / Lagrange / go-cqhttp),
-   * queries `get_login_info` to detect `self_id`, and pipes all events through the unified OneBot pipeline.
-   */
-  async connectForward(
-    channelId: string,
-    config: OneBotConnectRequest & { handshakeTimeoutMs?: number },
-  ): Promise<{ selfId: string | null; channel: Channel }> {
-    const wsUrl = config.wsUrl.trim();
-    if (!/^wss?:\/\//i.test(wsUrl)) {
-      throw new HttpStatusError(400, "OneBot WebSocket 地址必须以 ws:// 或 wss:// 开头");
+  private finishPending(socket: WebSocket): void {
+    for (const pending of this.pendingEchoes.values()) {
+      if (pending.socket === socket) pending.finish(null);
     }
+  }
 
-    const handshakeTimeoutMs = config.handshakeTimeoutMs ?? 8_000;
-    const accessToken = config.accessToken?.trim() || undefined;
-    const headers: Record<string, string> = accessToken
-      ? { Authorization: `Bearer ${accessToken}` }
-      : {};
-
-    const socket = await new Promise<WebSocket>((resolve, reject) => {
-      let settled = false;
-      const ws = new WebSocket(wsUrl, {
-        headers,
-        handshakeTimeout: handshakeTimeoutMs,
-      });
-
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          ws.terminate();
-        } catch {
-          // ignore
-        }
-        reject(
-          new HttpStatusError(
-            502,
-            `连接 OneBot Forward WS 超时（${handshakeTimeoutMs}ms）：${wsUrl}`,
-          ),
-        );
-      }, handshakeTimeoutMs);
-
-      const onOpen = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        ws.off("error", onError);
-        ws.off("close", onCloseBeforeOpen);
-        resolve(ws);
-      };
-
-      const onError = (err: Error) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        ws.off("open", onOpen);
-        ws.off("close", onCloseBeforeOpen);
-        reject(new HttpStatusError(502, `连接 OneBot Forward WS 失败: ${err.message}`));
-      };
-
-      const onCloseBeforeOpen = (code: number, reason: Buffer) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        ws.off("open", onOpen);
-        ws.off("error", onError);
-        const reasonStr = reason.toString("utf8");
-        reject(
-          new HttpStatusError(
-            502,
-            `OneBot Forward WS 握手关闭 (code=${code}${reasonStr ? `, reason=${reasonStr}` : ""})`,
-          ),
-        );
-      };
-
-      ws.once("open", onOpen);
-      ws.once("error", onError);
-      ws.once("close", onCloseBeforeOpen);
-    });
-
-    // Replace any existing connection cleanly
-    const existing = this.connections.get(channelId);
-    if (existing && existing.socket !== socket) {
-      try {
-        existing.socket.close(1000, "Replaced by newer OneBot forward connection");
-      } catch {
-        // ignore
-      }
+  private cancelForward(channelId: string): void {
+    clearTimeout(this.reconnectTimers.get(channelId));
+    this.reconnectTimers.delete(channelId);
+    const candidate = this.connecting.get(channelId);
+    if (candidate) {
+      this.connecting.delete(channelId);
+      this.finishPending(candidate.socket);
+      candidate.socket.terminate();
     }
+  }
 
-    const clientEntry: ConnectedOneBotClient = {
-      channelId,
-      socket,
-      mode: "forward",
-      selfId: config.selfId?.trim() || undefined,
+  private scheduleReconnect(channelId: string, attempt = 0): void {
+    if (this.closed || this.connections.has(channelId) || this.connecting.has(channelId) ||
+        this.reconnectTimers.has(channelId)) return;
+    const config = this.repo.getChannelById(channelId)?.config;
+    if (config?.autoConnect !== true || config.connectionMode !== "forward" ||
+        typeof config.wsUrl !== "string" || typeof config.selfId !== "string") return;
+    const request = {
+      wsUrl: config.wsUrl,
+      selfId: config.selfId,
+      accessToken: typeof config.accessToken === "string" ? config.accessToken : undefined,
     };
-    this.connections.set(channelId, clientEntry);
-
-    socket.on("message", (rawData: WebSocket.RawData) => {
-      void this.handleRawFrame(channelId, rawData);
-    });
-
-    socket.on("close", () => {
-      this.handleDisconnect(channelId, socket);
-    });
-
-    socket.on("error", (err: Error) => {
+    // Only restore the transport. Never replay a queued message on the new socket.
+    const delayMs = Math.min(60_000, Math.max(1, this.options.reconnectBaseMs ?? 2_000) * 2 ** attempt);
+    if (attempt === 0) {
       this.repo.createAuditLog({
-        eventType: "onebot_error",
-        channelId,
-        detail: { mode: "forward", message: err.message },
+        eventType: "onebot_error", channelId, detail: { reason: "reconnect_scheduled", delayMs },
       });
+    }
+    const timer = setTimeout(() => {
+      this.reconnectTimers.delete(channelId);
+      void this.connectForward(channelId, request).catch((err) => {
+        if (this.closed || (err instanceof HttpStatusError && err.statusCode < 500)) return;
+        this.scheduleReconnect(channelId, attempt + 1);
+      });
+    }, delayMs);
+    timer.unref();
+    this.reconnectTimers.set(channelId, timer);
+  }
+
+  private matchesAccount(channelId: string, selfId?: string): boolean {
+    const channel = this.repo.getChannelById(channelId);
+    if (!channel) return true;
+    if (channel.adapterType !== "onebot_v11" || channel.platform !== "qq") return false;
+    const previous = platformId(channel.config.selfId);
+    if (!selfId || previous === selfId || !this.repo.channelHasContactsOrMessages(channelId)) return true;
+    if (previous) return false;
+    // Older reverse connections only persisted self_id in inbound message metadata.
+    const observed = new Set(this.repo.listMessages({ channelId, limit: 100 })
+      .filter(message => message.direction === "inbound")
+      .map(message => platformId(message.rawMeta.selfId))
+      .filter(Boolean));
+    if (observed.size) return observed.size === 1 && observed.has(selfId);
+    return !this.repo.listContacts(channelId).some(contact => contact.autoWhitelist);
+  }
+
+  private bindSocket(channelId: string, socket: WebSocket): void {
+    socket.on("message", (raw: WebSocket.RawData) => {
+      void this.handleRawFrame(channelId, socket, raw);
     });
-
-    // Best-effort `get_login_info` probe to auto-detect self_id
-    let detectedSelfId: string | null = clientEntry.selfId ?? null;
-    try {
-      const loginInfoRes = await this.sendApiRequest(
-        channelId,
-        socket,
-        "get_login_info",
-        {},
-        Math.min(3_000, this.sendTimeoutMs),
-      );
-      if (
-        (loginInfoRes.status === "ok" || loginInfoRes.retcode === 0) &&
-        loginInfoRes.data?.user_id !== undefined
-      ) {
-        detectedSelfId = String(loginInfoRes.data.user_id);
-        clientEntry.selfId = detectedSelfId;
-      }
-    } catch {
-      // Fall back cleanly to provided selfId
-    }
-
-    const now = new Date().toISOString();
-    const configPatch: Record<string, unknown> = {
-      connectionMode: "forward",
-      wsUrl,
-      ...(accessToken ? { accessToken } : {}),
-      ...(detectedSelfId ? { selfId: detectedSelfId } : {}),
-    };
-
-    let channel = this.repo.getChannelById(channelId);
-    if (!channel) {
-      channel = this.repo.upsertChannel({
-        id: channelId,
-        platform: "qq",
-        adapterType: "onebot_v11",
-        displayName: `QQ OneBot (${channelId})`,
-        status: "online",
-        privacyDomain: "personal",
-        defaultMode: "draft",
-        config: configPatch,
-        lastHeartbeat: now,
+    socket.on("error", () => {
+      if (this.closed || this.connections.get(channelId)?.socket !== socket) return;
+      this.repo.createAuditLog({ eventType: "onebot_error", channelId, detail: { reason: "socket_error" } });
+    });
+    socket.on("close", () => {
+      this.finishPending(socket);
+      const active = this.connections.get(channelId);
+      if (this.closed || active?.socket !== socket) return;
+      this.connections.delete(channelId);
+      const channel = this.repo.updateChannelStatus(channelId, "offline");
+      if (channel) this.emitChannelUpdated(channel);
+      this.repo.createAuditLog({
+        eventType: "onebot_disconnected", channelId, detail: { protocol: "onebot_v11", mode: active.mode },
       });
-    } else {
-      channel = this.repo.updateChannelStatus(channelId, "online", now, configPatch) ?? channel;
-    }
+      if (active.mode === "forward") this.scheduleReconnect(channelId);
+    });
+  }
 
+  private activate(conn: ConnectedOneBotClient, config: Record<string, unknown>): Channel {
+    const { channelId, mode, selfId } = conn;
+    const previous = this.connections.get(channelId);
+    this.connections.set(channelId, conn);
+    if (previous && previous.socket !== conn.socket) {
+      this.finishPending(previous.socket);
+      previous.socket.close(1000, "Replaced by newer OneBot connection");
+    }
+    const now = new Date().toISOString();
+    const patch = { connectionMode: mode, autoConnect: mode === "forward", ...config, ...(selfId ? { selfId } : {}) };
+    const channel = this.repo.updateChannelStatus(channelId, "online", now, patch) ??
+      this.repo.upsertChannel({
+        id: channelId, platform: "qq", adapterType: "onebot_v11",
+        displayName: `QQ OneBot (${channelId})`, status: "online",
+        privacyDomain: "personal", defaultMode: "draft", config: patch, lastHeartbeat: now,
+      });
     this.repo.createAuditLog({
-      eventType: "onebot_connected",
-      channelId,
-      detail: {
-        protocol: "onebot_v11",
-        mode: "forward",
-        wsUrl,
-        selfId: detectedSelfId,
-      },
+      eventType: "onebot_connected", channelId, detail: { protocol: "onebot_v11", mode, selfId },
     });
     this.emitChannelUpdated(channel);
+    return channel;
+  }
 
-    return { selfId: detectedSelfId, channel };
+  async connectForward(
+    channelId: string,
+    config: OneBotConnectRequest & { handshakeTimeoutMs?: number; restore?: boolean },
+  ): Promise<{ selfId: string; channel: Channel }> {
+    if (this.closed || !this.matchesAccount(channelId, config.selfId?.trim())) {
+      throw new HttpStatusError(409, "OneBot 通道或已绑定的登录账号不匹配。");
+    }
+    let address: URL;
+    try {
+      address = new URL(config.wsUrl.trim());
+    } catch {
+      throw new HttpStatusError(400, "OneBot WebSocket 地址无效。");
+    }
+    if (!["ws:", "wss:"].includes(address.protocol) || address.username || address.password || address.hash) {
+      throw new HttpStatusError(400, "请填写 ws:// 或 wss:// 地址，凭据请使用 Access Token 栏。");
+    }
+    const accessToken = config.accessToken?.trim() || address.searchParams.get("access_token")?.trim() || "";
+    address.searchParams.delete("access_token");
+    const wsUrl = address.toString();
+    this.cancelForward(channelId);
+    const socket = new WebSocket(wsUrl, {
+      headers: accessToken ? { Authorization: `Bearer ${accessToken}` } : {},
+      handshakeTimeout: config.handshakeTimeoutMs ?? 8_000,
+    });
+    const candidate: PendingOneBotConnection = { socket, events: [] };
+    this.connecting.set(channelId, candidate);
+    this.bindSocket(channelId, socket);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onOpen = () => { cleanup(); resolve(); };
+        const onFailed = () => { cleanup(); reject(new HttpStatusError(502, "OneBot WebSocket 握手失败。")); };
+        const cleanup = () => {
+          socket.off("open", onOpen);
+          socket.off("error", onFailed);
+          socket.off("close", onFailed);
+        };
+        socket.once("open", onOpen);
+        socket.once("error", onFailed);
+        socket.once("close", onFailed);
+      });
+      const login = await this.sendApiRequest(
+        channelId, socket, "get_login_info", {}, Math.min(3_000, this.sendTimeoutMs),
+      );
+      if (this.closed || this.connecting.get(channelId) !== candidate) {
+        throw new HttpStatusError(409, "OneBot 连接已取消。");
+      }
+      const selfId = platformId(login?.data?.user_id);
+      if (socket.readyState !== WebSocket.OPEN || login?.status !== "ok" || login.retcode !== 0 || !selfId) {
+        throw new HttpStatusError(502, "无法通过 get_login_info 确认 OneBot 登录账号。");
+      }
+      if (!this.matchesAccount(channelId, selfId) || (config.selfId?.trim() && config.selfId.trim() !== selfId)) {
+        throw new HttpStatusError(409, "OneBot 登录账号与原通道不一致，已停止连接以保护原有白名单。");
+      }
+      this.connecting.delete(channelId);
+      const channel = this.activate({ channelId, socket, mode: "forward", selfId }, { wsUrl, accessToken });
+      for (const event of candidate.events) {
+        if (event.self_id === undefined || platformId(event.self_id) === selfId) {
+          void this.handleEvent(channelId, socket, event);
+        }
+      }
+      return { selfId, channel };
+    } catch (err) {
+      if (this.connecting.get(channelId) === candidate) {
+        this.cancelForward(channelId);
+        if (config.restore && err instanceof HttpStatusError && err.statusCode >= 500) {
+          this.scheduleReconnect(channelId);
+        }
+      }
+      throw err;
+    }
   }
 
   disconnectForward(channelId: string): Channel | null {
-    const existing = this.connections.get(channelId);
-    if (existing) {
-      this.handleDisconnect(channelId, existing.socket);
-      try {
-        existing.socket.close(1000, "Manual disconnect");
-      } catch {
-        // ignore
-      }
-      return this.repo.getChannelById(channelId);
+    this.cancelForward(channelId);
+    const active = this.connections.get(channelId);
+    if (active) {
+      this.connections.delete(channelId);
+      this.finishPending(active.socket);
+      active.socket.close(1000, "Manual disconnect");
+      this.repo.createAuditLog({
+        eventType: "onebot_disconnected", channelId, detail: { protocol: "onebot_v11", mode: active.mode },
+      });
     }
-
-    const updated = this.repo.updateChannelStatus(channelId, "offline");
-    if (updated) {
-      this.emitChannelUpdated(updated);
-    }
+    const updated = this.repo.updateChannelStatus(channelId, "offline", undefined, { autoConnect: false });
+    if (updated) this.emitChannelUpdated(updated);
     return updated;
   }
 
@@ -550,151 +553,84 @@ export class OneBotV11Adapter implements ChannelAdapter {
     const token = this.extractAccessToken(req);
     if (!token || token !== this.options.accessToken) {
       this.repo.createAuditLog({
-        eventType: "onebot_auth_rejected",
-        channelId,
-        detail: { reason: "invalid_or_missing_access_token" },
+        eventType: "onebot_auth_rejected", channelId, detail: { reason: "invalid_or_missing_access_token" },
       });
       socket.close(1008, "Unauthorized");
       return;
     }
-
-    const existing = this.connections.get(channelId);
-    if (existing && existing.socket !== socket) {
-      try {
-        existing.socket.close(1000, "Replaced by newer OneBot connection");
-      } catch {
-        // ignore
-      }
+    const selfId = platformId(req.headers["x-self-id"]);
+    if (this.closed || !this.matchesAccount(channelId, selfId)) {
+      socket.close(1008, "Channel or account mismatch");
+      return;
     }
-
-    this.connections.set(channelId, { channelId, socket, mode: "reverse" });
-
-    const now = new Date().toISOString();
-    let channel = this.repo.getChannelById(channelId);
-    if (!channel) {
-      channel = this.repo.upsertChannel({
-        id: channelId,
-        platform: "qq",
-        adapterType: "onebot_v11",
-        displayName: `QQ OneBot (${channelId})`,
-        status: "online",
-        privacyDomain: "personal",
-        defaultMode: "draft",
-        lastHeartbeat: now,
-      });
-    } else {
-      channel = this.repo.updateChannelStatus(channelId, "online", now) ?? channel;
-    }
-
-    this.repo.createAuditLog({
-      eventType: "onebot_connected",
-      channelId,
-      detail: { protocol: "onebot_v11", mode: "reverse" },
-    });
-    this.emitChannelUpdated(channel);
-
-    socket.on("message", (rawData: WebSocket.RawData) => {
-      void this.handleRawFrame(channelId, rawData);
-    });
-
-    socket.on("close", () => {
-      this.handleDisconnect(channelId, socket);
-    });
-
-    socket.on("error", (err: Error) => {
-      this.repo.createAuditLog({
-        eventType: "onebot_error",
-        channelId,
-        detail: { mode: "reverse", message: err.message },
-      });
-    });
+    this.cancelForward(channelId);
+    this.bindSocket(channelId, socket);
+    this.activate({ channelId, socket, mode: "reverse", selfId }, {});
   }
 
-  private async handleRawFrame(channelId: string, rawData: WebSocket.RawData): Promise<void> {
+  private async handleRawFrame(channelId: string, socket: WebSocket, rawData: WebSocket.RawData): Promise<void> {
+    if (this.closed) return;
     let payload: OneBotEventPayload;
     try {
-      const text = typeof rawData === "string" ? rawData : rawData.toString("utf8");
-      payload = JSON.parse(text) as OneBotEventPayload;
+      payload = JSON.parse(rawData.toString("utf8"));
+      if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;
     } catch {
       return;
     }
-
-    // 1. Correlated action API response (`echo` present)
-    if (typeof payload.echo === "string" && this.pendingEchoes.has(payload.echo)) {
-      const pending = this.pendingEchoes.get(payload.echo)!;
-      clearTimeout(pending.timer);
-      this.pendingEchoes.delete(payload.echo);
-      pending.resolve(payload);
-      return;
-    }
-
-    // 2. Heartbeat meta event
-    if (payload.post_type === "meta_event" && payload.meta_event_type === "heartbeat") {
-      const updated = this.repo.updateChannelStatus(channelId, "online", new Date().toISOString());
-      if (updated) {
-        this.emitChannelUpdated(updated);
+    if (typeof payload.echo === "string") {
+      const pending = this.pendingEchoes.get(payload.echo);
+      if (pending?.socket === socket && pending.channelId === channelId) {
+        pending.finish(Date.now() < pending.deadline ? payload : null);
       }
       return;
     }
-
-    // 3. Inbound message event (default self_id from forward handshake if frame omitted it)
-    const conn = this.connections.get(channelId);
-    const enrichedPayload =
-      payload.self_id === undefined && conn?.selfId
-        ? { ...payload, self_id: conn.selfId }
-        : payload;
-
-    const normalized = parseOneBotEvent(enrichedPayload, channelId);
-    if (!normalized) {
+    // A peer may send its first messages together with get_login_info's response.
+    // Keep these on the candidate socket until its account has been confirmed.
+    const candidate = this.connecting.get(channelId);
+    if (candidate?.socket === socket && payload.post_type === "message") {
+      if (candidate.events.length >= 64) socket.close(1008, "Too many events before login");
+      else candidate.events.push(payload);
       return;
     }
-
-    try {
-      await this.options.onInboundMessage(normalized);
-    } catch (err) {
-      this.repo.createAuditLog({
-        eventType: "onebot_error",
-        channelId,
-        detail: {
-          externalMsgId: normalized.externalMsgId,
-          error: err instanceof Error ? err.message : String(err),
-        },
-      });
-    }
+    return this.handleEvent(channelId, socket, payload);
   }
 
-  private handleDisconnect(channelId: string, socket: WebSocket): void {
-    const active = this.connections.get(channelId);
-    if (!active || active.socket !== socket) {
+  private async handleEvent(channelId: string, socket: WebSocket, payload: OneBotEventPayload): Promise<void> {
+    const conn = this.connections.get(channelId);
+    if (conn?.socket !== socket) return;
+    const reportedId = platformId(payload.self_id);
+    if (reportedId && conn.selfId !== reportedId) {
+      if (conn.selfId || !this.matchesAccount(channelId, reportedId)) {
+        socket.close(1008, "Account changed");
+        return;
+      }
+      conn.selfId = reportedId;
+      const updated = this.repo.updateChannelStatus(channelId, "online", new Date().toISOString(), { selfId: reportedId });
+      if (updated) this.emitChannelUpdated(updated);
+    }
+    if (payload.post_type === "meta_event" && payload.meta_event_type === "heartbeat") {
+      const updated = this.repo.updateChannelStatus(channelId, "online", new Date().toISOString());
+      if (updated) this.emitChannelUpdated(updated);
       return;
     }
-
-    this.connections.delete(channelId);
-
-    for (const [echo, pending] of this.pendingEchoes.entries()) {
-      if (pending.channelId === channelId) {
-        clearTimeout(pending.timer);
-        this.pendingEchoes.delete(echo);
-        pending.resolve({
-          status: "failed",
-          retcode: -2,
-          echo,
-          msg: "ONEBOT_DISCONNECTED",
-          wording: "OneBot v11 connection closed while waiting for action response",
-        });
+    if (!conn.selfId) return;
+    const normalized = parseOneBotEvent({ ...payload, self_id: conn.selfId }, channelId);
+    if (!normalized) return;
+    try {
+      // QQ user and group numbers can overlap. Never overwrite an existing
+      // private contact's chat type, history or auto-reply permissions.
+      const known = this.repo.getContactByExternalId(channelId, normalized.contactExternalId);
+      if (known && known.chatType !== normalized.chatType) {
+        normalized.contactExternalId = normalized.chatType + ":" + normalized.contactExternalId;
       }
+      await this.options.onInboundMessage(normalized);
+    } catch (err) {
+      if (this.closed) return;
+      this.repo.createAuditLog({
+        eventType: "onebot_error", channelId,
+        detail: { externalMsgId: normalized.externalMsgId, error: err instanceof Error ? err.message : String(err) },
+      });
     }
-
-    const updated = this.repo.updateChannelStatus(channelId, "offline");
-    if (updated) {
-      this.emitChannelUpdated(updated);
-    }
-
-    this.repo.createAuditLog({
-      eventType: "onebot_disconnected",
-      channelId,
-      detail: { protocol: "onebot_v11", mode: active.mode },
-    });
   }
 
   private checkAndRecordRateLimit(channelId: string): boolean {
@@ -721,7 +657,7 @@ export class OneBotV11Adapter implements ChannelAdapter {
 
   async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
     const conn = this.connections.get(params.channel.id);
-    if (!conn || conn.socket.readyState !== WebSocket.OPEN) {
+    if (!conn?.selfId || conn.socket.readyState !== WebSocket.OPEN) {
       return {
         ok: false,
         externalSentId: null,
@@ -745,7 +681,7 @@ export class OneBotV11Adapter implements ChannelAdapter {
     }
 
     const activeConn = this.connections.get(params.channel.id);
-    if (!activeConn || activeConn.socket.readyState !== WebSocket.OPEN) {
+    if (activeConn !== conn || activeConn.socket.readyState !== WebSocket.OPEN) {
       return {
         ok: false,
         externalSentId: null,
@@ -754,16 +690,22 @@ export class OneBotV11Adapter implements ChannelAdapter {
       };
     }
 
-    const numericId = Number(params.contact.externalId);
-    const idValue = Number.isSafeInteger(numericId) && String(numericId) === params.contact.externalId
-      ? numericId
+    const cancelled = params.beforeDispatch?.();
+    if (cancelled) return cancelled;
+    const prefix = params.contact.chatType + ":";
+    const id = params.contact.externalId.startsWith(prefix)
+      ? params.contact.externalId.slice(prefix.length)
       : params.contact.externalId;
+    const numericId = Number(id);
+    const idValue = Number.isSafeInteger(numericId) && String(numericId) === id
+      ? numericId
+      : id;
 
     const action = params.contact.chatType === "group" ? "send_group_msg" : "send_private_msg";
     const actionParams =
       params.contact.chatType === "group"
-        ? { group_id: idValue, message: params.text }
-        : { user_id: idValue, message: params.text };
+        ? { group_id: idValue, message: params.text, auto_escape: true }
+        : { user_id: idValue, message: params.text, auto_escape: true };
 
     const response = await this.sendApiRequest(
       params.channel.id,
@@ -773,55 +715,27 @@ export class OneBotV11Adapter implements ChannelAdapter {
       this.sendTimeoutMs,
     );
 
-    if (response.status === "ok" || response.retcode === 0) {
-      const msgId = response.data?.message_id;
-      return {
-        ok: true,
-        externalSentId:
-          msgId !== undefined ? String(msgId) : `ob_sent_${randomUUID().slice(0, 12)}`,
-        errorCode: null,
-        errorMessage: null,
-      };
+    const messageId = platformId(response?.data?.message_id);
+    if (response?.status === "ok" && response.retcode === 0 && messageId) {
+      return { ok: true, externalSentId: messageId, errorCode: null, errorMessage: null };
     }
-
-    if (response.msg === "ONEBOT_TIMEOUT" || response.msg === "ONEBOT_DISCONNECTED" || response.msg === "SERVER_SHUTDOWN") {
+    if (response?.status === "failed" && Number.isInteger(response.retcode) && response.retcode !== 0 && !messageId) {
       return {
         ok: false,
         externalSentId: null,
-        errorCode: response.msg,
-        errorMessage: response.wording || response.msg,
+        errorCode: `ONEBOT_ERR_${response.retcode}`,
+        errorMessage: response.wording || response.msg || "OneBot 明确拒绝了本次发送。",
       };
     }
-
-    return {
-      ok: false,
-      externalSentId: null,
-      errorCode: `ONEBOT_ERR_${response.retcode ?? "FAILED"}`,
-      errorMessage:
-        response.wording || response.msg || `OneBot action failed (${response.status ?? "error"})`,
-    };
+    return unknownSendOutcome();
   }
 
   closeAll(): void {
-    for (const [echo, pending] of this.pendingEchoes.entries()) {
-      clearTimeout(pending.timer);
-      this.pendingEchoes.delete(echo);
-      pending.resolve({
-        status: "failed",
-        retcode: -3,
-        echo,
-        msg: "SERVER_SHUTDOWN",
-        wording: "Server is shutting down",
-      });
-    }
-
-    for (const conn of this.connections.values()) {
-      try {
-        conn.socket.close(1001, "Server shutting down");
-      } catch {
-        // ignore
-      }
-    }
+    this.closed = true;
+    for (const id of this.reconnectTimers.keys()) this.cancelForward(id);
+    for (const id of this.connecting.keys()) this.cancelForward(id);
+    for (const pending of this.pendingEchoes.values()) pending.finish(null);
+    for (const conn of this.connections.values()) conn.socket.close(1001, "Server shutting down");
     this.connections.clear();
   }
 }

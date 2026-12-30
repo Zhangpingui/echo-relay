@@ -468,9 +468,7 @@ export async function polishDraft(input: PolishDraftInput): Promise<PolishDraftO
     .find((m): m is AssistantMessage => m.role === "assistant");
 
   if (!lastAssistant || lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") {
-    throw new Error(
-      `Polish LLM request failed: ${lastAssistant?.errorMessage || agent.state.errorMessage || "Unknown error"}`,
-    );
+    throw new Error("模型润色失败，原草稿仍可编辑。请检查模型配置或稍后重试。");
   }
 
   const rawText = contentText(lastAssistant.content).trim();

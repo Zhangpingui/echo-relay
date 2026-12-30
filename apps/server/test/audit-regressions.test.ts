@@ -657,6 +657,7 @@ describe("Security & Concurrency Audit Regressions (P0-1..P0-6, P1-1..P1-6, P2-1
       l1BufferMsOverride: 5000,
       feishuOptions: {
         verificationToken: "feishu-verify-secret",
+        ownerOpenId: "ou_test_owner",
         allowOfflineMock: false,
       },
     });
@@ -697,6 +698,7 @@ describe("Security & Concurrency Audit Regressions (P0-1..P0-6, P1-1..P1-6, P2-1
         url: "/api/v1/adapters/feishu/card-action",
         payload: {
           token: "feishu-verify-secret",
+          operator: { open_id: "ou_test_owner" },
           action: { value: { op: "approve", actionId: l3.action!.id } },
         },
       });
@@ -715,6 +717,7 @@ describe("Security & Concurrency Audit Regressions (P0-1..P0-6, P1-1..P1-6, P2-1
         url: "/api/v1/adapters/feishu/card-action",
         payload: {
           token: "feishu-verify-secret",
+          operator: { open_id: "ou_test_owner" },
           action: {
             value: {
               op: "approve",
@@ -734,6 +737,7 @@ describe("Security & Concurrency Audit Regressions (P0-1..P0-6, P1-1..P1-6, P2-1
         url: "/api/v1/adapters/feishu/card-action",
         payload: {
           token: "feishu-verify-secret",
+          operator: { open_id: "ou_test_owner" },
           action: { value: { op: "reject", actionId: l2.action!.id } },
         },
       });

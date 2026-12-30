@@ -1,0 +1,86 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { it, type TestContext } from "node:test";
+import { NativeAxWeComTransport } from "../src/index.js";
+import { bubble, chat, SyntheticAx } from "./synthetic-ax.js";
+
+function rig(t: TestContext, dryRun = true) {
+  const ax = new SyntheticAx();
+  const dir = mkdtempSync(join(tmpdir(), "ax-live-bind-"));
+  const path = join(dir, "state.db");
+  const tr = new NativeAxWeComTransport({
+    stateDbPath: path,
+    dryRun,
+    execRunner: ax.runner,
+  });
+  t.after(() => {
+    tr.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { ax, tr };
+}
+
+it("proactive live bindings list visible unambiguous chats without switching UI or consuming unreads", async (t) => {
+  const { ax, tr } = rig(t, false);
+  ax.chats = [
+    chat("张三", 0, true, "研发部"),
+    chat("李四", 0, false, "产品部"),
+    chat("项目研发群", 0, false, ""),
+    chat("王重名", 0, false, "一部"),
+    chat("王重名", 0, false, "二部"),
+  ];
+
+  const live = await tr.listLiveBindings(true);
+  assert.equal(live.ok, true);
+  assert.equal(live.conflictCount, 1);
+  assert.equal(live.contacts.length, 3);
+  assert(live.contacts.every((c) => /^ax2_[a-zA-Z0-9_-]+$/.test(c.external_id)));
+  assert.equal(live.contacts[0].display_name, "张三");
+  assert.equal(live.contacts[0].selected, true);
+  assert.equal(live.contacts[0].disambiguation_hint, "研发部");
+  assert.equal(live.contacts[0].chat_type, "direct");
+  assert.equal(
+    live.contacts.find((c) => c.display_name === "项目研发群")?.chat_type,
+    "group",
+  );
+  // Strictly read-only sidebar scan: no chat switch, no read-verified, no send-verified
+  assert.deepEqual(
+    ax.calls.map((c) => c[0]),
+    ["chats"],
+  );
+
+  // Subsequent new message for an already-listed chat reuses the exact same ax2_ ID
+  ax.chats[1] = { ...chat("李四", 1, false, "产品部"), preview: "新消息来了" };
+  ax.messages = [bubble("旧消息"), bubble("新消息来了")];
+  const frames = await tr.pollNewMessages();
+  assert.equal(frames.length, 1);
+  const liSiBinding = live.contacts.find((c) => c.display_name === "李四")!;
+  assert.equal(frames[0].contact.external_id, liSiBinding.external_id);
+});
+
+it("proactive live bindings respect owner conflict and sidebar unavailability", async (t) => {
+  const ax = new SyntheticAx();
+  let mode: "paired" | "conflict" = "conflict";
+  const tr = new NativeAxWeComTransport({
+    stateDbPath: ":memory:",
+    dryRun: true,
+    ownerMode: () => mode,
+    execRunner: ax.runner,
+  });
+  t.after(() => tr.close());
+
+  const conflicted = await tr.listLiveBindings(true);
+  assert.equal(conflicted.ok, false);
+  assert.equal(conflicted.errorCode, "AX_OWNER_BUSY");
+  assert.deepEqual(ax.calls, []);
+
+  mode = "paired";
+  ax.beforeScan = async () => {
+    throw new Error("window closed");
+  };
+  const unavailable = await tr.listLiveBindings(true);
+  assert.equal(unavailable.ok, false);
+  assert.equal(unavailable.errorCode, "AX_SIDEBAR_UNAVAILABLE");
+});

@@ -2,6 +2,9 @@ import type { Channel, Contact } from "@echo-relay/shared";
 
 export interface SendMessageParams {
   actionId: string;
+  /** Recheck the claim immediately before transport handoff, after any async preparation. */
+  beforeDispatch?: () => SendMessageResult | null;
+  triggerExternalMsgId?: string | null;
   idempotencyKey: string;
   channel: Channel;
   contact: Contact;
@@ -14,6 +17,16 @@ export interface SendMessageResult {
   externalSentId: string | null;
   errorCode: string | null;
   errorMessage: string | null;
+}
+
+/** A command was handed to the transport, but we cannot prove acceptance or rejection. */
+export function unknownSendOutcome(): SendMessageResult {
+  return {
+    ok: false,
+    externalSentId: null,
+    errorCode: "SEND_OUTCOME_UNKNOWN",
+    errorMessage: "发送结果待核对，请先查看原会话。助手不会再次发送。",
+  };
 }
 
 export interface ChannelAdapter {
@@ -29,9 +42,7 @@ export class ChannelAdapterRegistry {
   }
 
   resolve(channel: Channel): ChannelAdapter | null {
-    const byId = this.byKey.get(channel.id);
-    if (byId) return byId;
-
+    // A user-named bridge must never resolve to a built-in adapter by sharing its key.
     if (channel.adapterType === "external_bridge") {
       const bridge = this.byKey.get("external_bridge");
       if (bridge) return bridge;
@@ -42,6 +53,6 @@ export class ChannelAdapterRegistry {
       if (onebot) return onebot;
     }
 
-    return this.byKey.get(channel.platform) ?? null;
+    return this.byKey.get(channel.id) ?? this.byKey.get(channel.platform) ?? null;
   }
 }

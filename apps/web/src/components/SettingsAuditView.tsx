@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  MASKED_API_KEY_PLACEHOLDER,
   WORK_SCAN_INTERVAL_DEFAULT,
   WORK_SCAN_INTERVAL_MAX,
   WORK_SCAN_INTERVAL_MIN,
@@ -35,6 +36,7 @@ import {
   Save,
   Search,
   ShieldAlert,
+  Sparkles,
   Trash2,
   Unplug,
 } from "lucide-react";
@@ -57,11 +59,20 @@ import {
   updateSettings,
 } from "@/lib/api";
 import {
+  formatQuickDraftShortcut,
+  getClientPlatformInfo,
+  openMacAccessibilitySettings,
+  type ClientOs,
+} from "@/lib/desktop-bridge";
+import {
+  axDiagnosticLabels,
+  hasRealModelBinding,
   CHANNEL_STATUS_META,
   GROUP_POLICY_LABELS,
   PRIVACY_DOMAIN_LABELS,
   REPLY_MODE_SHORT,
   formatDateTime,
+  weComCallbackConfigured,
 } from "@/lib/labels";
 
 interface SettingsAuditViewProps {
@@ -78,6 +89,7 @@ interface SettingsAuditViewProps {
   onChannelUpdated: (channel: Channel) => void;
   onRefreshAuditLogs: () => Promise<void>;
   onArchiveImported?: () => Promise<void>;
+  onOpenQuickDraft?: () => void;
   onOpenSimulator?: () => void;
   onNotify: (message: string, tone?: "success" | "error" | "info") => void;
 }
@@ -102,6 +114,80 @@ function readConfigString(config: Record<string, unknown> | undefined, key: stri
   if (typeof val === "string") return val;
   if (typeof val === "number") return String(val);
   return "";
+}
+
+function savedSecret(config: Channel["config"] | undefined, key: string) {
+  return config?.[key] === MASKED_API_KEY_PLACEHOLDER ? MASKED_API_KEY_PLACEHOLDER : "";
+}
+
+function clearMask(value: string) {
+  return value === MASKED_API_KEY_PLACEHOLDER ? "" : value;
+}
+
+export function feishuFormFromConfig(config?: Channel["config"]) {
+  return {
+    appId: readConfigString(config, "appId"),
+    appSecret: savedSecret(config, "appSecret"),
+    verificationToken: savedSecret(config, "verificationToken"),
+    ownerOpenId: readConfigString(config, "ownerOpenId"),
+    domain: config?.domain === "lark" ? "lark" as const : "feishu" as const,
+  };
+}
+
+export function oneBotFormFromConfig(config?: Channel["config"]) {
+  return {
+    wsUrl: readConfigString(config, "wsUrl") || "ws://127.0.0.1:3001",
+    accessToken: savedSecret(config, "accessToken"),
+    selfId: readConfigString(config, "selfId"),
+  };
+}
+
+export function changeOneBotUrl(form: ReturnType<typeof oneBotFormFromConfig>, wsUrl: string) {
+  if (form.wsUrl.trim() === wsUrl.trim()) return { ...form, wsUrl };
+  // A saved token must stay with the server it was saved for.
+  return { ...form, wsUrl, accessToken: clearMask(form.accessToken) };
+}
+
+export function weComAppFormFromConfig(config?: Channel["config"]) {
+  return {
+    corpId: readConfigString(config, "corpId"),
+    agentId: readConfigString(config, "agentId"),
+    corpSecret: savedSecret(config, "corpSecret"),
+    token: savedSecret(config, "token"),
+    encodingAesKey: savedSecret(config, "encodingAesKey"),
+  };
+}
+
+export function changeWeComIdentity(
+  form: ReturnType<typeof weComAppFormFromConfig>,
+  patch: { corpId: string } | { agentId: string },
+) {
+  const next = { ...form, ...patch };
+  if (next.corpId.trim() === form.corpId.trim() && next.agentId.trim() === form.agentId.trim()) return next;
+  return {
+    ...next, corpSecret: clearMask(form.corpSecret),
+    token: clearMask(form.token), encodingAesKey: clearMask(form.encodingAesKey),
+  };
+}
+
+export function weComCallbackError(token: string, key: string): string | null {
+  if (Boolean(token.trim()) !== Boolean(key.trim())) {
+    return "接收消息需要同时填写 Token 和 EncodingAESKey，暂不接收时请将两项都留空。";
+  }
+  if (key.trim() && key.trim() !== MASKED_API_KEY_PLACEHOLDER && !/^[A-Za-z0-9+/]{43}$/.test(key.trim())) {
+    return "EncodingAESKey 应为 43 位 Base64 字符，请核对企微后台的配置。";
+  }
+  return null;
+}
+
+export function quickModelTargets(channels: Channel[], baseProfileId: string) {
+  const simulatorProfiles = new Set(
+    channels.filter((ch) => ch.platform === "simulator").map((ch) => ch.llmProfileId),
+  );
+  // Updating a shared profile in place would also change what the simulator calls.
+  let profileId = baseProfileId;
+  while (simulatorProfiles.has(profileId)) profileId += "-im";
+  return { profileId, targetChannels: channels.filter((ch) => ch.platform !== "simulator") };
 }
 
 interface EditableLlmProfile extends LlmProfile {
@@ -187,6 +273,30 @@ const LLM_QUICK_PRESETS: ReadonlyArray<LlmQuickPreset> = [
   },
 ];
 
+export function quickModelProfile(
+  channels: Channel[],
+  { presetKey, baseUrl, model, apiKey }: { presetKey: string; baseUrl: string; model: string; apiKey: string },
+) {
+  // A custom server must not inherit a provider's environment key, including
+  // when a preset's URL is replaced with a keyless local endpoint.
+  const preset = LLM_QUICK_PRESETS.find(
+    (p) => p.key === presetKey && p.baseUrl === baseUrl.replace(/\/+$/, ""),
+  );
+  const { targetChannels, profileId } = quickModelTargets(channels, preset?.baseId ?? "custom-personal");
+  const candidateProfile: LlmProfile = {
+    id: profileId,
+    name: preset?.name ?? "自定义模型",
+    provider: "openai_compatible",
+    baseUrl,
+    apiKey: apiKey || undefined,
+    apiKeyEnv: apiKey ? preset?.apiKeyEnv : undefined,
+    fastModel: model,
+    strongModel: preset?.fastModel === model ? preset.strongModel : model,
+    allowedDomains: ["work", "personal"],
+  };
+  return { targetChannels, candidateProfile };
+}
+
 const REPLY_MODE_OPTIONS: ReplyMode[] = ["auto", "draft", "observe", "mute"];
 const GROUP_POLICY_OPTIONS: GroupReplyPolicy[] = [
   "mention_only",
@@ -235,11 +345,20 @@ export function SettingsAuditView({
   onChannelUpdated,
   onRefreshAuditLogs,
   onArchiveImported,
+  onOpenQuickDraft,
   onOpenSimulator,
   onNotify,
 }: SettingsAuditViewProps) {
   const [subTab, setSubTab] = useState<SettingsSubTab>("models");
   const [showExtraChannels, setShowExtraChannels] = useState<boolean>(false);
+  const [clientPlatform, setClientPlatform] = useState<{
+    os: ClientOs;
+    isDesktop: boolean;
+  }>({ os: "unknown", isDesktop: false });
+
+  useEffect(() => {
+    void getClientPlatformInfo().then(setClientPlatform);
+  }, []);
 
   // Quick Personal API Key Onboarding
   const [quickPresetKey, setQuickPresetKey] = useState<string>("deepseek");
@@ -334,20 +453,12 @@ export function SettingsAuditView({
 
   // Channel expansion & forms
   const [expandedChannelId, setExpandedChannelId] = useState<string | null>(null);
-  const [feishuForm, setFeishuForm] = useState<{
-    appId: string;
-    appSecret: string;
-    ownerOpenId: string;
-    domain: "feishu" | "lark";
-  }>({ appId: "", appSecret: "", ownerOpenId: "", domain: "feishu" });
+  const [manualChannelId, setManualChannelId] = useState<string | null>(null);
+  const [feishuForm, setFeishuForm] = useState(() => feishuFormFromConfig());
   const [feishuTouched, setFeishuTouched] = useState<boolean>(false);
   const [feishuBusy, setFeishuBusy] = useState<"connect" | "disconnect" | null>(null);
 
-  const [onebotForm, setOnebotForm] = useState({
-    wsUrl: "ws://127.0.0.1:3001",
-    accessToken: "",
-    selfId: "",
-  });
+  const [onebotForm, setOnebotForm] = useState(() => oneBotFormFromConfig());
   const [onebotTouched, setOnebotTouched] = useState<boolean>(false);
   const [onebotBusy, setOnebotBusy] = useState<"connect" | "disconnect" | null>(null);
 
@@ -358,11 +469,7 @@ export function SettingsAuditView({
     useState<WeComLocalDiagnosticsResponse | null>(null);
   const [loadingWeComDiagnostics, setLoadingWeComDiagnostics] = useState<boolean>(false);
 
-  const [wecomAppForm, setWecomAppForm] = useState({
-    corpId: "",
-    agentId: "",
-    corpSecret: "",
-  });
+  const [wecomAppForm, setWecomAppForm] = useState(() => weComAppFormFromConfig());
   const [wecomAppTouched, setWecomAppTouched] = useState<boolean>(false);
   const [wecomAppBusy, setWecomAppBusy] = useState<"connect" | "disconnect" | null>(null);
 
@@ -437,47 +544,15 @@ export function SettingsAuditView({
   useEffect(() => {
     if (!feishuTouched) {
       const ch = channels.find((c) => getRealChannelFormKind(c) === "feishu");
-      if (ch) {
-        const appId = readConfigString(ch.config, "appId");
-        const ownerOpenId = readConfigString(ch.config, "ownerOpenId");
-        const domain = ch.config?.domain === "lark" ? "lark" : "feishu";
-        if (appId || ownerOpenId || domain !== "feishu") {
-          setFeishuForm((prev) => ({
-            ...prev,
-            appId: appId || prev.appId,
-            ownerOpenId: ownerOpenId || prev.ownerOpenId,
-            domain,
-          }));
-        }
-      }
+      setFeishuForm(feishuFormFromConfig(ch?.config));
     }
     if (!onebotTouched) {
       const ch = channels.find((c) => getRealChannelFormKind(c) === "onebot");
-      if (ch) {
-        const wsUrl = readConfigString(ch.config, "wsUrl");
-        const selfId = readConfigString(ch.config, "selfId");
-        if (wsUrl || selfId) {
-          setOnebotForm((prev) => ({
-            ...prev,
-            wsUrl: wsUrl || prev.wsUrl,
-            selfId: selfId || prev.selfId,
-          }));
-        }
-      }
+      setOnebotForm(oneBotFormFromConfig(ch?.config));
     }
     if (!wecomAppTouched) {
       const ch = channels.find((c) => getRealChannelFormKind(c) === "wecom_app");
-      if (ch) {
-        const corpId = readConfigString(ch.config, "corpId");
-        const agentId = readConfigString(ch.config, "agentId");
-        if (corpId || agentId) {
-          setWecomAppForm((prev) => ({
-            ...prev,
-            corpId: corpId || prev.corpId,
-            agentId: agentId || prev.agentId,
-          }));
-        }
-      }
+      setWecomAppForm(weComAppFormFromConfig(ch?.config));
     }
   }, [channels, feishuTouched, onebotTouched, wecomAppTouched]);
 
@@ -538,12 +613,9 @@ export function SettingsAuditView({
   }, [channels]);
 
   const activeRealProfile = useMemo(() => {
-    const boundIds = new Set(channels.map((c) => c.llmProfileId));
-    return (
-      savedProfiles.find((p) => p.provider !== "mock" && boundIds.has(p.id)) ??
-      null
-    );
-  }, [savedProfiles, channels]);
+    const bound = channels.find((ch) => ch.platform !== "simulator" && hasRealModelBinding(ch, settings));
+    return savedProfiles.find((profile) => profile.id === bound?.llmProfileId) ?? null;
+  }, [savedProfiles, channels, settings]);
 
   const eventTypes = useMemo(() => {
     const set = new Set<string>();
@@ -581,6 +653,7 @@ export function SettingsAuditView({
   const handleToggleChannel = (ch: Channel) => {
     const next = expandedChannelId === ch.id ? null : ch.id;
     setExpandedChannelId(next);
+    setManualChannelId(null);
     if (next === "wecom-local") {
       void loadWeComDiagnostics();
     }
@@ -623,6 +696,7 @@ export function SettingsAuditView({
   }, [autoFocusApiKey, onAutoFocusApiKeyConsumed]);
 
   const handleSelectQuickPreset = (key: string) => {
+    if (key !== quickPresetKey) setQuickApiKey("");
     setQuickPresetKey(key);
     setQuickResult(null);
     const matched = LLM_QUICK_PRESETS.find((p) => p.key === key);
@@ -634,6 +708,7 @@ export function SettingsAuditView({
 
   const handleQuickConnectAndEnable = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (quickSubmitting || !settings || profilesDirty) return;
     const cleanKey = quickApiKey.trim();
     const cleanBase = quickBaseUrl.trim();
     const cleanModel = quickModel.trim();
@@ -641,27 +716,26 @@ export function SettingsAuditView({
       setQuickResult({ ok: false, message: "请填写接口地址与模型名称" });
       return;
     }
-    const isLocalhost = /^https?:\/\/(?:127\.0\.0\.1|localhost|0\.0\.0\.0)(?::\d+)?/i.test(
-      cleanBase,
-    );
+    let endpoint: URL;
+    try {
+      endpoint = new URL(cleanBase);
+      if (!["http:", "https:"].includes(endpoint.protocol) || endpoint.username || endpoint.password) {
+        throw new Error("无效地址");
+      }
+    } catch {
+      setQuickResult({ ok: false, message: "请输入完整的 HTTP 或 HTTPS 接口地址。" });
+      return;
+    }
+    const isLocalhost = ["127.0.0.1", "localhost", "[::1]"].includes(endpoint.hostname);
     if (!cleanKey && !isLocalhost) {
       setQuickResult({ ok: false, message: "请粘贴你的 API Key" });
       quickApiKeyInputRef.current?.focus();
       return;
     }
 
-    const matchedPreset = LLM_QUICK_PRESETS.find((p) => p.key === quickPresetKey);
-    const candidateProfile: LlmProfile = {
-      id: matchedPreset?.baseId ?? "custom-personal",
-      name: matchedPreset?.name ?? "自定义模型",
-      provider: "openai_compatible",
-      baseUrl: cleanBase,
-      apiKey: cleanKey || undefined,
-      apiKeyEnv: matchedPreset?.apiKeyEnv ?? "OPENAI_API_KEY",
-      fastModel: cleanModel,
-      strongModel: matchedPreset?.strongModel || cleanModel,
-      allowedDomains: ["work", "personal"],
-    };
+    const { targetChannels, candidateProfile } = quickModelProfile(channels, {
+      presetKey: quickPresetKey, baseUrl: cleanBase, model: cleanModel, apiKey: cleanKey,
+    });
 
     setQuickSubmitting(true);
     setQuickResult(null);
@@ -688,16 +762,27 @@ export function SettingsAuditView({
       setProfilesDirty(false);
       onSettingsUpdated(updatedSettings);
 
-      for (const ch of channels) {
+      const failedBindings: string[] = [];
+      for (const ch of targetChannels) {
         if (ch.llmProfileId === candidateProfile.id) continue;
-        const { channel: updatedCh } = await updateChannel(ch.id, {
-          llmProfileId: candidateProfile.id,
-        });
-        onChannelUpdated(updatedCh);
+        try {
+          const { channel: updatedCh } = await updateChannel(ch.id, {
+            llmProfileId: candidateProfile.id,
+          });
+          onChannelUpdated(updatedCh);
+        } catch {
+          failedBindings.push(ch.displayName);
+        }
       }
 
       setQuickApiKey("");
-      const okMsg = `已连通 (${probe.latencyMs}ms · ${probe.model})，全部通道已切换生效`;
+      if (failedBindings.length) {
+        const message = `模型已保存，以下通道未确认切换，请在通道设置核对：${failedBindings.join("、")}`;
+        setQuickResult({ ok: false, message });
+        onNotify(message, "error");
+        return;
+      }
+      const okMsg = `已连通 (${probe.latencyMs}ms · ${probe.model})，已绑定 ${targetChannels.length} 个真实通道。仿真通道保持原配置。`;
       setQuickResult({ ok: true, message: okMsg });
       onNotify(okMsg, "success");
     } catch (err) {
@@ -1000,20 +1085,24 @@ export function SettingsAuditView({
     }
   };
 
-  const handleConnectFeishu = async () => {
-    if (!feishuForm.appId.trim() || !feishuForm.appSecret.trim()) {
+  const handleConnectFeishu = async (fromEnv = false) => {
+    if (!fromEnv && (!feishuForm.appId.trim() || !feishuForm.appSecret.trim())) {
       onNotify("请填写 App ID 与 App Secret", "error");
       return;
     }
     setFeishuBusy("connect");
     try {
-      const res = await connectFeishu({
+      const res = await connectFeishu(fromEnv ? { fromEnv: true } : {
         appId: feishuForm.appId.trim(),
         appSecret: feishuForm.appSecret.trim(),
+        verificationToken: feishuForm.verificationToken.trim() || undefined,
         ownerOpenId: feishuForm.ownerOpenId.trim() || undefined,
         domain: feishuForm.domain,
         validateRemote: true,
       });
+      setFeishuForm(feishuFormFromConfig(res.channel.config));
+      setFeishuTouched(false);
+      setManualChannelId(null);
       onChannelUpdated(res.channel);
       void onRefreshAuditLogs();
       onNotify("飞书长连接已启动", "success");
@@ -1049,6 +1138,8 @@ export function SettingsAuditView({
         accessToken: onebotForm.accessToken.trim() || undefined,
         selfId: onebotForm.selfId.trim() || undefined,
       });
+      setOnebotForm(oneBotFormFromConfig(res.channel.config));
+      setOnebotTouched(false);
       onChannelUpdated(res.channel);
       onNotify("QQ OneBot 已连接", "success");
     } catch (err) {
@@ -1089,21 +1180,38 @@ export function SettingsAuditView({
     }
   };
 
-  const handleConnectWeComApp = async () => {
-    if (!wecomAppForm.corpId.trim() || !wecomAppForm.agentId.trim() || !wecomAppForm.corpSecret.trim()) {
+  const handleConnectWeComApp = async (fromEnv = false) => {
+    if (!fromEnv && (!wecomAppForm.corpId.trim() || !wecomAppForm.agentId.trim() || !wecomAppForm.corpSecret.trim())) {
       onNotify("请填写 Corp ID、Agent ID 与 Corp Secret", "error");
+      return;
+    }
+    const token = wecomAppForm.token.trim();
+    const encodingAesKey = wecomAppForm.encodingAesKey.trim();
+    const callbackError = weComCallbackError(token, encodingAesKey);
+    if (!fromEnv && callbackError) {
+      onNotify(callbackError, "error");
       return;
     }
     setWecomAppBusy("connect");
     try {
-      const res = await connectWeComApp({
+      const res = await connectWeComApp(fromEnv ? { fromEnv: true } : {
         corpId: wecomAppForm.corpId.trim(),
         agentId: wecomAppForm.agentId.trim(),
         corpSecret: wecomAppForm.corpSecret.trim(),
+        token: token || undefined,
+        encodingAesKey: encodingAesKey || undefined,
         validateRemote: true,
       });
+      setWecomAppForm(weComAppFormFromConfig(res.channel.config));
+      setWecomAppTouched(false);
+      setManualChannelId(null);
       onChannelUpdated(res.channel);
-      onNotify("企微官方应用已连接", "success");
+      onNotify(
+        weComCallbackConfigured(res.channel.config)
+          ? "企微应用凭据验证通过。请在企微后台验证接收消息的回调地址。"
+          : "企微应用凭据验证通过。未配置回调，暂时无法接收消息。",
+        "success",
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "连接失败", "error");
     } finally {
@@ -1201,7 +1309,7 @@ export function SettingsAuditView({
                   }`}
                 />
                 {activeRealProfile
-                  ? `当前使用 ${activeRealProfile.name} (${activeRealProfile.fastModel})`
+                  ? `已绑定 ${activeRealProfile.name} (${activeRealProfile.fastModel})`
                   : "当前为演示模式"}
               </span>
             </div>
@@ -1215,6 +1323,7 @@ export function SettingsAuditView({
                   <button
                     key={preset.key}
                     type="button"
+                    disabled={quickSubmitting}
                     onClick={() => handleSelectQuickPreset(preset.key)}
                     className={`rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
                       quickPresetKey === preset.key
@@ -1227,6 +1336,7 @@ export function SettingsAuditView({
                 ))}
                 <button
                   type="button"
+                  disabled={quickSubmitting}
                   onClick={() => handleSelectQuickPreset("custom")}
                   className={`rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition-colors ${
                     quickPresetKey === "custom"
@@ -1246,13 +1356,15 @@ export function SettingsAuditView({
                   <input
                     ref={quickApiKeyInputRef}
                     type="password"
+                    aria-label="API Key"
+                    disabled={quickSubmitting}
                     autoComplete="off"
                     value={quickApiKey}
                     onChange={(e) => {
                       setQuickApiKey(e.target.value);
                       setQuickResult(null);
                     }}
-                    placeholder="粘贴你的 sk-... 密钥"
+                    placeholder="填写密钥，本机免密接口可留空"
                     className="workbench-input font-mono text-[13px]"
                   />
                 </div>
@@ -1262,6 +1374,8 @@ export function SettingsAuditView({
                   </label>
                   <input
                     type="text"
+                    aria-label="接口地址"
+                    disabled={quickSubmitting}
                     value={quickBaseUrl}
                     onChange={(e) => {
                       setQuickBaseUrl(e.target.value);
@@ -1276,6 +1390,8 @@ export function SettingsAuditView({
                   </label>
                   <input
                     type="text"
+                    aria-label="模型"
+                    disabled={quickSubmitting}
                     value={quickModel}
                     onChange={(e) => {
                       setQuickModel(e.target.value);
@@ -1303,14 +1419,14 @@ export function SettingsAuditView({
                     </span>
                   ) : (
                     <span className="text-neutral-400">
-                      密钥仅保存在本机 SQLite 并掩码隐藏
+                      验证通过后会切换所有真实通道，包括工作和个人消息。仿真通道保持原配置。仅需配置单个通道时，请使用下方模型列表。
                     </span>
                   )}
                 </div>
 
                 <button
                   type="submit"
-                  disabled={quickSubmitting}
+                  disabled={quickSubmitting || !settings || profilesDirty}
                   className="btn-primary shrink-0"
                 >
                   {quickSubmitting ? (
@@ -1318,7 +1434,7 @@ export function SettingsAuditView({
                   ) : (
                     <Activity className="h-3.5 w-3.5" />
                   )}
-                  <span>{quickSubmitting ? "连接中..." : "测试并启用"}</span>
+                  <span>{quickSubmitting ? "连接中..." : profilesDirty ? "请先保存模型改动" : "验证并切换真实通道"}</span>
                 </button>
               </div>
             </form>
@@ -1586,6 +1702,37 @@ export function SettingsAuditView({
       {/* TAB 2: CHANNELS (Unified macOS List, Real Channels First, Simulator Hidden by Default) */}
       {subTab === "channels" && (
         <div className="space-y-3">
+          {(clientPlatform.os === "windows" ||
+            wecomDiagnostics?.hostPlatform === "win32") && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-black/[0.08] bg-[#fafaf9] px-4 py-3 text-[12px] text-neutral-700">
+              <div className="space-y-0.5">
+                <div className="font-medium text-neutral-900">
+                  Windows 平台推荐接入方式
+                </div>
+                <div className="leading-relaxed text-neutral-600">
+                  推荐直接使用{" "}
+                  <strong>
+                    快捷拟稿（{formatQuickDraftShortcut("windows")}）
+                  </strong>{" "}
+                  粘贴来信并一键复制，或接入 <strong>飞书长连接</strong>、
+                  <strong>企微官方应用</strong>；本机企微支持 Windows UIA 只读同步桥（
+                  <code className="font-mono text-neutral-800">wecom-uia.exe</code>
+                  ），无需 macOS 辅助功能授权。
+                </div>
+              </div>
+              {onOpenQuickDraft && (
+                <button
+                  type="button"
+                  onClick={onOpenQuickDraft}
+                  className="btn-primary shrink-0 py-1.5 text-[12px]"
+                >
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>打开快捷拟稿</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="divide-y divide-black/[0.06] overflow-hidden rounded-xl border border-black/[0.08] bg-white">
             {visibleChannels.map((ch) => {
             const st = CHANNEL_STATUS_META[ch.status];
@@ -1594,6 +1741,8 @@ export function SettingsAuditView({
             const formKind = getRealChannelFormKind(ch);
             const expanded = expandedChannelId === ch.id;
             const isOnline = ch.status === "online" || ch.status === "degraded";
+            const managedByEnv = ch.config.fromEnv === true && (formKind === "feishu" || formKind === "wecom_app");
+            const showManualForm = !managedByEnv || manualChannelId === ch.id;
             const isWechatIsolated =
               ch.platform === "wechat" || ch.config?.isolatedReadonly === true;
             const compatibleProfiles = savedProfiles.filter((p) =>
@@ -1691,11 +1840,21 @@ export function SettingsAuditView({
                 </div>
 
                 {/* Expanded Clean Inline Drawer */}
-                {expanded && formKind === "wecom_local" && (
+                {expanded && formKind === "wecom_local" && (() => {
+                  const isWindowsEnv =
+                    clientPlatform.os === "windows" ||
+                    wecomDiagnostics?.hostPlatform === "win32";
+                  const isMacEnv =
+                    !isWindowsEnv &&
+                    (clientPlatform.os === "macos" ||
+                      wecomDiagnostics?.hostPlatform === "darwin");
+                  return (
                   <div className="mt-4 space-y-3.5 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
                     <div className="flex items-center justify-between">
                       <span className="text-[12.5px] font-medium text-neutral-900">
-                        本机企业微信状态
+                        {isWindowsEnv
+                          ? "本机企业微信状态（Windows UIA 只读桥）"
+                          : "本机企业微信状态"}
                       </span>
                       <button
                         type="button"
@@ -1710,73 +1869,154 @@ export function SettingsAuditView({
                       </button>
                     </div>
 
-                    {wecomDiagnostics && (() => {
-                      const effectiveAxReady =
-                        wecomDiagnostics.axAuthorized ||
-                        (wecomDiagnostics.bridgeOnline && !wecomDiagnostics.bridgeDryRun);
-                      return (
-                      <>
-                        <div className="grid grid-cols-2 gap-2.5 text-[12px] sm:grid-cols-4">
-                          <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                            <div className="text-[11px] text-neutral-400">桥接</div>
-                            <div className="mt-0.5 font-medium text-neutral-900">
-                              {wecomDiagnostics.bridgeOnline
-                                ? wecomDiagnostics.bridgeDryRun
-                                  ? "安全干跑"
-                                  : "实发在线"
-                                : "未连接"}
-                            </div>
+                    {isWindowsEnv ? (
+                      <div className="space-y-2.5 text-[12px] text-neutral-600">
+                        <div className="rounded-lg bg-white px-3.5 py-2.5 leading-relaxed ring-1 ring-black/[0.05]">
+                          <div className="font-medium text-neutral-900">
+                            Windows 端支持 UIA 只读同步 + 快捷拟稿复制
                           </div>
-                          <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                            <div className="text-[11px] text-neutral-400">辅助功能权限</div>
-                            <div
-                              className={`mt-0.5 font-medium ${
-                                effectiveAxReady
-                                  ? "text-emerald-700"
-                                  : "text-amber-700"
-                              }`}
-                            >
-                              {wecomDiagnostics.axAuthorized
-                                ? "已授权"
-                                : effectiveAxReady
-                                  ? "终端桥已授权"
-                                  : "未授权"}
-                            </div>
+                          <div className="mt-1">
+                            • 本机企业微信在 Windows 端通过{" "}
+                            <code className="font-mono text-neutral-800">
+                              wecom-uia.exe
+                            </code>{" "}
+                            提供只读来信监听，不执行桌面自动键鼠发送。
                           </div>
-                          <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                            <div className="text-[11px] text-neutral-400">有效会话</div>
-                            <div className="mt-0.5 font-mono font-medium text-neutral-900">
-                              {wecomDiagnostics.humanChats} 个
-                            </div>
-                          </div>
-                          <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                            <div className="text-[11px] text-neutral-400">已屏蔽 OA/广播</div>
-                            <div className="mt-0.5 font-mono font-medium text-emerald-700">
-                              {wecomDiagnostics.filteredSystemChats} 个
-                            </div>
+                          <div>
+                            • 如需快速回复任意企微/微信来信，可随时按{" "}
+                            <kbd className="rounded border border-black/[0.1] bg-[#fafaf9] px-1 py-0.5 font-mono text-[11px] text-neutral-800">
+                              {formatQuickDraftShortcut("windows")}
+                            </kbd>{" "}
+                            打开「快捷拟稿」；如需自动回复与移动端卡片审批，推荐在上方接入「飞书」或「企微官方应用」。
                           </div>
                         </div>
-
-                        {(!effectiveAxReady || !wecomDiagnostics.bridgeOnline || wecomDiagnostics.bridgeDryRun) && (
-                          <div className="space-y-1.5 text-[12px] text-neutral-600">
-                            <div>
-                              在 Mac 终端运行下方一键脚本，会自动引导勾选「辅助功能」并开启真实收发与秒级未读监听：
+                        {wecomDiagnostics && (
+                          <div className="space-y-2.5">
+                            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                              <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
+                                <div className="text-[11px] text-neutral-400">UIA 桥接状态</div>
+                                <div className="mt-0.5 font-medium text-neutral-900">
+                                  {!wecomDiagnostics.bridgeOnline
+                                    ? "未连接"
+                                    : wecomDiagnostics.bridgeDryRun
+                                      ? "已连接（只读）"
+                                      : "已连接（允许发送）"}
+                                </div>
+                              </div>
+                              <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
+                                <div className="text-[11px] text-neutral-400">本地组件</div>
+                                <div className="mt-0.5 font-medium text-neutral-900">
+                                  {wecomDiagnostics.cliExists ? "已就绪 (wecom-uia.exe)" : "未检测到"}
+                                </div>
+                              </div>
+                              <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
+                                <div className="text-[11px] text-neutral-400">UIA 权限探测</div>
+                                <div className="mt-0.5 font-medium text-neutral-900">
+                                  {!wecomDiagnostics.axProbed
+                                    ? "未探明"
+                                    : wecomDiagnostics.axAuthorized
+                                      ? "已就绪"
+                                      : "权限不匹配 (UIPI)"}
+                                </div>
+                              </div>
                             </div>
-                            <div className="rounded-lg bg-white px-3 py-2 font-mono text-[11.5px] text-neutral-900 ring-1 ring-black/[0.06]">
-                              {wecomDiagnostics.liveSendCommand}
-                            </div>
+                            {wecomDiagnostics.axHealth?.ownerMode === "conflict" && (
+                              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-900">
+                                检测到冲突配置或旧桥状态异常，已暂停本机企微操作。
+                              </div>
+                            )}
+                            {wecomDiagnostics.axProbed && !wecomDiagnostics.axAuthorized && (
+                              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-900">
+                                企业微信可能正以管理员权限运行（UIPI 隔离），请以相同权限级别启动 EchoRelay 后刷新。
+                              </div>
+                            )}
+                            {wecomDiagnostics.statusSummary && (
+                              <div className="text-[11.5px] text-neutral-500">
+                                {wecomDiagnostics.statusSummary}
+                              </div>
+                            )}
                           </div>
                         )}
-                      </>
-                      );
-                    })()}
+                      </div>
+                    ) : (
+                      wecomDiagnostics && (() => {
+                        const diag = axDiagnosticLabels(wecomDiagnostics);
+                        const health = wecomDiagnostics.axHealth;
+                        return (
+                          <>
+                            <div className="grid grid-cols-2 gap-2.5 text-[12px] sm:grid-cols-4">
+                              {[
+                                ["桥接", diag.connection],
+                                ["辅助功能探测", diag.permission],
+                                ["会话观察", diag.observation],
+                                ["本机发送条件", diag.mode],
+                              ].map(([label, value]) => (
+                                <div key={label} className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
+                                  <div className="text-[11px] text-neutral-400">{label}</div>
+                                  <div className="mt-0.5 font-medium text-neutral-900">{value}</div>
+                                </div>
+                              ))}
+                            </div>
+                            <div className="space-y-1 text-[12px] text-neutral-600">
+                              {health && (
+                                <div>
+                                  待查会话 {health.pendingReads} 个 · 等待服务端确认的来信 {health.pendingAck} 条
+                                </div>
+                              )}
+                              <div>
+                                历史归档含 {wecomDiagnostics.humanChats} 个会话，已排除 {wecomDiagnostics.filteredSystemChats} 个 OA 或广播。
+                                新会话默认只生成草稿。要自动回复，请核对联系人，加入白名单并重新开启托管。
+                              </div>
+                              {health?.ownerMode === "conflict" ? (
+                                <div className="text-amber-800" role="alert">
+                                  检测到独立的企微工具或接入文件变更。为避免两个程序同时切换会话，已暂停本机读写。
+                                  请先停止旧工具并核对统一接入状态，再重启本机桥。历史记录仍可查阅。
+                                </div>
+                              ) : !wecomDiagnostics.axAuthorized && (
+                                <div className="text-amber-700">
+                                  {wecomDiagnostics.axProbed
+                                    ? "请检查系统设置中对应进程的辅助功能权限。"
+                                    : clientPlatform.isDesktop
+                                      ? "未取得本机权限探测结果，连接状态无法证明辅助功能已授权。"
+                                      : "当前为浏览器端访问；如需使用 macOS 本机企微桥接，请在本机启动桌面端或桥接服务并确认辅助功能授权。"}
+                                </div>
+                              )}
+                            </div>
+                          </>
+                        );
+                      })()
+                    )}
 
                     <div className="flex flex-wrap items-center gap-2 pt-1">
+                      {isWindowsEnv && onOpenQuickDraft && (
+                        <button
+                          type="button"
+                          onClick={onOpenQuickDraft}
+                          className="btn-primary py-1.5 text-[12px]"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>打开快捷拟稿 ({formatQuickDraftShortcut("windows")})</span>
+                        </button>
+                      )}
+
+                      {isMacEnv &&
+                        clientPlatform.isDesktop &&
+                        wecomDiagnostics &&
+                        !wecomDiagnostics.axAuthorized && (
+                          <button
+                            type="button"
+                            onClick={() => void openMacAccessibilitySettings()}
+                            className="btn-secondary py-1.5 text-[12px]"
+                          >
+                            <span>打开 macOS 辅助功能设置</span>
+                          </button>
+                        )}
+
                       <button
                         type="button"
                         disabled={importingWeComHistory}
                         onClick={() => void handleImportWeComHistory()}
-                        className="btn-primary py-1.5 text-[12px]"
+                        className={`${isWindowsEnv ? "btn-secondary" : "btn-primary"} py-1.5 text-[12px]`}
                       >
                         {importingWeComHistory ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1786,7 +2026,8 @@ export function SettingsAuditView({
                         <span>导入本机企微历史记忆</span>
                       </button>
 
-                      {wecomDiagnostics?.autoPrefix &&
+                      {!isWindowsEnv &&
+                        wecomDiagnostics?.autoPrefix &&
                         wecomDiagnostics.autoPrefix !== replyDisclosureTag.trim() && (
                           <button
                             type="button"
@@ -1815,13 +2056,61 @@ export function SettingsAuditView({
                         已导入 {lastWeComImport.importedContacts} 位联系人、
                         {lastWeComImport.importedMessages} 条消息（跳过{" "}
                         {lastWeComImport.skippedDuplicates} 条重复）
+                        {!!lastWeComImport.skippedIdentityConflicts &&
+                          ` · 另有 ${lastWeComImport.skippedIdentityConflicts} 条身份冲突记录未导入`}
                       </div>
                     )}
                   </div>
+                  );
+                })()}
+
+                {expanded && managedByEnv && (
+                  <fieldset
+                    disabled={Boolean(formKind === "feishu" ? feishuBusy : wecomAppBusy)}
+                    className="mt-4 space-y-3 rounded-xl bg-[#fafaf9] p-4 text-[12px] leading-relaxed text-neutral-600 ring-1 ring-black/[0.06]"
+                  >
+                    <p>凭据来自服务端环境变量。断开后会暂停自动连接，点击下方按钮可重新读取，无需填写密钥。</p>
+                    {formKind === "wecom_app" && (
+                      <p>
+                        {weComCallbackConfigured(ch.config)
+                          ? "已配置接收消息的凭据。请在企微后台验证回调地址。"
+                          : "暂时无法收信。请在服务端配置 WECOM_CALLBACK_TOKEN 和 WECOM_ENCODING_AES_KEY，再重启服务。"}
+                        公网只代理 <code className="break-all">/api/v1/adapters/wecom/events</code>。
+                      </p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        className="btn-primary py-1.5 text-[12px]"
+                        onClick={() => void (formKind === "feishu" ? handleConnectFeishu(true) : handleConnectWeComApp(true))}
+                      >
+                        <Plug className="h-3.5 w-3.5" />使用环境变量重连
+                      </button>
+                      {isOnline && (
+                        <button
+                          type="button"
+                          className="btn-secondary py-1.5 text-[12px] text-rose-600"
+                          onClick={() => void (formKind === "feishu" ? handleDisconnectFeishu() : handleDisconnectWeComApp())}
+                        >
+                          <Unplug className="h-3.5 w-3.5" />断开
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost py-1.5 text-[12px]"
+                        onClick={() => setManualChannelId(showManualForm ? null : ch.id)}
+                      >
+                        {showManualForm ? "收起手动配置" : "改为手动配置"}
+                      </button>
+                    </div>
+                    {showManualForm && (
+                      <p>手动连接后，凭据会保存在本机数据库。服务重启时，已设置的环境变量仍优先。</p>
+                    )}
+                  </fieldset>
                 )}
 
-                {expanded && formKind === "feishu" && (
-                  <div className="mt-4 space-y-3.5 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
+                {expanded && showManualForm && formKind === "feishu" && (
+                  <fieldset disabled={feishuBusy !== null} className="mt-4 space-y-3.5 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
                     <div className="space-y-1 rounded-lg bg-white px-3.5 py-2.5 text-[12px] leading-relaxed text-neutral-600 ring-1 ring-black/[0.05]">
                       <div className="font-medium text-neutral-900">
                         免公网 3 步接入飞书长连接
@@ -1843,10 +2132,14 @@ export function SettingsAuditView({
                         </label>
                         <input
                           type="text"
+                          aria-label="App ID"
                           value={feishuForm.appId}
                           onChange={(e) => {
+                            const appId = e.currentTarget.value;
                             setFeishuTouched(true);
-                            setFeishuForm((p) => ({ ...p, appId: e.target.value }));
+                            setFeishuForm((p) => ({
+                              ...p, appId, appSecret: clearMask(p.appSecret), verificationToken: clearMask(p.verificationToken),
+                            }));
                           }}
                           placeholder="cli_xxxxxxxx"
                           className="workbench-input font-mono text-[12.5px]"
@@ -1858,6 +2151,8 @@ export function SettingsAuditView({
                         </label>
                         <input
                           type="password"
+                          aria-label="App Secret"
+                          autoComplete="new-password"
                           value={feishuForm.appSecret}
                           onChange={(e) => {
                             setFeishuTouched(true);
@@ -1873,6 +2168,7 @@ export function SettingsAuditView({
                         </label>
                         <input
                           type="text"
+                          aria-label="机主 Open ID"
                           value={feishuForm.ownerOpenId}
                           onChange={(e) => {
                             setFeishuTouched(true);
@@ -1887,12 +2183,15 @@ export function SettingsAuditView({
                           区域
                         </label>
                         <select
+                          aria-label="飞书区域"
                           value={feishuForm.domain}
                           onChange={(e) => {
                             setFeishuTouched(true);
                             setFeishuForm((p) => ({
                               ...p,
                               domain: e.target.value as "feishu" | "lark",
+                              appSecret: clearMask(p.appSecret),
+                              verificationToken: clearMask(p.verificationToken),
                             }));
                           }}
                           className="workbench-input text-[12.5px]"
@@ -1902,6 +2201,7 @@ export function SettingsAuditView({
                         </select>
                       </div>
                     </div>
+                    <p className="text-[12px] text-neutral-600">保留掩码即可沿用已保存的应用密钥。</p>
                     <div className="flex gap-2">
                       <button
                         type="button"
@@ -1912,7 +2212,7 @@ export function SettingsAuditView({
                         <Plug className="h-3.5 w-3.5" />
                         <span>验证并连接</span>
                       </button>
-                      {isOnline && (
+                      {isOnline && !managedByEnv && (
                         <button
                           type="button"
                           disabled={feishuBusy !== null}
@@ -1924,11 +2224,11 @@ export function SettingsAuditView({
                         </button>
                       )}
                     </div>
-                  </div>
+                  </fieldset>
                 )}
 
                 {expanded && formKind === "onebot" && (
-                  <div className="mt-4 space-y-3 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
+                  <fieldset disabled={onebotBusy !== null} className="mt-4 space-y-3 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div className="sm:col-span-2">
                         <label className="mb-1 block text-[12px] text-neutral-500">
@@ -1936,10 +2236,12 @@ export function SettingsAuditView({
                         </label>
                         <input
                           type="text"
+                          aria-label="正向 WS 地址"
                           value={onebotForm.wsUrl}
                           onChange={(e) => {
+                            const wsUrl = e.currentTarget.value;
                             setOnebotTouched(true);
-                            setOnebotForm((p) => ({ ...p, wsUrl: e.target.value }));
+                            setOnebotForm((p) => changeOneBotUrl(p, wsUrl));
                           }}
                           className="workbench-input font-mono text-[12.5px]"
                         />
@@ -1950,6 +2252,8 @@ export function SettingsAuditView({
                         </label>
                         <input
                           type="password"
+                          aria-label="OneBot Token"
+                          autoComplete="new-password"
                           value={onebotForm.accessToken}
                           onChange={(e) => {
                             setOnebotTouched(true);
@@ -1959,8 +2263,9 @@ export function SettingsAuditView({
                         />
                       </div>
                     </div>
-                    <div className="text-[11.5px] text-neutral-400">
-                      反向 WS 端点：<code className="font-mono">{getOneBotWsExampleUrl(ch.id)}</code>
+                    <div className="space-y-1 text-[12px] leading-relaxed text-neutral-600">
+                      <p>使用正向 WS 时，保留掩码即可沿用已保存的 Token。更改地址后请重新填写。</p>
+                      <p>使用反向 WS 时，在客户端配置 <code className="break-all font-mono">{getOneBotWsExampleUrl(ch.id)}</code> 和服务端设置的 ECHORELAY_ONEBOT_TOKEN，无需点击下方连接按钮。</p>
                     </div>
                     <div className="flex gap-2">
                       <button
@@ -1984,20 +2289,22 @@ export function SettingsAuditView({
                         </button>
                       )}
                     </div>
-                  </div>
+                  </fieldset>
                 )}
 
-                {expanded && formKind === "wecom_app" && (
-                  <div className="mt-4 space-y-3 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
+                {expanded && showManualForm && formKind === "wecom_app" && (
+                  <fieldset disabled={wecomAppBusy !== null} className="mt-4 space-y-3 rounded-xl bg-[#fafaf9] p-4 ring-1 ring-black/[0.06]">
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div>
                         <label className="mb-1 block text-[12px] text-neutral-500">Corp ID</label>
                         <input
                           type="text"
+                          aria-label="Corp ID"
                           value={wecomAppForm.corpId}
                           onChange={(e) => {
                             setWecomAppTouched(true);
-                            setWecomAppForm((p) => ({ ...p, corpId: e.target.value }));
+                            const corpId = e.currentTarget.value;
+                            setWecomAppForm((p) => changeWeComIdentity(p, { corpId }));
                           }}
                           className="workbench-input font-mono text-[12.5px]"
                         />
@@ -2006,10 +2313,12 @@ export function SettingsAuditView({
                         <label className="mb-1 block text-[12px] text-neutral-500">Agent ID</label>
                         <input
                           type="text"
+                          aria-label="Agent ID"
                           value={wecomAppForm.agentId}
                           onChange={(e) => {
                             setWecomAppTouched(true);
-                            setWecomAppForm((p) => ({ ...p, agentId: e.target.value }));
+                            const agentId = e.currentTarget.value;
+                            setWecomAppForm((p) => changeWeComIdentity(p, { agentId }));
                           }}
                           className="workbench-input font-mono text-[12.5px]"
                         />
@@ -2018,6 +2327,8 @@ export function SettingsAuditView({
                         <label className="mb-1 block text-[12px] text-neutral-500">Corp Secret</label>
                         <input
                           type="password"
+                          aria-label="Corp Secret"
+                          autoComplete="new-password"
                           value={wecomAppForm.corpSecret}
                           onChange={(e) => {
                             setWecomAppTouched(true);
@@ -2027,6 +2338,30 @@ export function SettingsAuditView({
                         />
                       </div>
                     </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      {(["token", "encodingAesKey"] as const).map((key) => (
+                        <label key={key} className="block text-[12px] text-neutral-600">
+                          {key === "token" ? "回调 Token" : "EncodingAESKey"}（选填）
+                          <input
+                            type="password"
+                            autoComplete="new-password"
+                            value={wecomAppForm[key]}
+                            onChange={(event) => {
+                              const value = event.currentTarget.value;
+                              setWecomAppTouched(true);
+                              setWecomAppForm((prev) => ({ ...prev, [key]: value }));
+                            }}
+                            placeholder={key === "token" ? "企微后台的 Token" : "43 位 Base64 字符"}
+                            className="workbench-input mt-1 font-mono text-[12.5px]"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-[12px] leading-relaxed text-neutral-600">
+                      接收消息需同时填写 Token 和 EncodingAESKey，并在企微后台验证回调地址。公网只代理
+                      {" "}<code className="break-all font-mono">/api/v1/adapters/wecom/events</code>。
+                      保留掩码即可沿用已保存的值。两项都留空时会关闭回调，无法接收消息。
+                    </p>
                     <div className="flex gap-2">
                       <button
                         type="button"
@@ -2037,7 +2372,7 @@ export function SettingsAuditView({
                         <Plug className="h-3.5 w-3.5" />
                         <span>验证并连接</span>
                       </button>
-                      {isOnline && (
+                      {isOnline && !managedByEnv && (
                         <button
                           type="button"
                           disabled={wecomAppBusy !== null}
@@ -2049,7 +2384,7 @@ export function SettingsAuditView({
                         </button>
                       )}
                     </div>
-                  </div>
+                  </fieldset>
                 )}
               </div>
             );

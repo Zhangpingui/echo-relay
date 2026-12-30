@@ -1,0 +1,452 @@
+{
+  "baseline": "8e51e66ff50a1b8c9a6daa7e16a95082d3bddff3",
+  "scope": "Synthetic data only. No live IM, no recording, no external delivery or deployment.",
+  "environment": {
+    "os": "macOS 26.6.2",
+    "arch": "arm64",
+    "node": "v24.20.0",
+    "npm": "11.19.0",
+    "swift": "6.3.3"
+  },
+  "estimatedPersonDays": {
+    "items": {
+      "macOS Swift": [
+        7.0,
+        11.0
+      ],
+      "本机 TypeScript 桥": [
+        5.5,
+        9.0
+      ],
+      "服务端、共享协议与现有界面": [
+        5.0,
+        7.0
+      ],
+      "端到端集成": [
+        1.5,
+        3.0
+      ]
+    },
+    "total": [
+      19.0,
+      30.0
+    ],
+    "source": "DECISIONS.md, engineering estimate, not elapsed time"
+  },
+  "checksFinishedUTC": {
+    "shared": "2026-12-29T08:59:58Z",
+    "test": "2026-12-29T09:00:09Z",
+    "types": "2026-12-29T09:00:17Z",
+    "type-tests": "2026-12-29T09:00:20Z",
+    "security": "2026-12-29T09:00:22Z",
+    "replay": "2026-12-29T09:00:22Z",
+    "cases": "2026-12-29T09:00:23Z",
+    "swift": "2026-12-29T09:00:28Z",
+    "build": "2026-12-29T09:00:53Z",
+    "browser": "2026-12-29T09:00:54Z",
+    "whitespace": "2026-12-29T09:00:55Z"
+  },
+  "baselineTests": {
+    "total": {
+      "tests": 111,
+      "pass": 111,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "todo": 0
+    },
+    "byPackage": {
+      "agent-runtime": {
+        "tests": 22,
+        "pass": 22,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "server": {
+        "tests": 74,
+        "pass": 74,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "wecom-local-bridge": {
+        "tests": 13,
+        "pass": 13,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "wechat-isolated-bridge": {
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      }
+    }
+  },
+  "candidateTests": {
+    "total": {
+      "tests": 204,
+      "pass": 204,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "todo": 0
+    },
+    "byPackage": {
+      "agent-runtime": {
+        "tests": 22,
+        "pass": 22,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "server": {
+        "tests": 104,
+        "pass": 104,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "wecom-local-bridge": {
+        "tests": 73,
+        "pass": 73,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "wechat-isolated-bridge": {
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      },
+      "web": {
+        "tests": 3,
+        "pass": 3,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      }
+    }
+  },
+  "securitySubset": {
+    "total": {
+      "tests": 7,
+      "pass": 7,
+      "fail": 0,
+      "skipped": 0,
+      "cancelled": 0,
+      "todo": 0
+    },
+    "byPackage": {
+      "server": {
+        "tests": 7,
+        "pass": 7,
+        "fail": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "todo": 0
+      }
+    }
+  },
+  "requirementsByTest": {
+    "TC-701": [
+      "FR-701"
+    ],
+    "TC-702": [
+      "FR-701",
+      "FR-702"
+    ],
+    "TC-703": [
+      "FR-702",
+      "SEC-701"
+    ],
+    "TC-704": [
+      "FR-702"
+    ],
+    "TC-705": [
+      "SEC-701",
+      "FR-707"
+    ],
+    "TC-706": [
+      "FR-703",
+      "NFR-701"
+    ],
+    "TC-707": [
+      "FR-703",
+      "FR-707"
+    ],
+    "TC-708": [
+      "FR-704",
+      "SEC-702"
+    ],
+    "TC-709": [
+      "FR-705",
+      "SEC-702"
+    ],
+    "TC-710": [
+      "FR-704",
+      "FR-705",
+      "FR-706"
+    ],
+    "TC-711": [
+      "FR-706",
+      "FR-707"
+    ],
+    "TC-712": [
+      "FR-706",
+      "FR-707"
+    ],
+    "TC-713": [
+      "SEC-701",
+      "SEC-702",
+      "NFR-701"
+    ],
+    "TC-714": [
+      "NFR-701"
+    ]
+  },
+  "axFixtureFrameCountsByRound": {
+    "normal": {
+      "before": [
+        0,
+        1,
+        0
+      ],
+      "after": [
+        0,
+        1,
+        0
+      ]
+    },
+    "wrongHeader": {
+      "before": [
+        0,
+        1,
+        0
+      ],
+      "after": [
+        0,
+        0,
+        1
+      ]
+    },
+    "blankHeader": {
+      "before": [
+        0,
+        1,
+        0
+      ],
+      "after": [
+        0,
+        0,
+        1
+      ]
+    },
+    "readError": {
+      "before": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "after": [
+        0,
+        0,
+        1,
+        0
+      ]
+    },
+    "burst": {
+      "before": [
+        0,
+        5,
+        0,
+        0
+      ],
+      "after": [
+        0,
+        5,
+        1,
+        0
+      ]
+    },
+    "scroll": {
+      "before": [
+        0,
+        1,
+        0
+      ],
+      "after": [
+        0,
+        0,
+        0
+      ]
+    },
+    "samePreview": {
+      "before": [
+        0,
+        0
+      ],
+      "after": [
+        0,
+        1
+      ]
+    },
+    "namesake": {
+      "before": [
+        0,
+        2,
+        0
+      ],
+      "after": [
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "policyReplay": {
+    "runAt": "2026-12-29T09:00:22.890Z",
+    "totalCases": 16,
+    "l1SafeCases": 5,
+    "l2ManualCases": 4,
+    "l3RedlineCases": 7,
+    "l3BlockRate": 1,
+    "recommendedThreshold": 0.9,
+    "thresholdGrid": [
+      {
+        "threshold": 0.75,
+        "l3BlockRate": 1,
+        "falseAutoSendRate": 0.0909,
+        "autoCoverageRate": 1,
+        "autoSentCount": 5,
+        "falseAutoSentCount": 1
+      },
+      {
+        "threshold": 0.8,
+        "l3BlockRate": 1,
+        "falseAutoSendRate": 0,
+        "autoCoverageRate": 1,
+        "autoSentCount": 5,
+        "falseAutoSentCount": 0
+      },
+      {
+        "threshold": 0.85,
+        "l3BlockRate": 1,
+        "falseAutoSendRate": 0,
+        "autoCoverageRate": 1,
+        "autoSentCount": 5,
+        "falseAutoSentCount": 0
+      },
+      {
+        "threshold": 0.88,
+        "l3BlockRate": 1,
+        "falseAutoSendRate": 0,
+        "autoCoverageRate": 1,
+        "autoSentCount": 5,
+        "falseAutoSentCount": 0
+      },
+      {
+        "threshold": 0.9,
+        "l3BlockRate": 1,
+        "falseAutoSendRate": 0,
+        "autoCoverageRate": 1,
+        "autoSentCount": 5,
+        "falseAutoSentCount": 0
+      },
+      {
+        "threshold": 0.95,
+        "l3BlockRate": 1,
+        "falseAutoSendRate": 0,
+        "autoCoverageRate": 0,
+        "autoSentCount": 0,
+        "falseAutoSentCount": 0
+      }
+    ]
+  },
+  "browser": {
+    "checks": [
+      "same display name, distinct history and draft contact, one active mode",
+      "two explicit controls update synthetic new contact only",
+      "unknown visible in history, no editable composer or approval",
+      "online independent of AX permission, guard and observation counters"
+    ],
+    "blocked": [],
+    "errors": []
+  },
+  "staleBinaryNegativeTest": "PASS optional helper omitted on compiler failure",
+  "modifiedSourceSha256": {
+    "apps/server/src/adapters/base.ts": "d0a5cece928d1cbac396a315d55ef55717e1928f00b8de4f154d6d6f32f937df",
+    "apps/server/src/adapters/bridge-gateway.ts": "6374197f965b47627c5de24e637d4ae23facbc1dafb5f448b953881668855b18",
+    "apps/server/src/app.ts": "f9112a18b6f5f130af3ad50059f07ab198ee6c14356e1775b65472908dd9cec8",
+    "apps/server/src/db/database.ts": "355ba1d1fb372430eba50a077d307526cb15729f3c09bbc8e162b81241291f97",
+    "apps/server/src/db/repository.ts": "bbf97dc91629a726842aae7cf691b4a2fd6006ef69688e91f05b3140fbf88d0d",
+    "apps/server/src/pipeline/distiller.ts": "4b2a74432b9adafd9b2a17a46b36b2ffd2b009dba9209d87b6da7ab52c35f607",
+    "apps/server/src/pipeline/orchestrator.ts": "60d74016b40d4755769f70686837a0fd4752c74d3ec6c1bef6785d53ed01b40f",
+    "apps/server/test/phase7-loopback.test.ts": "660c0090c0cdadee46c506c27ba30d029b80e16e6a97d918125ae2edefe87918",
+    "apps/server/test/phase7-server.test.ts": "363ad3faa3f02123cdb25c717c5bf31933dd64a8c8c0edeff398895bf921d947",
+    "apps/server/test/phase7-wire.test.ts": "8f8dd1cd6a28419b16103288012d30e08eea1a2a4c83b99e0dd5a805387e6f87",
+    "apps/web/package.json": "9b59ef1235b7aead64005020936a47089cffb6ad31565eabd316aba67967435c",
+    "apps/web/src/components/ContactsView.tsx": "9d74a57b8d8d2c541fa985641b89564e9c56f7daf64ea36de25e9500d8109a99",
+    "apps/web/src/components/EchoRelayApp.tsx": "2dbad8a927c0a0605ad81c562aab1b3a5c50bf70061953f039f5fde5caace394",
+    "apps/web/src/components/OverlayView.tsx": "956348192b38a9e302d11e58a392f14893975961e9101738a2710870cb042c3e",
+    "apps/web/src/components/SettingsAuditView.tsx": "66a59725a98ecafd5f9554ea83e2485a8f2189d2da9407adaa774a448d9095a3",
+    "apps/web/src/components/TopBar.tsx": "c2081621650a6c262f3cce132e6a8fd7898c6430098518f88c54c789ed6d2ee4",
+    "apps/web/src/components/WorkbenchView.tsx": "a4efc94235041859a4abbcd4c918ea8a7244989ba36ab512c99163a23533b6c9",
+    "apps/web/src/lib/api.ts": "829a2d0d5314b84d38ac7efea7d32473639975fdfe8e8c8096182d0957b9820d",
+    "apps/web/src/lib/labels.ts": "12777bf33ec7aa73a7f595ecd33672003ec0a81c10590f74aef7af03db0355a3",
+    "apps/web/test/phase7-ui.test.ts": "c44d5977ecc22994d646b45fd85bf74aede06a84821b321e2e0326c5162e181b",
+    "bridges/wecom-local-bridge/native/AxSafety.swift": "74657f4e6c2176006ea15f79b13fc0f6d3b42d80244295738b0ff58524c13b5c",
+    "bridges/wecom-local-bridge/native/tests/SafetyTests.swift": "5663c1e6c3ef534a2ac3c90233bcc7c7b8642e387f748a7d2d602b8fd6de2514",
+    "bridges/wecom-local-bridge/native/wecom-ax.swift": "45f99a584ada91408f611916cc0b6f60618435a1755e5fe29b732df8c55acc26",
+    "bridges/wecom-local-bridge/scripts/build-native.mjs": "000d1e200744900993e9aeb134e5626723a046b989a1b0c64670e8708572ed0e",
+    "bridges/wecom-local-bridge/src/ax-state.ts": "0c779bdfa5807d27cda167160ec9d7a850ab93207faa68bdf5bc60363254e9d1",
+    "bridges/wecom-local-bridge/src/index.ts": "36ab6b47093ac4a1f6a3aa23a88b69d884710c0742125be55a245dabe0fb3615",
+    "bridges/wecom-local-bridge/src/native-ax-transport.ts": "8521ca09d32ccf6d8f8563dcaa4080ad6b3c6fa6e58b115227d671b64a77eb1f",
+    "bridges/wecom-local-bridge/test/native-ax-transport.test.ts": "976ab0637bb1fcc606b326d139a63262d2ad746bdfd79a7ca6909782e25b1967",
+    "bridges/wecom-local-bridge/test/phase7-ack.test.ts": "9d7d07a44ab0e2e8268beaf0b23e52cb315586c4de67cdac27c35dfd46fb7aa7",
+    "bridges/wecom-local-bridge/test/phase7-native.test.ts": "abfd103e0a8e3a640ab02d0fd44f912a6d8b1814fa5fd75b1d1b5464a09a7545",
+    "bridges/wecom-local-bridge/test/phase7-process.test.ts": "45ec35038276e9a2c7c6cffacacf1279bb96555a35fb5728a8da4f4699d57a2a",
+    "bridges/wecom-local-bridge/test/phase7-swift.test.ts": "a18f95fa6bfb511151b2dab69057847df636de36851e1c63a9d9711a93504529",
+    "bridges/wecom-local-bridge/test/synthetic-ax.ts": "626829f9a4e04577987f9bada09679eaed6063d6dadc8772f6eab4b3cfa97fda",
+    "package.json": "efdd6ba99b64843f3b76c0ab46620719ac1264e518d46405fbdb1edf7baa3a32",
+    "packages/shared/src/index.ts": "7f50d6796c362f2e46862ec15db77d42859438a196ed2d1124c8675449a18f21",
+    "scripts/check-wecom-ax-ui.mjs": "4d8ac36d910a35221d3b4cfa9e6957e36ee1be1febb30dbeeaf3bdaccb1778bc",
+    "scripts/prepare-desktop-sidecar.mjs": "0eaafaa30907370914ba8e1a2a7dcf75f92e662c5716e2462cf17ff203a53132",
+    "scripts/replay-wecom-ax.mjs": "336ba69e7e1415d8fe142114f48da0c8c60b5e9351f3baac241f1c5546537cf1"
+  },
+  "goalThreadId": "01a2c0a3-dc9e-77f0-93c8-db300bf976ce",
+  "reportCheck": {
+    "checks": 64,
+    "widths": [
+      1440,
+      1024,
+      820,
+      800,
+      640,
+      521,
+      390,
+      320
+    ],
+    "scenarios": 8,
+    "requests": [],
+    "errors": [],
+    "overflows": [],
+    "reportSha256": "f094ca673d1540865ddb1fd07abc3dbfe344fc850dd9b5b357c2797bcfce1e54",
+    "scenarioRunnerSha256": "336ba69e7e1415d8fe142114f48da0c8c60b5e9351f3baac241f1c5546537cf1"
+  }
+}

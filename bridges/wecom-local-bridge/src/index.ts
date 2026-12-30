@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,17 +9,34 @@ import { promisify } from "node:util";
 import WebSocket from "ws";
 import {
   ServerOutboundFrameSchema,
+  axRequestMaterial,
   isLikelyWeComGroupName,
   isWeComSystemOrOaChat,
+  type AxHealth,
+  type BridgeContactsSnapshotFrame,
   type BridgeDeliveryReceiptFrame,
   type BridgeHeartbeatFrame,
   type BridgeHelloFrame,
+  type BridgeLiveWeComContact,
   type BridgeMessageReceivedFrame,
   type MsgType,
   type ServerMessageSendFrame,
   type ServerOutboundFrame,
 } from "@echo-relay/shared";
-import { NativeAxWeComTransport } from "./native-ax-transport.js";
+import { openAxRuntime } from "./ax-runtime.js";
+import {
+  getDesktopWeComDriver,
+  resolveBridgeDryRun,
+  sameFileUrl,
+} from "./native-driver.js";
+
+export {
+  getDesktopWeComDriver,
+  resolveBridgeDryRun,
+  resolveDefaultWeComNativeBinPath,
+  sameFileUrl,
+  type DesktopWeComDriver,
+} from "./native-driver.js";
 
 export {
   NativeAxWeComTransport,
@@ -42,7 +59,15 @@ export interface WeComCandidate {
   disambiguationHint: string;
 }
 
+export interface WeComSendGuard {
+  triggerExternalMsgId: string;
+  idempotencyKey: string;
+  deadlineMs: number;
+  isCurrent: () => boolean;
+}
+
 export interface WeComSendResult {
+  deliveryState?: BridgeDeliveryReceiptFrame["delivery_state"];
   ok: boolean;
   externalSentId: string | null;
   errorCode: string | null;
@@ -50,12 +75,23 @@ export interface WeComSendResult {
 }
 
 export interface WeComTransport {
+  readonly axGuard?: boolean;
+  getAxHealth?(): AxHealth;
+  pendingInbound?(): BridgeMessageReceivedFrame[];
+  confirmInbound?(eventId: string): void;
+  listLiveBindings?(refresh?: boolean): Promise<{
+    ok: boolean;
+    contacts: BridgeLiveWeComContact[];
+    conflictCount: number;
+    errorCode?: string | null;
+  }>;
   readonly isDryRun?: boolean;
   findMatchingContacts(displayName: string, disambiguationHint: string): Promise<WeComCandidate[]>;
   sendText(
     target: { externalId: string; displayName: string; disambiguationHint: string },
     text: string,
     mode?: WeComSendMode,
+    guard?: WeComSendGuard,
   ): Promise<WeComSendResult>;
   pollNewMessages?(sinceIso?: string): Promise<BridgeMessageReceivedFrame[]>;
 }
@@ -639,6 +675,7 @@ export interface WeComBridgeOptions {
   bridgeName?: string;
   heartbeatIntervalMs?: number;
   pollIntervalMs?: number;
+  ackTimeoutMs?: number;
   autoReconnectOnDrop?: boolean;
   transport?: WeComTransport;
 }
@@ -655,6 +692,7 @@ export class WeComLocalBridge {
   private readonly transport: WeComTransport;
 
   private ws: WebSocket | null = null;
+  private lastHealth: string | undefined;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private pollInFlight = false;
@@ -662,20 +700,21 @@ export class WeComLocalBridge {
   private reconnectStopped = false;
   private reconnectInProgress = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private ackWaiters = new Map<string, () => void>();
+  private guardedSocket: WebSocket | null = null;
+  private readonly ackTimeoutMs: number;
+  private readonly ackWaiters = new Map<string, { socket: WebSocket; finish: (ok: boolean) => void }>();
 
   constructor(options: WeComBridgeOptions = {}) {
     this.serverUrl =
       options.serverUrl ??
-      process.env.ECHORELAY_SERVER_URL ??
-      "ws://127.0.0.1:4100/ws/bridge/wecom-local";
+      (process.env.ECHORELAY_SERVER_URL?.trim() ||
+       `ws://127.0.0.1:${process.env.PORT || "4100"}/ws/bridge/wecom-local`);
     this.bridgeToken =
-      options.bridgeToken ??
-      process.env.ECHORELAY_BRIDGE_TOKEN ??
-      process.env.BRIDGE_TOKEN ??
-      "dev-bridge-token";
+      options.bridgeToken?.trim() || process.env.ECHORELAY_BRIDGE_TOKEN?.trim()
+      || process.env.BRIDGE_TOKEN?.trim() || "";
     this.bridgeName = options.bridgeName ?? "wecom-local-ax-bridge";
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 20_000;
+    this.ackTimeoutMs = options.ackTimeoutMs ?? 5000;
     this.pollIntervalMs = options.pollIntervalMs ?? 3_000;
     this.autoReconnectOnDrop = options.autoReconnectOnDrop ?? false;
     this.transport = options.transport ?? new DryRunWeComTransport();
@@ -686,6 +725,10 @@ export class WeComLocalBridge {
    * plus ambiguous-target protection (P0-1, FR-11.2, FR-11.3, TC-107).
    */
   async handleSendCommand(frame: ServerMessageSendFrame): Promise<BridgeDeliveryReceiptFrame> {
+    // AX checks the entire immutable intent and reserves the trigger in SQLite
+    // under the same lock used to read the UI. A key-only cache is unsafe here.
+    if (this.transport.axGuard) return this.executeGuardedCommand(frame);
+
     // 1. Persisted idempotency cache hit
     const cached = this.idempotencyStore.get(frame.idempotency_key);
     if (cached) {
@@ -715,6 +758,86 @@ export class WeComLocalBridge {
         this.inflightCommands.delete(frame.idempotency_key);
       }
     }
+  }
+
+  private async executeGuardedCommand(
+    frame: ServerMessageSendFrame,
+  ): Promise<BridgeDeliveryReceiptFrame> {
+    const ws = this.ws;
+    const current = () =>
+      !!ws && this.ws === ws && this.guardedSocket === ws && ws.readyState === WebSocket.OPEN;
+    const base = {
+      type: "delivery.receipt" as const,
+      command_id: frame.command_id,
+      idempotency_key: frame.idempotency_key,
+      request_digest: frame.request_digest,
+    };
+    const failure = {
+      ...base,
+      ok: false,
+      external_sent_id: null,
+      delivery_state: "not_attempted" as const,
+      error_code: "AX_GUARD_REQUIRED",
+      error_message: "企微连接或发送凭据失效，未执行发送。",
+    };
+    if (
+      !current() ||
+      !frame.trigger_external_msg_id ||
+      !frame.target.external_id.startsWith("ax2_") ||
+      !frame.deadline_ms ||
+      Date.now() >= frame.deadline_ms ||
+      createHash("sha256").update(axRequestMaterial(frame)).digest("hex") !== frame.request_digest
+    ) {
+      return failure;
+    }
+    try {
+      const result = await this.transport.sendText(
+        {
+          externalId: frame.target.external_id,
+          displayName: frame.target.display_name,
+          disambiguationHint: frame.target.disambiguation_hint,
+        },
+        frame.text,
+        frame.mode,
+        {
+          triggerExternalMsgId: frame.trigger_external_msg_id,
+          idempotencyKey: frame.idempotency_key,
+          deadlineMs: frame.deadline_ms,
+          isCurrent: current,
+        },
+      );
+      if (
+        result.ok &&
+        result.deliveryState === "local_visible" &&
+        result.externalSentId?.trim() &&
+        this.transport.isDryRun === false
+      ) {
+        return {
+          ...base,
+          ok: true,
+          delivery_state: "local_visible",
+          external_sent_id: result.externalSentId,
+          error_code: null,
+          error_message: null,
+        };
+      }
+      if (result.deliveryState === "dry_run" || result.deliveryState === "not_attempted") {
+        return {
+          ...failure,
+          delivery_state: result.deliveryState,
+          error_code: result.errorCode ?? "AX_READ_ONLY",
+          error_message: result.errorMessage ?? "未执行发送。",
+        };
+      }
+    } catch {
+      // Execution may already have crossed the UI boundary. Never log native input.
+    }
+    return {
+      ...failure,
+      delivery_state: "unknown",
+      error_code: "SEND_OUTCOME_UNKNOWN",
+      error_message: "发送结果待核对，请先查看企业微信原会话。",
+    };
   }
 
   private async executeSendCommand(
@@ -785,6 +908,7 @@ export class WeComLocalBridge {
   }
 
   async connect(): Promise<void> {
+    if (!this.bridgeToken) throw new Error("请配置 ECHORELAY_BRIDGE_TOKEN 并重启服务");
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return;
     }
@@ -807,13 +931,22 @@ export class WeComLocalBridge {
       };
 
       const onClose = (code: number, reason: Buffer) => {
-        this.stopHeartbeat();
+        for (const waiter of this.ackWaiters.values()) {
+          if (waiter.socket === ws) waiter.finish(false);
+        }
+        if (this.guardedSocket === ws) this.guardedSocket = null;
+        if (this.ws === ws) this.stopHeartbeat();
         if (!handshakeResolved) {
           handshakeResolved = true;
           reject(new Error(`Bridge WS closed before handshake (${code}: ${reason.toString()})`));
           return;
         }
-        if (this.autoReconnectOnDrop && !this.reconnectStopped && !this.reconnectInProgress) {
+        if (
+          this.ws === ws &&
+          this.autoReconnectOnDrop &&
+          !this.reconnectStopped &&
+          !this.reconnectInProgress
+        ) {
           this.reconnectInProgress = true;
           console.warn(
             `[WeComLocalBridge] Disconnected from server (${code}); auto-reconnecting...`,
@@ -831,7 +964,7 @@ export class WeComLocalBridge {
         }
       };
 
-      ws.once("error", onError);
+      ws.on("error", onError);
       ws.on("close", onClose);
 
       ws.on("open", () => {
@@ -841,22 +974,25 @@ export class WeComLocalBridge {
           bridge_name: this.bridgeName,
           platform: "wecom",
           capabilities: {
-            send_text: true,
+            send_text: !this.transport.axGuard || this.transport.isDryRun === false,
             fetch_history: false,
             supports_disambiguation: true,
             max_rate_per_minute: 10,
             dry_run: this.transport.isDryRun ?? true,
+            ...(this.transport.axGuard ? { ax_guard: true } : {}),
           },
         };
         ws.send(JSON.stringify(hello));
       });
 
       ws.on("message", (raw) => {
-        void this.handleServerFrame(raw, () => {
+        if (this.ws !== ws) return;
+        void this.handleServerFrame(raw, (guarded) => {
           if (!handshakeResolved) {
             handshakeResolved = true;
-            ws.off("error", onError);
+            this.guardedSocket = this.transport.axGuard && guarded ? ws : null;
             this.startHeartbeat();
+            if (this.guardedSocket) this.sendHeartbeat();
             resolve();
           }
         });
@@ -902,8 +1038,9 @@ export class WeComLocalBridge {
 
   private async handleServerFrame(
     raw: WebSocket.RawData,
-    onHelloAck: () => void,
+    onHelloAck: (guarded: boolean) => void,
   ): Promise<void> {
+    const origin = this.ws;
     let json: unknown;
     try {
       json = JSON.parse(typeof raw === "string" ? raw : raw.toString("utf8"));
@@ -917,12 +1054,48 @@ export class WeComLocalBridge {
     const frame: ServerOutboundFrame = parsed.data;
     if (frame.type === "server.ack") {
       if (frame.ref_id === "bridge.hello" && frame.ok) {
-        onHelloAck();
+        onHelloAck(frame.ax_guard === true);
       }
       const waiter = this.ackWaiters.get(frame.ref_id);
-      if (waiter) {
-        this.ackWaiters.delete(frame.ref_id);
-        waiter();
+      if (waiter?.socket === origin) waiter.finish(frame.ok);
+      return;
+    }
+
+    if (frame.type === "contacts.list") {
+      let snapshot: BridgeContactsSnapshotFrame;
+      if (!this.transport.axGuard || this.guardedSocket !== origin || !this.transport.listLiveBindings) {
+        snapshot = {
+          type: "contacts.snapshot",
+          command_id: frame.command_id,
+          ok: false,
+          contacts: [],
+          conflict_count: 0,
+          error_code: "AX_GUARD_REQUIRED",
+        };
+      } else {
+        try {
+          const res = await this.transport.listLiveBindings(frame.refresh);
+          snapshot = {
+            type: "contacts.snapshot",
+            command_id: frame.command_id,
+            ok: res.ok,
+            contacts: res.contacts,
+            conflict_count: res.conflictCount,
+            error_code: res.errorCode ?? null,
+          };
+        } catch {
+          snapshot = {
+            type: "contacts.snapshot",
+            command_id: frame.command_id,
+            ok: false,
+            contacts: [],
+            conflict_count: 0,
+            error_code: "AX_UNAVAILABLE",
+          };
+        }
+      }
+      if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
+        origin.send(JSON.stringify(snapshot));
       }
       return;
     }
@@ -943,8 +1116,8 @@ export class WeComLocalBridge {
           error_message: err instanceof Error ? err.message : String(err),
         };
       }
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(JSON.stringify(receipt));
+      if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
+        origin.send(JSON.stringify(receipt));
       }
     }
   }
@@ -974,44 +1147,66 @@ export class WeComLocalBridge {
     if (!this.transport.pollNewMessages || this.pollInFlight) {
       return 0;
     }
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== WebSocket.OPEN || (this.transport.axGuard && this.guardedSocket !== ws))
       return 0;
-    }
 
     this.pollInFlight = true;
     try {
-      const messages = await this.transport.pollNewMessages(this.lastPolledCursor);
+      const fresh = await this.transport.pollNewMessages(this.lastPolledCursor);
+      const messages = this.transport.pendingInbound?.() ?? fresh;
+      const blocked = new Set<string>();
       let forwarded = 0;
+      let cursor = this.lastPolledCursor;
       for (const msg of messages) {
-        await this.forwardInboundMessage(msg);
+        if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) break;
+        if (blocked.has(msg.contact.external_id)) continue;
+        try {
+          await this.forwardInboundMessage(msg);
+          this.transport.confirmInbound?.(msg.event_id);
+        } catch {
+          blocked.add(msg.contact.external_id);
+          continue;
+        }
         forwarded += 1;
         const capturedAt =
           typeof msg.meta?.captured_at === "string" && msg.meta.captured_at
             ? msg.meta.captured_at
             : msg.timestamp;
-        if (capturedAt > this.lastPolledCursor) {
-          this.lastPolledCursor = capturedAt;
-        }
+        if (capturedAt > cursor) cursor = capturedAt;
       }
+      if (forwarded === messages.length) this.lastPolledCursor = cursor;
       return forwarded;
     } catch {
       return 0;
     } finally {
       this.pollInFlight = false;
+      if (ws === this.guardedSocket) this.sendHeartbeat(true);
+    }
+  }
+
+  private sendHeartbeat(onlyChanged = false): void {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      const health = this.ws === this.guardedSocket ? this.transport.getAxHealth?.() : undefined;
+      const key = JSON.stringify(health);
+      if (onlyChanged && key === this.lastHealth) return;
+      const hb: BridgeHeartbeatFrame = {
+        type: "bridge.heartbeat",
+        ts: new Date().toISOString(),
+        stats: health ? { ax_health: health } : { idempotencyCacheSize: this.idempotencyStore.size },
+      };
+      this.ws.send(JSON.stringify(hb));
+      this.lastHealth = key;
+    } catch {
+      // Health is advisory. A closed database or socket must not abort a poll or alter an ACK.
     }
   }
 
   private startHeartbeat(): void {
     this.stopHeartbeat();
-    this.heartbeatTimer = setInterval(() => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-      const hb: BridgeHeartbeatFrame = {
-        type: "bridge.heartbeat",
-        ts: new Date().toISOString(),
-        stats: { idempotencyCacheSize: this.idempotencyStore.size },
-      };
-      this.ws.send(JSON.stringify(hb));
-    }, this.heartbeatIntervalMs);
+    this.lastHealth = undefined;
+    this.heartbeatTimer = setInterval(() => this.sendHeartbeat(), this.heartbeatIntervalMs);
     this.heartbeatTimer.unref?.();
   }
 
@@ -1023,22 +1218,33 @@ export class WeComLocalBridge {
   }
 
   async forwardInboundMessage(frame: BridgeMessageReceivedFrame): Promise<void> {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      throw new Error("WeComLocalBridge is not connected");
+    const ws = this.ws;
+    if (
+      !ws ||
+      ws.readyState !== WebSocket.OPEN ||
+      (this.transport.axGuard && ws !== this.guardedSocket)
+    ) {
+      throw new Error("WeCom bridge unavailable or guard not negotiated");
     }
-
+    const id = frame.event_id;
+    if (this.ackWaiters.has(id)) throw new Error("Event already in flight");
     await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.ackWaiters.delete(frame.event_id);
-        reject(new Error(`Timed out waiting for server.ack for event '${frame.event_id}'`));
-      }, 5000);
-
-      this.ackWaiters.set(frame.event_id, () => {
+      const timer = setTimeout(() => finish(false), this.ackTimeoutMs);
+      const finish = (ok: boolean) => {
+        if (this.ackWaiters.get(id)?.finish !== finish) return;
+        this.ackWaiters.delete(id);
         clearTimeout(timer);
-        resolve();
-      });
-
-      this.ws!.send(JSON.stringify(frame));
+        if (ok && ws === this.ws && ws.readyState === WebSocket.OPEN) resolve();
+        else reject(new Error("Inbound event not acknowledged"));
+      };
+      this.ackWaiters.set(id, { socket: ws, finish });
+      try {
+        ws.send(JSON.stringify(frame), (err) => {
+          if (err) finish(false);
+        });
+      } catch {
+        finish(false);
+      }
     });
   }
 
@@ -1063,6 +1269,7 @@ export class WeComLocalBridge {
 }
 
 function loadLocalDotEnvIfPresent(): void {
+  if (process.env.ECHORELAY_SKIP_DOTENV === "true" || process.env.ECHORELAY_RUN_WECOM_BRIDGE_CLI === "true") return;
   const currentDir = dirname(fileURLToPath(import.meta.url));
   const repoRoot = resolve(currentDir, "../../..");
   const candidates = [resolve(repoRoot, ".env"), resolve(process.cwd(), ".env")];
@@ -1084,73 +1291,79 @@ function loadLocalDotEnvIfPresent(): void {
 
 async function runCli(): Promise<void> {
   loadLocalDotEnvIfPresent();
-  const dryRun = process.env.WECOM_BRIDGE_DRY_RUN !== "false";
-  const enableLivePoll = !dryRun || process.env.WECOM_LIVE_POLL === "true";
+  const driver = getDesktopWeComDriver();
+  const dryRun = resolveBridgeDryRun(process.env);
+  const enableLivePoll = process.env.WECOM_LIVE_POLL === undefined
+    ? !dryRun : process.env.WECOM_LIVE_POLL === "true";
   const pollIntervalMs = Number(process.env.WECOM_POLL_INTERVAL_MS ?? 3000);
   const pollWatermark = new Date().toISOString();
   const transportMode = (process.env.WECOM_TRANSPORT ?? "native_ax").trim().toLowerCase();
 
-  if (transportMode === "native_ax" && process.platform !== "darwin") {
+  if (transportMode === "native_ax" && !driver) {
     console.error(
-      "[WeComLocalBridge] The built-in desktop WeCom AX engine currently supports macOS only (Apple AXUIElement).\n" +
-        "当前内置企业微信桌面桥仅支持 macOS（依赖系统辅助功能 AXUIElement）。\n" +
-        "• Windows / Linux 用户请直接在工作台「设置 → 消息通道」接入【飞书官方长连接】或【企业微信官方自建应用】。\n" +
-        "• Windows 企微 UI Automation 只读探测脚本：powershell -ExecutionPolicy Bypass -File .\\bridges\\wecom-local-bridge\\native\\wecom-uia-inspect.ps1 -Mode status",
+      "[WeComLocalBridge] The built-in desktop WeCom bridge supports macOS (AXUIElement) and Windows (UI Automation) only.\n" +
+        "当前内置企业微信桌面桥仅支持 macOS（辅助功能 AXUIElement）和 Windows（UI Automation）。\n" +
+        "• Linux 用户请直接在工作台「设置 → 消息通道」接入【飞书官方长连接】或【企业微信官方自建应用】。",
     );
     process.exit(1);
   }
 
-  const transport: WeComTransport =
-    transportMode === "external_cli"
-      ? new LocalCliWeComTransport({ dryRun, enableLivePoll })
-      : new NativeAxWeComTransport({
-          dryRun,
-          emitUnreadOnFirstPoll: process.env.WECOM_EMIT_UNREAD_ON_START === "true",
-        });
+  if (transportMode !== "native_ax" && (transportMode !== "external_cli" || driver !== null)) {
+    throw new Error("AX_UNSUPPORTED_TRANSPORT: macOS / Windows 请使用 native_ax 桌面桥。");
+  }
+  if (!process.env.ECHORELAY_BRIDGE_TOKEN?.trim() && !process.env.BRIDGE_TOKEN?.trim()) {
+    console.error("请在项目 .env 中配置 ECHORELAY_BRIDGE_TOKEN 并重启服务，或用 npm start -- --with-wecom-bridge 联合启动。");
+    process.exit(1);
+  }
+  const runtime = transportMode === "native_ax" ? await openAxRuntime({
+    dryRun,
+    emitUnreadOnFirstPoll: process.env.WECOM_EMIT_UNREAD_ON_START === "true",
+  }) : undefined;
+  const transport: WeComTransport = runtime?.transport ?? new LocalCliWeComTransport({dryRun,enableLivePoll});
+  const bridge = new WeComLocalBridge({ transport, pollIntervalMs, autoReconnectOnDrop: true });
 
-  const bridge = new WeComLocalBridge({
-    transport,
-    pollIntervalMs,
-    autoReconnectOnDrop: true,
-  });
-
-  await bridge.connectWithReconnect();
-  bridge.startPolling(pollIntervalMs, pollWatermark);
-  console.log(
-    `[WeComLocalBridge] Connected to server (transport=${transportMode}, dryRun=${dryRun}, livePoll=${enableLivePoll}, pollIntervalMs=${pollIntervalMs}, pollWatermark=${pollWatermark})`,
-  );
-
+  // Register before awaiting the WS handshake. The parent may exit during
+  // discovery, an unavailable server or a reconnect backoff.
+  let stopping = false;
   const shutdown = async () => {
-    await bridge.disconnect();
-    if (transport instanceof NativeAxWeComTransport) {
-      transport.close();
-    }
+    if (stopping) return;
+    stopping = true;
+    const stopped = bridge.disconnect();
+    await runtime?.close();
+    await stopped;
     process.exit(0);
   };
-  process.once("SIGINT", () => {
-    void shutdown();
-  });
-  process.once("SIGTERM", () => {
-    void shutdown();
-  });
-  // Codex P1-3: Zero-orphan watchdog when spawned by Tauri desktop supervisor
+  const stop = () => { void shutdown().catch(() => process.exit(1)); };
+  process.once("SIGINT", stop);
+  process.once("SIGTERM", stop);
   if (process.env.ECHORELAY_EXIT_ON_PARENT_EOF === "true") {
+    process.stdin.once("end", stop);
+    process.stdin.once("close", stop);
     process.stdin.resume();
-    process.stdin.once("end", () => {
-      void shutdown();
-    });
-    process.stdin.once("close", () => {
-      void shutdown();
-    });
+  }
+  try {
+    await bridge.connectWithReconnect();
+    if (stopping) return;
+    if (enableLivePoll || !transport.axGuard) bridge.startPolling(pollIntervalMs, pollWatermark);
+    console.log(
+      `[WeComLocalBridge] Connected (transport=${transportMode}, owner=${runtime?.transport.getAxHealth().ownerMode ?? "external"}, dryRun=${transport.isDryRun ?? true}, livePoll=${enableLivePoll}, pollIntervalMs=${pollIntervalMs})`,
+    );
+  } catch (error) {
+    if (stopping) return;
+    await runtime?.close();
+    throw error;
   }
 }
 
 if (
   process.env.ECHORELAY_RUN_WECOM_BRIDGE_CLI === "true" ||
-  (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  (process.argv[1] &&
+    existsSync(process.argv[1]) &&
+    sameFileUrl(import.meta.url, pathToFileURL(realpathSync(process.argv[1])).href))
 ) {
   runCli().catch((err) => {
-    console.error("[WeComLocalBridge] Fatal error:", err);
+    const code = err instanceof Error && /^AX_[A-Z_]+/.test(err.message) ? err.message.split(":")[0] : "AX_START_FAILED";
+    console.error("[WeComLocalBridge] 启动失败", code);
     process.exit(1);
   });
 }

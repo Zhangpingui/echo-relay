@@ -2,12 +2,6 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-for runtime_bin in "$HOME/.local/"*/runtime/bin "$HOME/.local/node-current/bin" /opt/homebrew/bin; do
-  if [[ -d "$runtime_bin" ]]; then
-    export PATH="$runtime_bin:$PATH"
-  fi
-done
-
 cd "$ROOT_DIR"
 
 # Load root .env without overwriting already-exported shell variables
@@ -32,6 +26,10 @@ fi
 
 TRANSPORT="${WECOM_TRANSPORT:-native_ax}"
 
+if [[ "$(uname -s)" == "Darwin" && "$TRANSPORT" != "native_ax" ]]; then
+  echo "macOS 只使用 native_ax。运行 npm run wecom:unify -- check 检查旧工具接入状态。"
+  exit 1
+fi
 if [[ "$TRANSPORT" == "external_cli" ]]; then
   WECOM_BIN="${WECOM_BIN:-$HOME/.local/bin/wecom}"
   if [[ ! -x "$WECOM_BIN" ]]; then
@@ -49,32 +47,30 @@ if [[ "$TRANSPORT" == "external_cli" ]]; then
   fi
 else
   if [[ "$(uname -s)" != "Darwin" ]]; then
-    echo "❌ 企业微信本机桌面桥目前仅支持 macOS（依赖 macOS 辅助功能 AXUIElement）。"
-    echo "💡 Windows / Linux 用户请使用飞书官方长连接或企业微信官方自建应用；Windows 桌面端 UIA 探测脚本见 bridges/wecom-local-bridge/native/wecom-uia-inspect.ps1"
+    echo "❌ 此启动脚本仅适用于 macOS（依赖 macOS 辅助功能 AXUIElement）。"
+    echo "💡 Windows / Linux 用户请使用飞书官方长连接或企业微信官方自建应用；Windows 桌面桥请通过 PowerShell 运行 npm run bridge:wecom"
     exit 1
   fi
 
   echo "📦 检查并编译共享模块与 EchoRelay 内置开源 macOS 辅助功能引擎 (wecom-ax)..."
-  npm --workspace=@echo-relay/shared run build >/dev/null
-  npm --workspace=@echo-relay/wecom-local-bridge run build >/dev/null
-  node bridges/wecom-local-bridge/scripts/build-native.mjs --require-native
-
-  AX_BIN="$ROOT_DIR/bridges/wecom-local-bridge/dist/wecom-ax"
-  echo "🔍 正在检测企业微信桌面端与 macOS 辅助功能 (AX) 权限..."
-  STATUS_JSON="$("$AX_BIN" status 2>&1 || true)"
+  STATUS_JSON="$(node --import tsx bridges/wecom-local-bridge/scripts/prepare-live.mjs)"
   echo "$STATUS_JSON" | node -e '
     const raw = require("fs").readFileSync(0, "utf8").trim();
     try {
       const d = JSON.parse(raw);
-      console.log("  ", d.status_summary || raw);
+      if (!d.ok) console.log("未取得有效的进程状态");
+      if (!d.ok) process.exit(4);
       if (!d.running) process.exit(2);
       if (!d.ax_trusted) process.exit(3);
     } catch {
-      console.log("  ", raw);
       process.exit(4);
     }
   ' && STATUS_RC=0 || STATUS_RC=$?
 
+  if [[ "$STATUS_RC" -eq 4 ]]; then
+    echo "当前无法取得本机执行权或未收到有效的状态报告。"
+    exit 1
+  fi
   if [[ "$STATUS_RC" -eq 2 ]]; then
     echo ""
     echo "⚠️  请先打开 macOS 企业微信桌面端并登录，再重新运行本脚本。"
@@ -94,12 +90,12 @@ fi
 echo ""
 echo "✅ AX 权限已就绪！正在启动【EchoRelay 开源企业微信本机桥】..."
 echo "   - 传输引擎: ${TRANSPORT}（零外部私有依赖 · 断线自动重连）"
-echo "   - 实时接入: ${ECHORELAY_SERVER_URL:-ws://127.0.0.1:4100/ws/bridge/wecom-local}"
+echo "   - 连接已配置的本机企微网关"
 echo "   - 自动屏蔽 OA / 推送 / 广播号，默认受人工审批与熔断保护"
 echo "   - 按 Ctrl+C 随时停止"
 echo ""
 
 export WECOM_TRANSPORT="$TRANSPORT"
-export WECOM_BRIDGE_DRY_RUN="${WECOM_BRIDGE_DRY_RUN:-false}"
+export WECOM_BRIDGE_DRY_RUN="${WECOM_BRIDGE_DRY_RUN:-true}"
 export WECOM_LIVE_POLL=true
 exec node bridges/wecom-local-bridge/dist/index.js

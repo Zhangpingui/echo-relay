@@ -12,24 +12,33 @@
     "bridges/*"
   ],
   "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "smoke": "node scripts/smoke.mjs",
     "dev:server": "npm --workspace=@echo-relay/server run dev",
     "dev:web": "npm --workspace=@echo-relay/web run dev",
     "dev": "node scripts/dev.mjs",
     "start": "node scripts/start-prod.mjs",
     "doctor": "node scripts/doctor.mjs",
     "bridge:wecom": "npm --workspace=@echo-relay/wecom-local-bridge run dev",
+    "wecom:unify": "node --import tsx bridges/wecom-local-bridge/scripts/wecom-unify.ts",
+    "test:wecom:desktop": "node --import tsx --test bridges/wecom-local-bridge/compat/desktop.integration.ts",
+    "test:wecom:legacy": "node --import tsx --test bridges/wecom-local-bridge/compat/legacy.integration.ts",
     "bridge:wechat": "npm --workspace=@echo-relay/wechat-isolated-bridge run dev",
     "eval:replay": "npm --workspace=@echo-relay/server run eval:replay",
     "desktop:prepare": "node scripts/prepare-desktop-sidecar.mjs",
-    "desktop:web": "node -e \"process.env.ECHORELAY_STATIC_EXPORT='true'; require('node:child_process').execSync('npm --workspace=@echo-relay/web run build', { stdio: 'inherit' })\"",
+    "desktop:bundle": "node scripts/bundle-desktop.mjs",
+    "desktop:web": "npm run build:deps && node -e \"process.env.ECHORELAY_STATIC_EXPORT='true'; require('node:child_process').execSync('npm --workspace=@echo-relay/web run build', { stdio: 'inherit' })\"",
     "desktop:sign:mac": "bash scripts/sign-macos-app.sh",
-    "build": "npm --workspace=@echo-relay/shared run build && npm --workspace=@echo-relay/agent-runtime run build && npm --workspace=@echo-relay/server run build && npm --workspace=@echo-relay/wecom-local-bridge run build && npm --workspace=@echo-relay/wechat-isolated-bridge run build && npm --workspace=@echo-relay/web run build",
+    "build": "npm run build:deps && npm --workspace=@echo-relay/server run build && npm --workspace=@echo-relay/wecom-local-bridge run build && npm --workspace=@echo-relay/wechat-isolated-bridge run build && npm --workspace=@echo-relay/web run build",
     "typecheck": "npm --workspace=@echo-relay/shared run typecheck && npm --workspace=@echo-relay/agent-runtime run typecheck && npm --workspace=@echo-relay/server run typecheck && npm --workspace=@echo-relay/wecom-local-bridge run typecheck && npm --workspace=@echo-relay/wechat-isolated-bridge run typecheck && npm --workspace=@echo-relay/web run typecheck",
-    "test": "npm --workspace=@echo-relay/agent-runtime run test && npm --workspace=@echo-relay/server run test && npm --workspace=@echo-relay/wecom-local-bridge run test && npm --workspace=@echo-relay/wechat-isolated-bridge run test",
-    "test:security": "npm --workspace=@echo-relay/server run test:security"
+    "test": "npm run build:deps && npm --workspace=@echo-relay/agent-runtime run test && npm --workspace=@echo-relay/server run test && npm --workspace=@echo-relay/wecom-local-bridge run test && npm --workspace=@echo-relay/wechat-isolated-bridge run test && npm --workspace=@echo-relay/web run test",
+    "test:security": "npm --workspace=@echo-relay/server run test:security",
+    "build:deps": "npm --workspace=@echo-relay/shared run build && npm --workspace=@echo-relay/agent-runtime run build"
   },
   "devDependencies": {
+    "esbuild": "^0.28.2",
     "tsx": "^4.19.3",
-    "typescript": "^5.8.2"
+    "typescript": "^5.8.2",
+    "ws": "^8.18.1"
   }
 }

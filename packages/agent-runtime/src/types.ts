@@ -75,6 +75,8 @@ export interface DraftReplyOutput {
   uncertaintyReason: string;
   citations: Citation[];
   maxTurnsExceeded: boolean;
+  /** A fallback cannot become eligible for automatic dispatch by lowering a threshold. */
+  requiresReview?: boolean;
   detectedNegativeEmotion?: boolean;
   workProgressCards?: WorkProgressCardForPrompt[];
 }

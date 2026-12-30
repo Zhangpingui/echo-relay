@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>企微桥统一接入与验收 · EchoRelay</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#132d36;--muted:#47626b;--line:#d4e0e0;--teal:#036852;--pale:#e2f4ed;--warn:#85390c;--paper:#fff;--shadow:0 4px 18px #193d4806}
+body{background:#f3f6f5;color:var(--ink);margin:0;font:15px/1.68 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1150px;margin:auto;padding:26px 35px 32px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(29px,3.5vw,43px);line-height:1.2;letter-spacing:-.045em;font-weight:730}
+h2{font-size:21px;letter-spacing:-.025em;line-height:1.42}
+h3{font-size:16px}
+p,li{color:var(--muted)}
+strong,h3{font-weight:650;color:var(--ink)}
+code,small,.tag,.stat b,.meta{font-family:ui-monospace,"SFMono-Regular",Consolas,monospace;font-variant-numeric:tabular-nums}
+code{font-size:.9em;word-break:break-word}
+.logo,.top,.meta,.hero,.row,.toolbar,.kicker,.chip,.stat,.fact,.legend{display:flex;align-items:center;gap:10px}
+.top,.hero,.toolbar{justify-content:space-between}
+.top{border-bottom:1px solid var(--line);padding-bottom:15px}
+.logo{font-weight:740;font-size:18px;letter-spacing:-.5px}
+.logo svg{width:30px;height:30px}
+.meta{color:var(--muted);font-size:12px;gap:14px;letter-spacing:.02em}
+.hero{padding:25px 0 21px;flex-wrap:wrap;gap:16px}
+.hero p{margin-top:7px}
+.chip,.tag{font-size:13px;padding:6px 12px;border-radius:80px;font-weight:630;line-height:1.55;white-space:nowrap}
+.chip{color:var(--warn);background:#ffebd4;border:1px solid #efc79e}
+.chip i{display:inline-block;width:8px;height:8px;background:#b35313;border-radius:100%}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.panel{padding:22px 24px;background:var(--paper);border-radius:17px;border:1px solid var(--line);box-shadow:var(--shadow);min-width:0}
+.kicker{color:var(--teal);font-size:13px;font-weight:640;gap:8px;margin-bottom:9px}
+.kicker small{font-size:12px;color:inherit;border:1px solid currentColor;border-radius:5px;line-height:1.4;padding:0 4px}
+.panel>p{margin-top:8px}
+.risk{background:#fff3e5;border-color:#e5b88c}
+.risk .kicker,.risk h2{color:var(--warn)}
+.risk p,.risk li{color:#784219}
+.risk strong{color:#663312}
+.risk code{background:#ffdfba;padding:2px 5px;border-radius:4px}
+.flow{margin-top:16px;padding:22px 24px}
+.toolbar{flex-wrap:wrap}
+.tabs{display:flex;gap:4px;background:#edf2f1;padding:4px;border-radius:11px;align-items:stretch}
+button{appearance:none;background:transparent;color:var(--muted);border:0;padding:8px 13px;cursor:pointer;font:inherit;font-size:14px;line-height:1.4;font-weight:580;border-radius:8px}
+button:hover{background:white}
+button[aria-pressed=true]{background:#17493f;color:white}
+button:focus-visible,summary:focus-visible{outline:3px solid #267ac0;outline-offset:3px}
+.network{margin:19px 0 14px;display:grid;align-items:center;grid-template-columns:1.05fr 52px 1.02fr 42px 1fr 42px .97fr}
+.inputs{display:grid;gap:9px}
+.node{display:flex;flex-direction:column;justify-content:center;min-width:0;padding:13px 15px;border-radius:12px;border:1px solid #c7dbde;background:#f6f9fa}
+.node b{font-size:16px;line-height:1.42}
+.node small{color:var(--muted);font-family:inherit;font-size:13px;margin-top:3px;line-height:1.5}
+.center{background:#e5f6ef;border-color:#a9d6c2;color:var(--teal);min-height:114px}
+.center small{color:#235c4f}
+.end{border:2px dashed #b38460;background:#fff9f1;color:#884713}
+.end small{color:#7a431e}
+.route{height:2px;background:#1c7862;position:relative}
+.route:after,.fork:after{content:'';position:absolute;right:1px;top:-4px;border:5px solid transparent;border-left:7px solid #1c7862;border-right:0}
+.fork{height:50%;background:linear-gradient(#1c7862,#1c7862) left top/45% 2px no-repeat,linear-gradient(#1c7862,#1c7862) left bottom/45% 2px no-repeat,linear-gradient(#1c7862,#1c7862) 44% 50%/2px 100% no-repeat,linear-gradient(#1c7862,#1c7862) right center/56% 2px no-repeat;position:relative}
+.fork:after{top:calc(50% - 5px)}
+.future{border-top:2px dashed #b38460;background:none}
+.future:after{border-left-color:#b38460;top:-6px}
+.network[data-state="alone"] .fork{background:linear-gradient(#1c7862,#1c7862) left bottom/45% 2px no-repeat,linear-gradient(#1c7862,#1c7862) 44% 100%/2px 50% no-repeat,linear-gradient(#1c7862,#1c7862) right center/56% 2px no-repeat}
+.network[data-state="alone"] #old,.network[data-state="offline"] #work{background:#fafafa;border-style:dashed;color:#52616b}
+.network[data-state="pause"] .center,.network[data-state="offline"] .center{background:#fff1de;border-color:#debc99;color:#864010}
+.network[data-state="pause"] .center small,.network[data-state="offline"] .center small{color:#864010}
+.network.stopped .route,.network.stopped .fork{background:none;border:0}
+.network.stopped .route:after,.network.stopped .fork:after{content:'×';border:0;inset:50% 0 auto;transform:translateY(-50%);text-align:center;color:#954611;font:600 22px/1 system-ui}
+.explain{border-top:1px solid var(--line);padding-top:14px;display:grid;grid-template-columns:minmax(135px,1fr) 3fr;gap:16px;align-items:start}
+.explain p{font-size:14px}
+#name{font-weight:670}
+.legend{margin-top:10px;font-size:12px;color:var(--muted);gap:15px;flex-wrap:wrap}
+.legend span{display:inline-flex;align-items:center;gap:5px}
+.line{width:20px;border-top:2px solid var(--teal)}
+.line.pending{border-top:2px dashed #b38460}
+.statgrid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-top:16px}
+.stat{flex-direction:column;align-items:start;gap:1px;background:white;border:1px solid var(--line);padding:14px 19px;border-radius:12px}
+.stat b{font-size:23px;line-height:1.25;color:var(--teal);font-weight:670;letter-spacing:-.035em}
+.stat span{font-size:13px;color:var(--muted)}
+details{color:var(--muted);font-size:14px;margin:13px 4px 18px}
+summary{cursor:pointer;color:var(--teal);font-weight:600}
+details p{padding-top:8px}
+.next{display:grid;grid-template-columns:repeat(3,1fr);gap:22px;margin-top:16px}
+.next div{border-top:2px dashed #9cafb0;padding-top:10px}
+.next p{font-size:14px;margin-top:6px}
+footer{margin-top:14px;font-size:12px;color:#577179;text-align:center}
+@media(max-width:870px){
+main{padding:20px}
+.network{grid-template-columns:1fr 35px 1fr 26px 1fr 26px 1fr}
+.node{padding:10px}
+.node b{font-size:15px}
+.meta{gap:8px}
+}
+@media(max-width:710px){
+main{padding:15px 12px}
+.grid,.next{grid-template-columns:1fr;gap:12px}
+.hero{padding:19px 3px 14px;gap:10px}
+.top{align-items:start}
+.meta{flex-direction:column;gap:0;align-items:end;font-size:11px}
+.panel{padding:17px}
+h2{font-size:19px}
+.flow{margin-top:12px}
+.tabs{width:100%;display:grid;grid-template-columns:repeat(2,1fr)}
+button{padding:9px 6px}
+.inputs{grid-template-columns:1fr 1fr}
+.network{grid-template-columns:1fr;margin:13px 0}
+.network .node{padding:11px;min-height:0;align-items:center;text-align:center}
+.inputs .node{height:100%}
+.fork,.network[data-state="alone"] .fork,.route{height:25px;margin:auto;width:0;background:none;border-left:2px solid var(--teal)}
+.future{border-left:2px dashed #b38460;border-top:none}
+.fork:after,.route:after{inset:auto auto 1px -6px;border:5px solid transparent;border-top:7px solid var(--teal);border-bottom:0}
+.future:after{border-top-color:#b38460}
+.network.stopped .route:after,.network.stopped .fork:after{inset:50% auto auto 0;transform:translate(-50%,-50%)}
+.explain{grid-template-columns:1fr;gap:4px}
+.statgrid{grid-template-columns:1fr 1fr;gap:8px}
+.stat{padding:13px}
+.stat b{font-size:20px}
+.legend{gap:7px}
+}
+@media print{body{background:white;font-size:12px}main{padding:0}.tabs{display:none}.panel{break-inside:avoid}.statgrid{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main>
+<header class="top"><div class="logo"><svg aria-hidden="true" viewBox="0 0 30 30"><rect width="30" height="30" rx="8" fill="#12584c"/><path d="M7 9h6c3 0 3 6 6 6h5M7 21h6c3 0 3-6 6-6" fill="none" stroke="#acf1d4" stroke-width="2.3" stroke-linecap="round"/><circle cx="22" cy="15" r="2.6" fill="white"/></svg>EchoRelay</div><div class="meta"><span>macOS · Phase 8</span><span id="date"></span></div></header>
+<div class="hero"><div><h1>企微桥统一接入与验收</h1><p>本页保留首次切换前的离线结果。各设备的实测记录请保存在本机。</p></div><div class="chip"><i aria-hidden="true"></i>切换前快照</div></div>
+<div class="grid">
+<section class="panel" aria-labelledby="principle">
+<div class="kicker"><small>01</small> 设计原理</div>
+<h2 id="principle">一个窗口只交给一个执行者</h2>
+<p>归档和回复需要操作同一个企微窗口。配对后，旧工具负责保留历史、查消息和校验草稿目标，EchoRelay 负责排队、复核与发送。</p>
+<p><strong>新会话默认草稿。</strong>旧姓名白名单不会自动继承。本人重新开启托管并授权后，单条消息仍须通过策略检查。</p>
+</section>
+<section class="panel risk" aria-labelledby="risk">
+<div class="kicker"><small>02</small> 当时的问题与风险</div>
+<h2 id="risk">旧工具未接入，检测到锁标记</h2>
+<p>只读检查得到 <code>unlinked</code> 和 <code>busy=true</code>。标记可能来自在途操作或旧锁，不能证明已经发生冲突。未修改旧程序或真实数据。</p>
+<p><strong>真实窗口、辅助权限与收发均未测。</strong>未登记的副本、远程调用及其他系统用户不受本机锁约束。</p>
+</section>
+</div>
+<section class="panel flow" aria-labelledby="flow-title">
+<div class="toolbar"><div><div class="kicker"><small>03</small> 接入构造 · 离线示意</div><h2 id="flow-title">哪些请求能到达窗口</h2></div>
+<div class="tabs" role="group" aria-label="切换离线示意场景">
+<button data-mode="paired" aria-pressed="true">已配对</button><button data-mode="alone" aria-pressed="false">仅用新版</button><button data-mode="pause" aria-pressed="false">发现冲突</button><button data-mode="offline" aria-pressed="false">主桥离线</button>
+</div></div>
+<div id="scene" aria-live="polite" aria-atomic="true">
+<div class="network" id="net" data-state="paired">
+<div class="inputs"><div class="node" id="old"><b>旧工具</b><small id="oldText"></small></div>
+<div class="node" id="work"><b>EchoRelay</b><small id="workText"></small></div></div>
+<div class="fork" aria-hidden="true"></div>
+<div class="node center"><b id="state"></b><small id="policy"></small></div>
+<div class="route" aria-hidden="true"></div>
+<div class="node"><b id="boundary"></b><small id="fixture"></small></div>
+<div class="route future" aria-hidden="true"></div>
+<div class="node end"><b>真实企微窗口</b><small id="live"></small></div>
+</div>
+<div class="explain"><div id="name"></div><p id="outcome"></p></div>
+</div>
+<div class="legend"><span><i class="line"></i>离线已测</span><span><i class="line pending"></i>实机待证</span><span>× 暂停或断开</span><span>仅切换本页示意，不操作应用</span></div>
+</section>
+<div class="statgrid" aria-label="离线测试结果">
+<div class="stat"><b id="suite"></b><span>全仓测试</span></div>
+<div class="stat"><b id="security"></b><span>独立安全回归</span></div>
+<div class="stat"><b id="bundle"></b><span>桌面版入口测试</span></div>
+<div class="stat"><b id="combined"></b><span>旧程序集成与打包回环</span></div>
+</div>
+<details><summary>查看验证口径与限制</summary><p id="basis"></p><p>套件有重叠，各组分别统计。临时目录使用旧程序源码、模拟消息、实际子进程、SQLite、私有套接字和本机回环。原生 Swift 通过严格编译，控件行为由测试夹具验证。旧端重复归档没有重复写入，旧审批仍为待处理。签名安装包、真实送达及其他操作系统均未测。</p></details>
+<section class="panel" aria-labelledby="next">
+<div class="kicker"><small>04</small> 后续改进与验收</div>
+<h2 id="next">先确认切换，再核对实机表现</h2>
+<div class="next">
+<div><h3>安排空闲时段</h3><p>待旧程序正常退出、在途操作结束后配对。检查界面显示“归档已接入”，第二个实例不能操作窗口。</p></div>
+<div><h3>用独立测试账号只读验证</h3><p>核对未读标记、手动接管与恢复原会话。发生同名歧义或证据不足时，读取应停止。</p></div>
+<div><h3>检查分发与回退</h3><p>验证安装路径、更新与撤销。旧历史仍可查，两个旧程序文件与接入前的校验值一致。</p></div>
+</div>
+</section>
+<footer>EchoRelay · 验收快照来自同目录 evidence.json　/　切换办法见 MIGRATION.md</footer>
+</main>
+<script>
+const proof={"utc":"2026-12-29T10:41:09+00:00","testRuns":{"tests":{"tests":244,"pass":244,"fail":0,"cancelled":0,"skipped":0,"todo":0},"security":{"tests":7,"pass":7,"fail":0,"cancelled":0,"skipped":0,"todo":0},"legacy":{"tests":1,"pass":1,"fail":0,"cancelled":0,"skipped":0,"todo":0},"migration":{"tests":1,"pass":1,"fail":0,"cancelled":0,"skipped":0,"todo":0},"combined":{"tests":2,"pass":2,"fail":0,"cancelled":0,"skipped":0,"todo":0},"bundle":{"tests":7,"pass":7,"fail":0,"cancelled":0,"skipped":0,"todo":0}},"cases":["TC-801","TC-802","TC-803","TC-804","TC-805","TC-806","TC-807","TC-808","TC-809","TC-810","TC-811","TC-812","TC-813","TC-814","TC-815","TC-816","TC-817","TC-818","TC-819","TC-820","TC-821","TC-822","TC-823","TC-824","TC-825"],"requirements":["FR-801","FR-802","FR-803","FR-804","FR-805","FR-806","FR-807","FR-808","FR-809","FR-810","FR-811","FR-812","NFR-801","NFR-802","NFR-803","NFR-804","SEC-801","SEC-802"],"syntheticAxReplay":{"normal":[0,1,0],"wrongHeader":[0,0,1],"blankHeader":[0,0,1],"readError":[0,0,1,0],"burst":[0,5,1,0],"scroll":[0,0,0],"samePreview":[0,1],"namesake":[0,0,0]},"browser":{"checks":["same display name, distinct history and draft contact, one active mode","two explicit controls update synthetic new contact only","unknown visible in history, no editable composer or approval","online independent of AX permission, guard and observation counters","single owner, paired archive and conflict pause shown from guarded heartbeat"],"blocked":[],"errors":[]}};
+const put=(id,s)=>document.getElementById(id).textContent=s;
+const scenarios={
+ paired:["CLI、MCP、归档只读","来信复核与审批","统一执行队列","发送复核期间，归档等待","模拟控件","读取、恢复与回执","待证 · 需实机验收","旧端不能直接发出","旧命令经私有通道排队。列表只覆盖可见范围，归档不会点开非当前未读会话。草稿保留在原处，需要在工作台核对当前来信与收件人。"],
+ alone:["未安装，无需配对","来信复核与审批","独立运行","没有额外监听端口","模拟控件","仅内置桥可用","待证 · 需实机验收","适合新用户","没有旧工具的电脑只启动一份 EchoRelay。桥先取得当前用户的执行权，第二份程序在连接网关之前即退出。"],
+ pause:["未接入或文件已变更","仍可显示连接状态","新版暂停操作","拒绝新的窗口读写","模拟控件","未收到新操作","旧端行为待证","连接不代表可操作","发现旧工具独立存在、被重新安装或文件无法核实时，新桥暂停。先核实文件版本和锁的来源，再重新启动新版。不能依赖新版限制未接入的旧程序。"],
+ offline:["仍可查已归档历史","本机桥未启动","主服务不可用","不会拉起旧引擎","模拟控件","无在线读取","真实状态未测","历史查询可继续","配对后主桥离线，旧工具的在线读取会报告 AX_SERVICE_OFFLINE。它不会回到旧发送路径。历史搜索和待处理草稿仍由原工具管理。"]
+};
+function show(mode){
+  const net=document.getElementById("net");
+  net.dataset.state=mode;
+  net.classList.toggle("stopped",mode==="pause"||mode==="offline");
+  document.querySelectorAll("[data-mode]").forEach(btn=>btn.setAttribute("aria-pressed",String(btn.dataset.mode===mode)));
+  ["oldText","workText","state","policy","boundary","fixture","live","name","outcome"].forEach((id,i)=>put(id,scenarios[mode][i]));
+}
+document.querySelectorAll("[data-mode]").forEach(btn=>btn.addEventListener("click",()=>show(btn.dataset.mode)));
+put("date",proof.utc.slice(0,10)+" UTC");
+for(const id of ["suite","security","bundle","combined"]){
+ const r=proof.testRuns[id==="suite"?"tests":id];
+ put(id,r.pass+" / "+r.tests);
+}
+put("basis",proof.cases.length+" 个用例编号对应 "+proof.requirements.length+" 项需求，包含 "+Object.keys(proof.syntheticAxReplay).length+" 组消息回放和 "+proof.browser.checks.length+" 项浏览器检查。全仓跳过 "+proof.testRuns.tests.skipped+" 项。各项结果以离线环境为准。");
+show("paired");
+</script>
+</body></html>

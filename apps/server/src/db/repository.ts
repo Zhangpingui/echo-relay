@@ -55,7 +55,7 @@ import type {
   WorkSourceCoverage,
   WorkVisibility,
 } from "@echo-relay/shared";
-import { WORK_ITEM_STAGES_BY_KIND } from "@echo-relay/shared";
+import { isWeComAxBinding, WORK_ITEM_STAGES_BY_KIND } from "@echo-relay/shared";
 import {
   computeDeterministicEmbedding,
   cosineSimilarity,
@@ -415,6 +415,7 @@ function mapPendingActionRow(row: Record<string, unknown>): PendingAction {
     channelId: String(row.channel_id),
     contactId: String(row.contact_id),
     triggerBatchId: String(row.trigger_batch_id),
+    triggerExternalMsgId: row.trigger_external_msg_id ? String(row.trigger_external_msg_id) : null,
     triggerSummary: String(row.trigger_summary),
     executionPath: String(row.execution_path) as ExecutionPath,
     toolTrace: safeJsonParse<ToolTraceEntry[]>(String(row.tool_trace_json ?? "[]"), []),
@@ -528,6 +529,7 @@ export interface CreatePendingActionInput {
   channelId: string;
   contactId: string;
   triggerBatchId: string;
+  triggerExternalMsgId?: string | null;
   triggerSummary: string;
   executionPath: ExecutionPath;
   toolTrace: ToolTraceEntry[];
@@ -569,6 +571,12 @@ export interface UpsertLearningSuggestionInput {
   proposedTone: TonePreset | null;
   evidenceCount: number;
   evidenceActionIds: string[];
+}
+
+// updated_at is also the optimistic version used by polish, refresh and
+// dispatch. Two writes can complete within one clock tick.
+function nextActionVersion(previous: string): string {
+  return new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
 }
 
 export class EchoRelayRepository implements ReadonlyDataProvider {
@@ -630,6 +638,45 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   }
 
   // ── ReadonlyDataProvider (strict SEC-03 privacy domain isolation) ───────────
+
+  // Workbench history search stays available to the owner. Bind agent reads
+  // to the actual conversation even if a tool omits or changes its arguments.
+  forDraft(contact: Contact, channel: Channel): ReadonlyDataProvider {
+    if (channel.id !== "wecom-local") return this;
+    const { id } = contact;
+    const domain = channel.privacyDomain;
+    return {
+      getRecentThread: (_id, _domain, limit) => this.getRecentThread(id, domain, limit),
+      getContactProfile: () => this.getContactProfile(id, domain),
+      searchChatHistory: (q, _domain, _id, limit) => this.searchChatHistory(q, domain, id, limit),
+      searchStyleFeedback: (_tag, _domain, _id, limit) =>
+        this.searchStyleFeedback(contact.relationTag, domain, id, limit),
+      searchMemories: (q, _domain, _id, types, limit) =>
+        this.searchMemories(q, domain, id, types, limit),
+      queryWorkDashboard: (q, _domain, _id, limit, probed) =>
+        this.queryWorkDashboard(q, domain, id, limit, probed),
+    };
+  }
+
+  /**
+   * Read-only provider for stateless ad-hoc Quick-Draft sessions.
+   * Enforces strict privacyDomain isolation, zero cross-contact private memories,
+   * and 4-tier work dashboard ACL (ephemeral contact has allowedProjectIds = []).
+   */
+  forEphemeralQuickDraft(contact: Contact, channel: Channel): ReadonlyDataProvider {
+    const domain = channel.privacyDomain;
+    return {
+      getRecentThread: async () => [],
+      searchChatHistory: async () => [],
+      getContactProfile: async () => contact,
+      searchMemories: (q, _domain, _id, types, limit) =>
+        this.searchMemories(q, domain, undefined, types, limit),
+      // Never leak other contacts' verbatim replies into an unlinked ad-hoc Quick-Draft.
+      searchStyleFeedback: async () => [],
+      queryWorkDashboard: (q, _domain, _id, limit) =>
+        this.queryWorkDashboardForContact(contact, channel, q, limit, undefined, new Date()),
+    };
+  }
 
   async getRecentThread(
     contactId: string,
@@ -985,10 +1032,24 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     }
 
     const scopePlaceholders = allowedScopes.map(() => "?").join(", ");
-    const typeFilter =
-      memoryTypes && memoryTypes.length > 0
-        ? ` AND m.memory_type IN (${memoryTypes.map(() => "?").join(", ")})`
+    const requester = contactId ? this.getContactById(contactId) : null;
+    // A previous version distilled private exemplars into shared FAQ/rule
+    // memories. Keep those in the owner's library, but out of new AX prompts.
+    // Owner-authored global/domain rules and this binding's own scope remain.
+    const boundFilter =
+      requester && isWeComAxBinding(requester.channelId, requester.externalId)
+        ? ` AND (m.scope LIKE 'contact:%' OR (
+          NOT EXISTS (SELECT 1 FROM learning_suggestions s WHERE s.status='accepted'
+            AND s.title=m.title AND s.content=m.content)
+          AND m.id NOT IN (SELECT COALESCE(json_extract(detail_json,'$.appliedMemoryId'),'')
+            FROM audit_logs WHERE event_type='learning_suggestion_accepted' AND json_valid(detail_json))
+        ))`
         : "";
+    const typeFilter =
+      boundFilter +
+      (memoryTypes && memoryTypes.length > 0
+        ? ` AND m.memory_type IN (${memoryTypes.map(() => "?").join(", ")})`
+        : "");
     const typeParams = memoryTypes && memoryTypes.length > 0 ? memoryTypes : [];
 
     const trimmedQuery = query.trim();
@@ -1174,46 +1235,27 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   }
 
   async searchStyleFeedback(
-    relationTag: RelationTag,
+    _relationTag: RelationTag,
     privacyDomain: PrivacyDomain,
     contactId?: string,
     limit: number = 5,
   ): Promise<StyleFeedback[]> {
     const safeLimit = Math.max(1, Math.min(limit, 20));
     const fetchLimit = safeLimit * 4;
-    const rows = (
-      contactId
-        ? this.db
-            .prepare(
-              `
-              SELECT sf.*
-              FROM style_feedback sf
-              INNER JOIN contacts c ON c.id = sf.contact_id
-              INNER JOIN channels ch ON ch.id = c.channel_id
-              WHERE ch.privacy_domain = ?
-                AND (sf.contact_id = ? OR sf.relation_tag = ?)
-              ORDER BY CASE WHEN sf.contact_id = ? THEN 0 ELSE 1 END, sf.created_at DESC
-              LIMIT ?
-            `,
-            )
-            .all(privacyDomain, contactId, relationTag, contactId, fetchLimit)
-        : this.db
-            .prepare(
-              `
-              SELECT sf.*
-              FROM style_feedback sf
-              INNER JOIN contacts c ON c.id = sf.contact_id
-              INNER JOIN channels ch ON ch.id = c.channel_id
-              WHERE ch.privacy_domain = ?
-                AND sf.relation_tag = ?
-              ORDER BY sf.created_at DESC
-              LIMIT ?
-            `,
-            )
-            .all(privacyDomain, relationTag, fetchLimit)
-    ) as Record<string, unknown>[];
-
     const requestingContact = contactId ? this.getContactById(contactId) : null;
+    // Raw edits contain names, promises and private details. Only the same
+    // conversation may reuse them, even for identical role and domain tags.
+    if (!requestingContact || !contactId) return [];
+    const rows = this.db.prepare(`
+      SELECT sf.*
+      FROM style_feedback sf
+      INNER JOIN contacts c ON c.id = sf.contact_id
+      INNER JOIN channels ch ON ch.id = c.channel_id
+      WHERE ch.privacy_domain = ? AND sf.contact_id = ?
+      ORDER BY sf.created_at DESC
+      LIMIT ?
+    `).all(privacyDomain, contactId, fetchLimit) as Record<string, unknown>[];
+
     const requestingChannel = requestingContact
       ? this.getChannelById(requestingContact.channelId)
       : null;
@@ -1247,23 +1289,87 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   // ── Safety, Atomic Claim & Recovery Queries ─────────────────────────────────
 
   /**
-   * P0-1: Atomic SQLite claim transitioning an action into `'sending'` iff its current status
-   * is in `allowedStatuses`. Guarantees strictly one caller wins a race.
+   * The original AX partial unique index is also the durable dispatch claim
+   * for other adapters. Keep its on-disk name for existing installations.
+   * A legacy action with no trigger can only be claimed by action ID. Native
+   * AX additionally requires the exact latest inbound, in local arrival order.
    */
-  claimActionForDispatch(id: string, allowedStatuses: ActionStatus[]): boolean {
+  claimActionForDispatch(
+    id: string,
+    allowedStatuses: ActionStatus[],
+    expectedUpdatedAt?: string,
+  ): boolean {
     if (allowedStatuses.length === 0) return false;
+    const action = this.getPendingActionById(id, false);
+    if (!action) return false;
+    const contact = this.getContactById(action.contactId);
+    if (!contact || contact.channelId !== action.channelId) return false;
+    const native = isWeComAxBinding(contact.channelId, contact.externalId);
     const placeholders = allowedStatuses.map(() => "?").join(", ");
-    const now = new Date().toISOString();
-    const res = this.db
+    const result = this.db.prepare(`
+      UPDATE OR IGNORE pending_actions
+      SET status='sending', updated_at=?, ax_claimed=(trigger_external_msg_id IS NOT NULL)
+      WHERE id=? AND status IN (${placeholders}) AND ax_claimed=0 AND updated_at=?
+        AND (?=0 OR trigger_external_msg_id=(
+          SELECT CASE WHEN direction='inbound' THEN external_msg_id ELSE NULL END
+          FROM messages WHERE contact_id=pending_actions.contact_id ORDER BY rowid DESC LIMIT 1
+        ))
+    `).run(
+      nextActionVersion(action.updatedAt),
+      id,
+      ...allowedStatuses,
+      expectedUpdatedAt ?? action.updatedAt,
+      Number(native),
+    );
+    return result.changes === 1;
+  }
+
+  isLegacyAxHistory(contactId: string): boolean {
+    return !!this.db
       .prepare(
-        `
-        UPDATE pending_actions
-        SET status = 'sending', updated_at = ?
-        WHERE id = ? AND status IN (${placeholders})
-      `,
+        `SELECT 1 FROM messages WHERE contact_id=? AND json_valid(raw_meta_json)
+         AND json_extract(raw_meta_json,'$.source') IN ('wecom_native_ax','wecom_archive_import') LIMIT 1`,
       )
-      .run(now, id, ...allowedStatuses);
-    return Number(res.changes ?? 0) === 1;
+      .get(contactId);
+  }
+
+  hasUnresolvedSend(contactId: string): boolean {
+    return !!this.db
+      .prepare(
+        `SELECT 1 FROM pending_actions WHERE contact_id=? AND ax_claimed=1
+      AND status IN ('sending','failed') LIMIT 1`,
+      )
+      .get(contactId);
+  }
+
+  hasDispatchClaim(contactId: string, trigger: string): boolean {
+    return !!this.db
+      .prepare(
+        "SELECT 1 FROM pending_actions WHERE contact_id=? AND trigger_external_msg_id=? AND ax_claimed=1",
+      )
+      .get(contactId, trigger);
+  }
+
+  releaseUnattemptedClaim(id: string) {
+    this.db
+      .prepare("UPDATE pending_actions SET ax_claimed=0 WHERE id=? AND status IN ('failed','pending','expired') AND ax_claimed=1")
+      .run(id);
+  }
+
+  // Retry secondary cleanup after a crash between receipt commit and UI refresh.
+  expireDraftsWithDispatchClaim(): void {
+    this.db.prepare(`
+      UPDATE pending_actions AS draft
+      SET status='expired', buffer_send_at=NULL, updated_at=?, uncertainty_reason=?
+      WHERE draft.status IN ('pending','buffering')
+        AND draft.ax_claimed=0 AND draft.trigger_external_msg_id IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM pending_actions AS decision
+          WHERE decision.contact_id=draft.contact_id AND decision.ax_claimed=1
+            AND decision.trigger_external_msg_id=draft.trigger_external_msg_id
+            AND decision.status IN ('approved','auto_sent','failed')
+        )
+    `).run(new Date().toISOString(), "这条来信已有发送记录，请查看原会话。");
   }
 
   listStaleInflightActions(): PendingAction[] {
@@ -1312,6 +1418,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     channelId: string,
     displayName: string,
     disambiguationHint: string,
+    externalId?: string,
   ): boolean {
     const normalizedName = displayName.trim().toLowerCase();
     const rows = this.db
@@ -1319,11 +1426,19 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         `
         SELECT *
         FROM contacts
-        WHERE channel_id = ? AND LOWER(TRIM(display_name)) = ?
+        WHERE channel_id = ? AND LOWER(TRIM(display_name)) = ? ORDER BY rowid DESC
       `,
       )
       .all(channelId, normalizedName) as Record<string, unknown>[];
 
+    if (externalId && isWeComAxBinding(channelId, externalId)) {
+      // Only the latest binding is a candidate. Historical records are not
+      // live matches. The bridge must independently verify the visible rows.
+      const latest = rows.find((r) => isWeComAxBinding(channelId, String(r.external_id)));
+      return (
+        !latest || latest.external_id !== externalId || latest.disambiguation_hint !== disambiguationHint
+      );
+    }
     if (rows.length < 2) {
       return false;
     }
@@ -1529,6 +1644,16 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
 
   upsertContact(input: UpsertContactInput): Contact {
     const existing = this.getContactByExternalId(input.channelId, input.externalId);
+    const bound = isWeComAxBinding(input.channelId, input.externalId);
+    if (
+      bound &&
+      existing &&
+      (input.displayName !== existing.displayName ||
+        (input.disambiguationHint ?? "") !== existing.disambiguationHint ||
+        (input.chatType ?? existing.chatType) !== existing.chatType)
+    ) {
+      throw new WorkValidationError("企微会话身份已变化，请等待新的会话绑定。");
+    }
     const now = new Date().toISOString();
 
     if (existing) {
@@ -1544,6 +1669,13 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         nextHint !== existing.disambiguationHint ||
         nextChatType !== existing.chatType
       ) {
+        if (
+          existing.channelId === "wecom-local" &&
+          (existing.externalId.trim() === existing.displayName.trim() ||
+            this.isLegacyAxHistory(existing.id))
+        ) {
+          throw new WorkValidationError("不能用新身份覆盖企微历史联系人。请等待新的会话绑定。");
+        }
         this.db
           .prepare(
             `
@@ -1560,7 +1692,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
 
     const channel = this.getChannelById(input.channelId);
     const id = `ct_${randomUUID().slice(0, 12)}`;
-    const defaultMode = input.replyMode ?? channel?.defaultMode ?? "draft";
+    const defaultMode = bound ? "draft" : (input.replyMode ?? channel?.defaultMode ?? "draft");
 
     this.db
       .prepare(
@@ -1583,7 +1715,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         defaultMode,
         input.tonePreset ?? "natural",
         input.customInstructions ?? "",
-        input.autoWhitelist ? 1 : 0,
+        !bound && input.autoWhitelist ? 1 : 0,
         now,
         now,
       );
@@ -1595,6 +1727,17 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const existing = this.getContactById(id);
     if (!existing) return null;
 
+    if (
+      existing.channelId === "wecom-local" &&
+      (isWeComAxBinding(existing.channelId, existing.externalId) ||
+        existing.externalId.trim() === existing.displayName.trim() ||
+        this.isLegacyAxHistory(existing.id)) &&
+      ((patch.displayName !== undefined && patch.displayName !== existing.displayName) ||
+        (patch.disambiguationHint !== undefined &&
+          patch.disambiguationHint !== existing.disambiguationHint))
+    ) {
+      throw new WorkValidationError("企微会话名称与部门来自本机绑定，不能手动改写。");
+    }
     let nextAllowedProjects = existing.allowedProjectIds;
     if (patch.allowedProjectIds !== undefined) {
       const channel = this.getChannelById(existing.channelId);
@@ -1754,9 +1897,34 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     return mapMessageRow(row);
   }
 
-  updateMessagesBatchId(messageIds: string[], batchId: string): void {
+  queueDraftMessage(messageId: string): void {
+    this.db.prepare("INSERT INTO draft_queue(message_id) VALUES (?)").run(messageId);
+  }
+
+  listQueuedDraftMessages(): Message[] {
+    const rows = this.db.prepare(`
+      SELECT m.* FROM draft_queue q JOIN messages m ON m.id=q.message_id
+      ORDER BY m.rowid
+    `).all() as Record<string, unknown>[];
+    return rows.map(mapMessageRow);
+  }
+
+  // A completed draft or a native reply covers the earlier unfinished
+  // messages for this contact. Never clear a newer arrival during inference.
+  finishDraftsThrough(contactId: string, messageId: string): void {
+    this.db.prepare(`
+      DELETE FROM draft_queue WHERE message_id IN (
+        SELECT m.id FROM draft_queue q JOIN messages m ON m.id=q.message_id
+        WHERE m.contact_id=? AND m.rowid <= (SELECT rowid FROM messages WHERE id=?)
+      )
+    `).run(contactId, messageId);
+  }
+
+  updateMessagesBatchId(messageIds: string[], batchId: string, preserveExisting = false): void {
     if (messageIds.length === 0) return;
-    const stmt = this.db.prepare("UPDATE messages SET batch_id = ? WHERE id = ?");
+    const stmt = this.db.prepare(
+      "UPDATE messages SET batch_id = ? WHERE id = ?" + (preserveExisting ? " AND batch_id IS NULL" : ""),
+    );
     for (const id of messageIds) {
       stmt.run(batchId, id);
     }
@@ -1807,6 +1975,20 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     };
   }
 
+  // Keep inbound acceptance and dispatch receipts atomic. Publish events
+  // only after the corresponding synchronous operation returns.
+  transaction<T>(write: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = write();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
   createPendingAction(input: CreatePendingActionInput): PendingAction {
     const id = input.id ?? `act_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
@@ -1815,12 +1997,12 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       .prepare(
         `
         INSERT INTO pending_actions (
-          id, channel_id, contact_id, trigger_batch_id, trigger_summary,
+          id, channel_id, contact_id, trigger_batch_id, trigger_external_msg_id, trigger_summary,
           execution_path, tool_trace_json, risk_level, confidence, uncertainty_reason,
           policy_hits_json, citations_json, draft_candidates, selected_draft,
           status, buffer_send_at, final_sent_text, external_sent_id,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
       `,
       )
       .run(
@@ -1828,6 +2010,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         input.channelId,
         input.contactId,
         input.triggerBatchId,
+        input.triggerExternalMsgId ?? null,
         input.triggerSummary,
         input.executionPath,
         JSON.stringify(input.toolTrace),
@@ -1934,7 +2117,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   listOpenActionsForContact(contactId: string): PendingAction[] {
     const rows = this.db
       .prepare(
-        "SELECT * FROM pending_actions WHERE contact_id = ? AND status IN ('pending', 'buffering') ORDER BY created_at ASC",
+        "SELECT * FROM pending_actions WHERE contact_id = ? AND status IN ('pending', 'buffering') ORDER BY created_at ASC, rowid ASC",
       )
       .all(contactId) as Record<string, unknown>[];
     return rows.map(mapPendingActionRow);
@@ -1944,7 +2127,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const existing = this.getPendingActionById(id, false);
     if (!existing) return null;
 
-    const now = new Date().toISOString();
+    const now = nextActionVersion(existing.updatedAt);
     this.db
       .prepare(
         `
@@ -2003,7 +2186,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     }
 
     const placeholders = allowedStatuses.map(() => "?").join(", ");
-    const now = new Date().toISOString();
+    const now = nextActionVersion(existing.updatedAt);
     const versionClause = expectedUpdatedAt !== undefined ? " AND updated_at = ?" : "";
     const params: Array<string | number | null> = [
       patch.executionPath ?? existing.executionPath,
@@ -3606,6 +3789,27 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     if (!contact) return [];
     const channel = this.getChannelById(contact.channelId);
     if (!channel || channel.privacyDomain !== privacyDomain) return [];
+
+    return this.queryWorkDashboardForContact(
+      contact,
+      channel,
+      query,
+      limit,
+      probedWorkItemIds,
+      now,
+    );
+  }
+
+  async queryWorkDashboardForContact(
+    contact: Contact,
+    channel: Channel,
+    query: string,
+    limit: number = 5,
+    probedWorkItemIds?: Set<string>,
+    now: Date = new Date(),
+  ): Promise<WorkProgressCardForPrompt[]> {
+    if (contact.channelId !== channel.id) return [];
+    const privacyDomain = channel.privacyDomain;
 
     const settings = this.getSettings();
     const trust = this.buildWorkBoardTrustHeader(now);

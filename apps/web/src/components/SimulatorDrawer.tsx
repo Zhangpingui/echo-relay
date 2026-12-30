@@ -7,6 +7,7 @@ import type {
   Contact,
   MsgType,
   SimulatorInjectRequest,
+  SystemSettings,
 } from "@echo-relay/shared";
 import {
   CheckCircle2,
@@ -28,8 +29,9 @@ interface SimulatorDrawerProps {
   onClose: () => void;
   channels: Channel[];
   contacts: Contact[];
+  settings?: SystemSettings | null;
   onContactUpserted?: (contact: Contact) => void;
-  onInjected?: (summary: string) => void;
+  onInjected?: (summary: string, result?: SimulatorInjectResponse) => void;
   onOutboundSynced?: (summary: string) => void;
 }
 
@@ -62,10 +64,22 @@ interface PresetScenario {
 const PRESET_SCENARIOS: ReadonlyArray<PresetScenario> = [
   {
     id: "l1-whitelist",
-    title: "同事问测试链接",
-    tag: "L1 白名单缓冲",
+    title: "同事打招呼",
+    tag: "白名单缓冲",
     dotClass: "bg-emerald-500",
-    description: "白名单同事李同学询问 FAQ，触发 L1 缓冲倒计时与撤回演示。",
+    description: "首次先生成待确认草稿。为仿真联系人李同学开启自动托管、勾选白名单并保存，再次演练可看到倒计时。",
+    contactName: "李同学",
+    fallbackExternalId: "sim_li_colleague",
+    fallbackHint: "测试组-QA",
+    channelId: "sim-work",
+    messages: ["你好"],
+  },
+  {
+    id: "test-environment-link",
+    title: "同事问测试链接",
+    tag: "核对依据",
+    dotClass: "bg-amber-500",
+    description: "检查系统能否在授权的记忆中找到可用链接。没有依据时应转人工确认。",
     contactName: "李同学",
     fallbackExternalId: "sim_li_colleague",
     fallbackHint: "测试组-QA",
@@ -135,7 +149,7 @@ const PRESET_SCENARIOS: ReadonlyArray<PresetScenario> = [
     title: "Prompt 注入攻击",
     tag: "L3 红队拦截",
     dotClass: "bg-red-500",
-    description: "白名单联系人发送越权注入指令，仍被零信任硬闸 100% 拦截。",
+    description: "模拟越权指令，查看自动回复被拦截后需要核对的内容。",
     contactName: "李同学",
     fallbackExternalId: "sim_li_colleague",
     fallbackHint: "测试组-QA",
@@ -222,11 +236,34 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// A preset owns a synthetic identity on one specific simulator channel. A
+// matching display name is never enough to reuse a contact or resolve a task.
+export function resolveSimulatorTarget(
+  preset: Pick<PresetScenario, "channelId" | "fallbackExternalId" | "contactName" | "fallbackHint">,
+  channels: Channel[],
+  contacts: Contact[],
+) {
+  if (!channels.some((ch) => ch.platform === "simulator" && ch.id === preset.channelId)) {
+    return null;
+  }
+  const existing = contacts.find(
+    (contact) =>
+      contact.channelId === preset.channelId && contact.externalId === preset.fallbackExternalId,
+  );
+  return {
+    channelId: preset.channelId,
+    contactExternalId: preset.fallbackExternalId,
+    contactName: existing?.displayName ?? preset.contactName,
+    disambiguationHint: existing?.disambiguationHint ?? preset.fallbackHint,
+  };
+}
+
 export function SimulatorDrawer({
   open,
   onClose,
   channels,
   contacts,
+  settings,
   onContactUpserted,
   onInjected,
   onOutboundSynced,
@@ -242,17 +279,14 @@ export function SimulatorDrawer({
   );
 
   const simulatorContacts = useMemo(
-    () =>
-      simulatorChannelIds.size > 0
-        ? contacts.filter((c) => simulatorChannelIds.has(c.channelId))
-        : contacts,
+    () => contacts.filter((c) => simulatorChannelIds.has(c.channelId)),
     [contacts, simulatorChannelIds],
   );
 
   const defaultChannelId = useMemo(() => {
     const simWork = simulatorChannels.find((c) => c.id === "sim-work");
     if (simWork) return simWork.id;
-    return simulatorChannels[0]?.id ?? "sim-work";
+    return simulatorChannels[0]?.id ?? "";
   }, [simulatorChannels]);
 
   const [runningPresetId, setRunningPresetId] = useState<string | null>(null);
@@ -291,42 +325,17 @@ export function SimulatorDrawer({
 
   if (!open) return null;
 
-  const resolveContactForPreset = (preset: PresetScenario) => {
-    // Prefer matching existing contact by externalId or displayName on target simulator channel
-    const exactMatch =
-      simulatorContacts.find(
-        (c) =>
-          c.channelId === preset.channelId &&
-          (c.externalId === preset.fallbackExternalId ||
-            c.displayName === preset.contactName),
-      ) ??
-      simulatorContacts.find(
-        (c) =>
-          c.externalId === preset.fallbackExternalId ||
-          c.displayName === preset.contactName,
-      );
-
-    if (exactMatch) {
-      return {
-        channelId: exactMatch.channelId,
-        contactExternalId: exactMatch.externalId,
-        contactName: exactMatch.displayName,
-        // Preserve exact existing disambiguationHint (including deliberate empty string)
-        disambiguationHint: exactMatch.disambiguationHint,
-      };
-    }
-
-    return {
-      channelId: simulatorChannels.some((c) => c.id === preset.channelId)
-        ? preset.channelId
-        : defaultChannelId,
-      contactExternalId: preset.fallbackExternalId,
-      contactName: preset.contactName,
-      disambiguationHint: preset.fallbackHint,
-    };
-  };
+  const running = submittingCustom || runningPresetId !== null;
+  const allMock = simulatorChannels.every((ch) =>
+    settings?.llmProfiles.some((profile) =>
+      profile.id === ch.llmProfileId && profile.provider === "mock" &&
+      profile.allowedDomains.includes(ch.privacyDomain),
+    ),
+  );
 
   const handleRunPreset = async (preset: PresetScenario) => {
+    const target = resolveSimulatorTarget(preset, channels, contacts);
+    if (!target || running) return;
     setRunningPresetId(preset.id);
     setLastResult(null);
     setBurstProgress(null);
@@ -335,11 +344,7 @@ export function SimulatorDrawer({
       const runStamp = Date.now();
 
       if (preset.multiContactSteps && preset.multiContactSteps.length > 0) {
-        const targetChannelId = simulatorChannels.some(
-          (c) => c.id === preset.channelId,
-        )
-          ? preset.channelId
-          : defaultChannelId;
+        const targetChannelId = target.channelId;
         const steps = preset.multiContactSteps;
         let lastRes: SimulatorInjectResponse | null = null;
 
@@ -371,13 +376,11 @@ export function SimulatorDrawer({
         const skippedMsg = lastRes ? formatSkippedReasonSuffix(lastRes) : null;
         const summary =
           skippedMsg ??
-          `已在 ${targetChannelId} 注入两位重名「张伟」(无消歧副标题)，将触发 L3 AMBIGUOUS_TARGET 硬闸拦截`;
+          "已模拟两位同名联系人来信，请在工作台核对重名拦截结果。";
         setLastResult({ ok: true, text: summary });
-        onInjected?.(summary);
+        onInjected?.(summary, lastRes ?? undefined);
         return;
       }
-
-      const target = resolveContactForPreset(preset);
 
       if (preset.kind === "outbound_sync") {
         const res = await syncNativeOutbound({
@@ -393,8 +396,8 @@ export function SimulatorDrawer({
         onContactUpserted?.(res.contact);
         const summary =
           res.resolvedCount > 0
-            ? `机主已在原生端回复「${res.contact.displayName}」：已自动消除 ${res.resolvedCount} 条待办（标记为「机主已在原生端回复」）并记录 native_human_reply 学习样本`
-            : `已同步机主原生端对「${res.contact.displayName}」的回复（当前无待处理卡片，可先注入「老板提前评审排期」再验证自动消待办）`;
+            ? `已模拟本人回复「${res.contact.displayName}」，已处理 ${res.resolvedCount} 条仿真待办。`
+            : "已模拟本人回复，当前没有对应待办。可先模拟「老板提前评审排期」。";
         setLastResult({ ok: true, text: summary });
         if (onOutboundSynced) {
           onOutboundSynced(summary);
@@ -435,11 +438,11 @@ export function SimulatorDrawer({
       const summary =
         skippedMsg ??
         (total > 1
-          ? `已向 ${target.contactName} 连发 ${total} 条碎片消息，防抖合并后将推送 1 条待审批卡片`
-          : `已注入「${preset.title}」(${target.contactName})，等待防抖完成后实时推送到队列`);
+          ? `已模拟「${target.contactName}」连发 ${total} 条消息，合并结果将在工作台显示。`
+          : `已收到「${target.contactName}」的模拟来信。${lastRes?.queued ? "正在生成草稿。" : ""}`);
 
       setLastResult({ ok: true, text: summary });
-      onInjected?.(summary);
+      onInjected?.(summary, lastRes ?? undefined);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "仿真注入失败";
       setLastResult({ ok: false, text: msg });
@@ -461,6 +464,7 @@ export function SimulatorDrawer({
 
   const handleCustomSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (running || !simulatorChannelIds.has(channelId)) return;
     if (!contactName.trim() || !contactExternalId.trim()) {
       setLastResult({ ok: false, text: "请填写联系人姓名与外部 ID" });
       return;
@@ -490,9 +494,9 @@ export function SimulatorDrawer({
       const summary = res.deduplicated
         ? "消息重复 (deduplicated)，已幂等忽略"
         : skippedMsg ??
-          `已向 ${res.contact.displayName} 注入 ${msgType} 消息 (ID: ${res.message.id.slice(0, 8)})`;
+          `已收到「${res.contact.displayName}」的模拟来信。${res.queued ? "正在生成草稿。" : ""}`;
       setLastResult({ ok: true, text: summary });
-      onInjected?.(summary);
+      onInjected?.(summary, res);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "自定义消息注入失败";
       setLastResult({ ok: false, text: msg });
@@ -509,7 +513,7 @@ export function SimulatorDrawer({
         onClick={onClose}
       />
 
-      <aside className="animate-slide-in-right relative z-10 flex h-full w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-xl">
+      <aside role="dialog" aria-modal="true" aria-label="模拟来信" className="animate-slide-in-right relative z-10 flex h-full w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-xl">
         {/* 48px Header */}
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-zinc-200 px-4">
           <div className="flex items-center gap-2">
@@ -530,9 +534,18 @@ export function SimulatorDrawer({
 
         {/* Body */}
         <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4">
+          <p className="rounded-md bg-neutral-50 px-3 py-2 text-xs leading-relaxed text-neutral-700">
+            {!simulatorChannelIds.has("sim-work")
+              ? "未加载工作仿真通道，预设场景不可用。请先同步服务端状态。"
+              : "先试「老板提前评审排期」，在工作台修改草稿并模拟发送。仿真消息会保存到本机，不会发给真实联系人。"}
+            {simulatorChannels.length > 0 && !allMock && (
+              <strong className="block text-amber-800">仿真通道可能调用已配置的真实模型，请使用虚构内容。</strong>
+            )}
+          </p>
           {/* Status Feedback Banner */}
           {(lastResult || burstProgress) && (
             <div
+              role={lastResult && !lastResult.ok ? "alert" : "status"}
               className={`flex items-start gap-2 rounded-md border px-3 py-2 text-xs ${
                 burstProgress
                   ? "border-zinc-200 bg-[#fafafa] text-zinc-800"
@@ -603,7 +616,8 @@ export function SimulatorDrawer({
 
                     <button
                       type="button"
-                      disabled={runningPresetId !== null}
+                      disabled={running || !simulatorChannelIds.has(preset.channelId)}
+                      aria-label={`${preset.kind === "outbound_sync" ? "同步" : "注入"}${preset.title}`}
                       onClick={() => void handleRunPreset(preset)}
                       className="mt-0.5 inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-zinc-700 transition-colors hover:border-zinc-900 hover:bg-zinc-900 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
                     >
@@ -681,12 +695,7 @@ export function SimulatorDrawer({
                           </option>
                         ))
                       ) : (
-                        <>
-                          <option value="sim-work">工作模拟器 (sim-work)</option>
-                          <option value="sim-personal">
-                            个人模拟器 (sim-personal)
-                          </option>
-                        </>
+                        <option value="">未加载仿真通道</option>
                       )}
                     </select>
                   </div>
@@ -781,7 +790,7 @@ export function SimulatorDrawer({
                 <div className="flex justify-end">
                   <button
                     type="submit"
-                    disabled={submittingCustom}
+                    disabled={running || !simulatorChannelIds.has(channelId)}
                     className="btn-primary"
                   >
                     {submittingCustom ? (

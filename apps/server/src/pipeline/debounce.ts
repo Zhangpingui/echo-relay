@@ -6,6 +6,7 @@ export interface DebouncedBatch {
   contactId: string;
   batchId: string;
   messages: Message[];
+  manualReview?: boolean;
 }
 
 interface PendingBucket {

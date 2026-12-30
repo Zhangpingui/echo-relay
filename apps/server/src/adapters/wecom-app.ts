@@ -1,7 +1,6 @@
-import { randomUUID } from "node:crypto";
 import type { MsgType, WeComAppConnectRequest } from "@echo-relay/shared";
 import { HttpStatusError, type IngestMessageInput } from "../pipeline/orchestrator.js";
-import type { ChannelAdapter, SendMessageParams, SendMessageResult } from "./base.js";
+import { unknownSendOutcome, type ChannelAdapter, type SendMessageParams, type SendMessageResult } from "./base.js";
 
 const WECOM_API_BASE = "https://qyapi.weixin.qq.com";
 const WECOM_HTTP_TIMEOUT_MS = 10_000;
@@ -81,6 +80,8 @@ export class WeComAppAdapter implements ChannelAdapter {
   private readonly fetchFn?: typeof fetch;
   private cachedToken: CachedAccessToken | null = null;
   private connected = false;
+  private generation = 0;
+  private connectAttempt = 0;
 
   constructor(options: WeComAppAdapterOptions = {}) {
     this.corpId = options.corpId ?? process.env.WECOM_CORP_ID;
@@ -133,7 +134,7 @@ export class WeComAppAdapter implements ChannelAdapter {
       const expiresInSec = typeof json.expires_in === "number" && json.expires_in > 0 ? json.expires_in : 7200;
       return {
         token: json.access_token,
-        expiresAtMs: Date.now() + Math.max(60, expiresInSec - 300) * 1000,
+        expiresAtMs: Date.now() + Math.max(0, expiresInSec - Math.min(300, expiresInSec / 2)) * 1000,
       };
     } catch (err) {
       if (err instanceof HttpStatusError) throw err;
@@ -151,7 +152,9 @@ export class WeComAppAdapter implements ChannelAdapter {
     if (!forceRefresh && this.cachedToken && Date.now() < this.cachedToken.expiresAtMs) {
       return this.cachedToken.token;
     }
+    const generation = this.generation;
     const fresh = await this.fetchAccessToken(this.corpId, this.corpSecret);
+    if (generation !== this.generation) throw new HttpStatusError(409, "企业微信应用连接已变更");
     this.cachedToken = fresh;
     return fresh.token;
   }
@@ -160,11 +163,14 @@ export class WeComAppAdapter implements ChannelAdapter {
     ok: true;
     tokenExpiresAt: string | null;
   }> {
+    const attempt = ++this.connectAttempt;
     let tokenInfo: CachedAccessToken | null = null;
     if (req.validateRemote !== false) {
-      tokenInfo = await this.fetchAccessToken(req.corpId, req.corpSecret);
+      tokenInfo = await this.fetchAccessToken(req.corpId.trim(), req.corpSecret.trim());
     }
 
+    if (attempt !== this.connectAttempt) throw new HttpStatusError(409, "企业微信应用连接已取消");
+    this.generation++;
     this.corpId = req.corpId.trim();
     this.agentId = req.agentId.trim();
     this.corpSecret = req.corpSecret.trim();
@@ -180,6 +186,8 @@ export class WeComAppAdapter implements ChannelAdapter {
   }
 
   disconnect(): void {
+    this.connectAttempt++;
+    this.generation++;
     this.cachedToken = null;
     this.connected = false;
   }
@@ -229,17 +237,20 @@ export class WeComAppAdapter implements ChannelAdapter {
       pickString(data, "SenderName", "senderName", "sender_name") ?? fromUserName;
     const msgId = pickString(data, "MsgId", "msgId", "msg_id");
     const agentId = pickString(data, "AgentID", "agentId", "agent_id");
+    // Retry deliveries must carry the same platform ID and belong to this application.
+    if (!msgId || (agentId && this.agentId && agentId !== this.agentId) ||
+        (toUserName && this.corpId && toUserName !== this.corpId)) return null;
     const rawContent = pickString(data, "Content", "content", "text") ?? "";
 
     const rawCreateTime = Number(pickString(data, "CreateTime", "createTime", "create_time"));
     const timestamp =
-      Number.isFinite(rawCreateTime) && rawCreateTime > 0
+      Number.isFinite(rawCreateTime) && rawCreateTime > 0 && rawCreateTime <= 8.64e15
         ? new Date(rawCreateTime < 1e11 ? rawCreateTime * 1000 : rawCreateTime).toISOString()
         : new Date().toISOString();
 
     return {
       channelId,
-      externalMsgId: msgId ?? `wecom_cb_${randomUUID().slice(0, 12)}`,
+      externalMsgId: msgId,
       chatType: chatId ? "group" : "direct",
       contactExternalId: chatId ?? fromUserName,
       contactName: chatId ? `企微群聊(${chatId})` : senderName,
@@ -260,7 +271,7 @@ export class WeComAppAdapter implements ChannelAdapter {
   private async dispatchTextMessage(
     accessToken: string,
     params: SendMessageParams,
-  ): Promise<{ ok: boolean; errcode?: number; errmsg?: string; msgid?: string; status: number }> {
+  ): Promise<SendMessageResult & { errcode?: number }> {
     const fetchImpl = this.getFetch();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), WECOM_HTTP_TIMEOUT_MS);
@@ -287,14 +298,27 @@ export class WeComAppAdapter implements ChannelAdapter {
         errcode?: number;
         errmsg?: string;
         msgid?: string;
+        invaliduser?: string;
+        unlicenseduser?: string;
       };
-      return {
-        ok: res.ok && json.errcode === 0,
-        errcode: json.errcode,
-        errmsg: json.errmsg,
-        msgid: json.msgid,
-        status: res.status,
-      };
+      if (!Number.isInteger(json.errcode)) return unknownSendOutcome();
+      if (json.errcode !== 0) {
+        return {
+          ok: false, externalSentId: null, errcode: json.errcode,
+          errorCode: `WECOM_ERR_${json.errcode}`,
+          errorMessage: json.errmsg ?? "企业微信官方应用消息发送失败",
+        };
+      }
+      if (json.invaliduser?.trim() || json.unlicenseduser?.trim()) {
+        return {
+          ok: false, externalSentId: null, errorCode: "WECOM_INVALID_RECIPIENT",
+          errorMessage: "企业微信拒绝了该收件人，请检查成员身份与应用可见范围。",
+        };
+      }
+      if (!res.ok || typeof json.msgid !== "string" || !json.msgid.trim()) return unknownSendOutcome();
+      return { ok: true, externalSentId: json.msgid, errorCode: null, errorMessage: null };
+    } catch {
+      return unknownSendOutcome();
     } finally {
       clearTimeout(timer);
     }
@@ -310,32 +334,36 @@ export class WeComAppAdapter implements ChannelAdapter {
       };
     }
 
-    try {
-      let accessToken = await this.getValidAccessToken(false);
-      let result = await this.dispatchTextMessage(accessToken, params);
-
-      // Retry once with a fresh token if WeCom reports invalid/expired access_token
-      if (!result.ok && (result.errcode === 40014 || result.errcode === 42001)) {
-        this.cachedToken = null;
-        accessToken = await this.getValidAccessToken(true);
-        result = await this.dispatchTextMessage(accessToken, params);
-      }
-
-      if (!result.ok) {
-        return {
-          ok: false,
-          externalSentId: null,
-          errorCode: `WECOM_ERR_${result.errcode ?? result.status}`,
-          errorMessage: result.errmsg ?? "企业微信官方应用消息发送失败",
-        };
-      }
-
+    // /message/send accepts a pipe-delimited recipient list or @all. This adapter
+    // represents one direct contact only, never a broadcast or an app group.
+    const recipient = params.contact.externalId.trim();
+    if (params.contact.chatType !== "direct" || !recipient || recipient.includes("|") ||
+        recipient.toLowerCase() === "@all") {
       return {
-        ok: true,
-        externalSentId: result.msgid ?? `wecom_app_${randomUUID().slice(0, 12)}`,
-        errorCode: null,
-        errorMessage: null,
+        ok: false, externalSentId: null, errorCode: "WECOM_INVALID_RECIPIENT",
+        errorMessage: "企业微信应用仅支持单个成员，未执行群发或群聊发送。",
       };
+    }
+    const generation = this.generation;
+    const offline: SendMessageResult = {
+      ok: false, externalSentId: null, errorCode: "WECOM_APP_OFFLINE",
+      errorMessage: "企业微信应用已断开或切换，请重新确认连接。",
+    };
+    if (!this.connected) return offline;
+    try {
+      const accessToken = await this.getValidAccessToken();
+      if (generation !== this.generation) return offline;
+      const cancelled = params.beforeDispatch?.();
+      if (cancelled) return cancelled;
+      const result = await this.dispatchTextMessage(accessToken, params);
+      // Only these explicit token rejections prove the first call was not accepted.
+      if (result.errcode !== 40014 && result.errcode !== 42001) return result;
+      if (generation !== this.generation) return offline;
+      const refreshed = await this.getValidAccessToken(true);
+      if (generation !== this.generation) return offline;
+      const retryCancelled = params.beforeDispatch?.();
+      if (retryCancelled) return retryCancelled;
+      return this.dispatchTextMessage(refreshed, params);
     } catch (err) {
       return {
         ok: false,

@@ -5,6 +5,62 @@ export interface DesktopRuntimeConfig {
   platform: string;
 }
 
+export type ClientOs = "macos" | "windows" | "linux" | "unknown";
+
+export function detectBrowserOs(
+  userAgent?: string,
+  platformHint?: string,
+): ClientOs {
+  const hasExplicitInput =
+    userAgent !== undefined || platformHint !== undefined;
+  const rawPlatform =
+    platformHint !== undefined
+      ? platformHint
+      : !hasExplicitInput && typeof navigator !== "undefined"
+        ? ((
+            navigator as Navigator & {
+              userAgentData?: { platform?: string };
+            }
+          ).userAgentData?.platform ??
+            navigator.platform ??
+            "")
+        : "";
+  const rawUa =
+    userAgent !== undefined
+      ? userAgent
+      : !hasExplicitInput && typeof navigator !== "undefined"
+        ? (navigator.userAgent ?? "")
+        : "";
+
+  const combined = `${rawPlatform} ${rawUa}`.toLowerCase();
+  if (!combined.trim()) return "unknown";
+  if (combined.includes("mac") || combined.includes("darwin")) return "macos";
+  if (combined.includes("win")) return "windows";
+  if (combined.includes("linux") || combined.includes("x11")) return "linux";
+  return "unknown";
+}
+
+export async function getClientPlatformInfo(): Promise<{
+  os: ClientOs;
+  isDesktop: boolean;
+}> {
+  const desktopCfg = await fetchDesktopRuntimeConfig();
+  if (desktopCfg) {
+    const p = (desktopCfg.platform ?? "").toLowerCase();
+    let os: ClientOs = "unknown";
+    if (p.includes("mac") || p.includes("darwin")) os = "macos";
+    else if (p.includes("win")) os = "windows";
+    else if (p.includes("linux")) os = "linux";
+    else os = detectBrowserOs();
+    return { os, isDesktop: Boolean(desktopCfg.isDesktop) };
+  }
+  return { os: detectBrowserOs(), isDesktop: isTauriDesktop() };
+}
+
+export function formatQuickDraftShortcut(os: ClientOs): string {
+  return os === "macos" ? "⌘⇧K" : "Ctrl+Shift+K";
+}
+
 interface TauriInternalsLike {
   invoke: <T = unknown>(
     cmd: string,
@@ -46,6 +102,26 @@ export async function invokeDesktop<T>(
 
 export async function fetchDesktopRuntimeConfig(): Promise<DesktopRuntimeConfig | null> {
   return invokeDesktop<DesktopRuntimeConfig>("get_runtime_config");
+}
+
+// A hidden WebView may suspend its event stream. Showing the non-activating
+// overlay doesn't always cause focus or visibilitychange on both platforms.
+export function listenForOverlayRefresh(
+  refresh: () => void,
+  surface: EventTarget = window,
+  page: EventTarget & { readonly hidden: boolean } = document,
+): () => void {
+  const whenVisible = () => { if (!page.hidden) refresh(); };
+  surface.addEventListener("echorelay:overlay-refresh", refresh);
+  surface.addEventListener("focus", whenVisible);
+  surface.addEventListener("pageshow", whenVisible);
+  page.addEventListener("visibilitychange", whenVisible);
+  return () => {
+    surface.removeEventListener("echorelay:overlay-refresh", refresh);
+    surface.removeEventListener("focus", whenVisible);
+    surface.removeEventListener("pageshow", whenVisible);
+    page.removeEventListener("visibilitychange", whenVisible);
+  };
 }
 
 export async function setOverlayExpanded(

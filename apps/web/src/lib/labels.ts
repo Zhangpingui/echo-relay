@@ -1,6 +1,9 @@
+import { isWeComAxBinding } from "@echo-relay/shared";
 import type {
   ActionStatus,
+  AxHealth,
   AdapterType,
+  Channel,
   ChannelStatus,
   Contact,
   ExecutionPath,
@@ -16,6 +19,7 @@ import type {
   RelationTag,
   ReplyMode,
   RiskLevel,
+  SystemSettings,
   TonePreset,
   WorkItemHealth,
   WorkItemKind,
@@ -194,6 +198,7 @@ export const POLICY_HIT_LABELS: Record<PolicyHitCode, string> = {
   PROMPT_INJECTION_DETECTED: "Prompt 注入攻击拦截",
   UNSUPPORTED_MEDIA_TYPE: "未解析非文本附件",
   AMBIGUOUS_TARGET: "重名联系人目标歧义",
+  SEND_OUTCOME_UNKNOWN: "发送结果待核对，请查看原会话",
   NEGATIVE_EMOTION_RISK: "负向情绪冲突风险",
   WORKSPACE_LEAK_RISK: "工作区路径或密钥防泄密熔断",
   GLOBAL_KILL_SWITCH: "全局熔断开关已开启",
@@ -419,6 +424,85 @@ export function formatScopeLabel(
   };
 }
 
+export function needsSendVerification(action: PendingAction): boolean {
+  return (
+    action.status === "failed" && action.policyHits.some((hit) => hit.code === "SEND_OUTCOME_UNKNOWN")
+  );
+}
+
+export function actionOutcomeLabel(action: PendingAction): string {
+  if (needsSendVerification(action)) return "发送结果待核对";
+  if (action.channel?.platform === "simulator" || (!action.channel && ["sim-work", "sim-personal"].includes(action.channelId))) {
+    if (action.status === "approved" || action.status === "auto_sent") return "已模拟发送";
+    if (action.status === "resolved_by_owner") return "已模拟本人回复";
+  }
+  if (
+    (action.status === "approved" || action.status === "auto_sent") &&
+    isWeComAxBinding(action.channelId, action.contact?.externalId ?? "")
+  )
+    return "企微本机已显示";
+  return ACTION_STATUS_META[action.status].label;
+}
+
+export function hasRealModelBinding(channel: Channel, settings: SystemSettings | null): boolean {
+  return Boolean(settings?.llmProfiles.some((profile) =>
+    profile.id === channel.llmProfileId &&
+    profile.provider !== "mock" &&
+    profile.allowedDomains.includes(channel.privacyDomain),
+  ));
+}
+
+/** Explain known channel restrictions without treating a live connection as permission to send. */
+export function channelSendHold(channel: Channel): string | null {
+  if (channel.platform === "simulator") return null;
+  if (channel.id === "wechat-isolated") return "微信通道只读";
+  if (channel.status === "offline") return "消息通道未连接";
+  if (channel.adapterType !== "external_bridge") return null;
+  const caps = channel.config?.capabilities as Record<string, unknown> | undefined;
+  if (!caps || caps.send_text !== true || caps.dry_run === true ||
+    (caps.ax_guard === true && caps.dry_run !== false)) {
+    return caps?.dry_run === true || caps?.send_text === false
+      ? "本机桥处于只读模式"
+      : "本机桥尚未确认发送权限";
+  }
+  return null;
+}
+
+export function ambiguousRecipient(contact: Contact, peers: Contact[]): boolean {
+  if (isWeComAxBinding(contact.channelId, contact.externalId)) {
+    return contactBindingKind(contact, peers) === "history";
+  }
+  const name = contact.displayName.trim().toLowerCase();
+  const hint = contact.disambiguationHint.trim().toLowerCase();
+  return peers.some((other) =>
+    other.id !== contact.id && other.channelId === contact.channelId &&
+    other.displayName.trim().toLowerCase() === name &&
+    (!hint || !other.disambiguationHint.trim() || other.disambiguationHint.trim().toLowerCase() === hint),
+  );
+}
+
+export function contactBindingKind(
+  contact: Contact,
+  peers: Contact[],
+  activeExternalIds?: ReadonlySet<string> | null,
+): "history" | "bound" | "stale" | null {
+  if (contact.channelId !== "wecom-local") return null;
+  if (!isWeComAxBinding(contact.channelId, contact.externalId)) {
+    return contact.displayName === contact.externalId ? "history" : null;
+  }
+  const superseded = peers.some(
+    (other) =>
+      isWeComAxBinding(other.channelId, other.externalId) &&
+      other.displayName.trim().toLowerCase() === contact.displayName.trim().toLowerCase() &&
+      other.createdAt > contact.createdAt,
+  );
+  if (superseded) return "history";
+  if (activeExternalIds && !activeExternalIds.has(contact.externalId)) {
+    return "stale";
+  }
+  return "bound";
+}
+
 export function isActiveAction(status: ActionStatus): boolean {
   return status === "pending" || status === "buffering";
 }
@@ -483,6 +567,32 @@ export function formatDateTime(iso: string | null | undefined): string {
     second: "2-digit",
     hour12: false,
   });
+}
+
+export function weComCallbackConfigured(config?: Channel["config"]): boolean {
+  return typeof config?.callbackEnabled === "boolean"
+    ? config.callbackEnabled
+    : Boolean(config?.token && config.encodingAesKey);
+}
+
+export function bufferCountdown(
+  action: Pick<PendingAction, "status" | "createdAt" | "bufferSendAt">,
+  nowMs: number,
+  l1BufferSeconds = 8,
+) {
+  const deadline = action.bufferSendAt ? Date.parse(action.bufferSendAt) : NaN;
+  if (action.status !== "buffering" || !Number.isFinite(deadline)) {
+    return { remainingSec: 0, progressPct: 0 };
+  }
+  // The last idle tick can predate a new action. A delayed event, on the
+  // other hand, must use the original deadline, never start a fresh buffer.
+  const created = Date.parse(action.createdAt);
+  const start = Number.isFinite(created) ? created : deadline - l1BufferSeconds * 1000;
+  const remainingMs = Math.max(0, deadline - Math.max(start, nowMs));
+  return {
+    remainingSec: remainingMs / 1000,
+    progressPct: (remainingMs / Math.max(1, deadline - start)) * 100,
+  };
 }
 
 export function formatRelativeTime(iso: string | null | undefined, nowMs = Date.now()): string {
@@ -585,4 +695,40 @@ export function computeTextDiff(original: string, revised: string): {
   }
 
   return { left, right };
+}
+
+const AX_OBSERVATIONS: Record<AxHealth["status"], string> = {
+  waiting: "等待扫描",
+  observing: "最近已扫描",
+  sidebar_unavailable: "会话列表不可读",
+  identity_conflict: "同名会话已暂停",
+  gap: "上次读取有断档",
+  observation_incomplete: "部分会话待复查",
+  read_pending: "正在补读",
+};
+
+export function axDiagnosticLabels(state: {
+  bridgeOnline: boolean;
+  bridgeDryRun: boolean;
+  axProbed: boolean;
+  axAuthorized: boolean;
+  axGuardNegotiated: boolean;
+  axHealth: AxHealth | null;
+}) {
+  return {
+    connection: !state.bridgeOnline ? "未连接"
+      : state.axHealth?.ownerMode === "paired" ? "已连接 · 归档已接入"
+      : state.axHealth?.ownerMode === "standalone" ? "已连接 · 独立运行" : "已连接",
+    permission: !state.axProbed ? "未探明" : state.axAuthorized ? "已授权" : "未授权",
+    observation: state.axHealth?.ownerMode === "conflict" ? "旧桥未接入或已变更"
+      : state.axHealth ? AX_OBSERVATIONS[state.axHealth.status] : "暂无近期报告",
+    mode: !state.bridgeOnline
+      ? "桥未连接"
+      : state.axHealth?.ownerMode === "conflict" ? "已暂停操作企微"
+      : state.bridgeDryRun
+        ? "只读试运行"
+        : !state.axGuardNegotiated
+          ? "未协商本机复核"
+          : "逐条复核，自动回复另需授权",
+  };
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
+import { parseEnv } from "node:util";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -40,17 +40,8 @@ addCheck(
 
 // 3. .env & LLM API key presence (NEVER prints secret values!)
 const envPath = resolve(root, ".env");
-const envMap = {};
-if (existsSync(envPath)) {
-  for (const rawLine of readFileSync(envPath, "utf8").split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith("#")) continue;
-    const eq = line.indexOf("=");
-    if (eq > 0) {
-      envMap[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
-    }
-  }
-}
+const envMap = process.env.ECHORELAY_SKIP_DOTENV !== "true" && existsSync(envPath)
+  ? parseEnv(readFileSync(envPath, "utf8")) : {};
 const keyNames = [
   "DEEPSEEK_API_KEY",
   "DASHSCOPE_API_KEY",
@@ -116,7 +107,7 @@ if (existsSync(dbPath)) {
           hasKey = ollamaReachable;
         }
         if (hasKey) inlineRealProfiles.push(`${p.id}(${p.provider})`);
-        if (boundIds.has(p.id)) boundRealProfiles.push(p.id);
+        if (hasKey && boundIds.has(p.id)) boundRealProfiles.push(p.id);
       }
     }
   } catch (err) {
@@ -141,52 +132,46 @@ addCheck(
     : "Zero-key Mock mode active (add your API key in Settings -> LLM 模型路由 or .env)",
 );
 
-// 5. Built-in Open-Source macOS WeCom Bridge
-const builtinWeComAx = join(root, "bridges/wecom-local-bridge/dist/wecom-ax");
+// 5. Built-in Open-Source Desktop WeCom Bridge (macOS AX / Windows UIA)
+const nativeBinName = process.platform === "win32" ? "wecom-uia.exe" : "wecom-ax";
+const nativeLabel = process.platform === "win32" ? "native-uia" : "native-ax";
+const builtinWeComNative = join(root, "bridges/wecom-local-bridge/dist", nativeBinName);
 const wecomArchive = join(homedir(), ".local/share/wecom-bridge/archive/archive.db");
 const wecomCli = join(homedir(), ".local/bin/wecom");
-if (process.platform === "darwin" || existsSync(builtinWeComAx) || existsSync(wecomCli)) {
-  let axNote = "未编译内置 wecom-ax（运行 npm run build 自动编译）";
-  if (existsSync(builtinWeComAx)) {
-    try {
-      const out = execFileSync(builtinWeComAx, ["status"], { timeout: 3500, encoding: "utf8" });
-      const parsed = JSON.parse(out.trim());
-      axNote = parsed.status_summary || (parsed.ax_trusted ? "AX 已授权" : "AX 未授权");
-    } catch {
-      axNote = "wecom-ax status check failed";
-    }
-  } else if (existsSync(wecomCli)) {
-    try {
-      const out = execFileSync(wecomCli, ["status"], { timeout: 3500, encoding: "utf8" });
-      axNote = out.includes("AX权限: 已授权")
-        ? "AX 已授权"
-        : out.includes("AX权限: 未授权")
-          ? "AX 未授权 (dry-run only)"
-          : out.split("\n")[0]?.slice(0, 80) || "status ok";
-    } catch {
-      axNote = "wecom status check failed";
-    }
-  }
+if (
+  process.platform === "darwin" ||
+  process.platform === "win32" ||
+  existsSync(builtinWeComNative) ||
+  existsSync(wecomCli)
+) {
+  // Strictly non-executing: never invoke native helper or legacy CLI during preflight.
+  const axNote =
+    process.platform === "win32"
+      ? "请在消息通道中查看本机 UIA 桥状态（Windows 默认只读）"
+      : "请在消息通道中查看本机桥最近一次权限探测";
   addCheck(
     "Local WeCom Bridge",
-    axNote.includes("已授权") ? "PASS" : "INFO",
-    `native-ax=${existsSync(builtinWeComAx) ? "ready" : "not-built"}${existsSync(wecomArchive) ? " · external-archive=found" : ""} · ${axNote}`,
+    "INFO",
+    `${nativeLabel}=${existsSync(builtinWeComNative) ? "ready" : "not-built"}${process.platform !== "win32" && existsSync(wecomArchive) ? " · external-archive=found" : ""} · ${axNote}`,
   );
 }
 
 // 6. Live Server Health Check
-const apiBase = process.env.NEXT_PUBLIC_API_BASE_URL || "http://127.0.0.1:4100";
+const port = Number(process.env.PORT || envMap.PORT || 4100);
+const apiBase = "http://127.0.0.1:" + port;
 try {
-  const res = await fetch(`${apiBase}/api/v1/channels`, { signal: AbortSignal.timeout(2000) });
-  if (res.ok) {
-    const data = await res.json();
-    const online = (data.channels || []).filter((c) => c.status === "online").map((c) => c.id);
-    addCheck("Live Server API", "PASS", `${apiBase} reachable · online channels: ${online.join(", ") || "none"}`);
+  const res = await fetch(apiBase + "/api/v1/health", {
+    redirect: "error", signal: AbortSignal.timeout(2000),
+  });
+  const health = res.ok ? await res.json() : {};
+  if (health.status === "healthy") {
+    const access = health.authRequired ? "authentication required" : "local access";
+    addCheck("Live Server API", "PASS", apiBase + " reachable · " + access);
   } else {
-    addCheck("Live Server API", "WARN", `${apiBase} returned HTTP ${res.status}`);
+    addCheck("Live Server API", "WARN", apiBase + " did not report healthy (HTTP " + res.status + ")");
   }
 } catch {
-  addCheck("Live Server API", "INFO", `${apiBase} not running (start with: npm run dev or npm start)`);
+  addCheck("Live Server API", "INFO", apiBase + " not running (start with npm run dev or npm start)");
 }
 
 // Print compact aligned summary

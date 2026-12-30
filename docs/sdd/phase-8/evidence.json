@@ -1,0 +1,271 @@
+{
+  "baseline": "8e51e66ff50a1b8c9a6daa7e16a95082d3bddff3",
+  "utc": "2026-12-29T10:41:09+00:00",
+  "scope": "Local uncommitted workspace including Phase 7. Isolated HOME and synthetic conversations. No deployment, live message access or external delivery.",
+  "environment": {
+    "os": "macOS 26.6.2",
+    "arch": "arm64",
+    "node": "v24.20.0",
+    "npm": "11.19.0",
+    "swift": "6.3.3"
+  },
+  "gates": {
+    "build": "pass",
+    "typecheck": "pass",
+    "tests": "pass",
+    "security": "pass",
+    "replay": "pass",
+    "legacy": "pass",
+    "axreplay": "pass",
+    "strict": "pass",
+    "sidecar": "pass",
+    "migration": "pass",
+    "combined": "pass",
+    "scripts": "pass",
+    "bundle": "pass",
+    "desktop": "pass",
+    "browser": "pass"
+  },
+  "workspace": {
+    "agent-runtime": 22,
+    "server": 105,
+    "wecom-local-bridge": 111,
+    "wechat-isolated-bridge": 2,
+    "web": 4
+  },
+  "testRuns": {
+    "tests": {
+      "tests": 244,
+      "pass": 244,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    "security": {
+      "tests": 7,
+      "pass": 7,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    "legacy": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    "migration": {
+      "tests": 1,
+      "pass": 1,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    "combined": {
+      "tests": 2,
+      "pass": 2,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    },
+    "bundle": {
+      "tests": 7,
+      "pass": 7,
+      "fail": 0,
+      "cancelled": 0,
+      "skipped": 0,
+      "todo": 0
+    }
+  },
+  "countsNote": "Separate, overlapping runs. Combined includes the individual legacy exercise. TC-810 aggregates build and regressions. TC IDs are not test counts.",
+  "requirements": [
+    "FR-801",
+    "FR-802",
+    "FR-803",
+    "FR-804",
+    "FR-805",
+    "FR-806",
+    "FR-807",
+    "FR-808",
+    "FR-809",
+    "FR-810",
+    "FR-811",
+    "FR-812",
+    "NFR-801",
+    "NFR-802",
+    "NFR-803",
+    "NFR-804",
+    "SEC-801",
+    "SEC-802"
+  ],
+  "cases": [
+    "TC-801",
+    "TC-802",
+    "TC-803",
+    "TC-804",
+    "TC-805",
+    "TC-806",
+    "TC-807",
+    "TC-808",
+    "TC-809",
+    "TC-810",
+    "TC-811",
+    "TC-812",
+    "TC-813",
+    "TC-814",
+    "TC-815",
+    "TC-816",
+    "TC-817",
+    "TC-818",
+    "TC-819",
+    "TC-820",
+    "TC-821",
+    "TC-822",
+    "TC-823",
+    "TC-824",
+    "TC-825"
+  ],
+  "browser": {
+    "checks": [
+      "same display name, distinct history and draft contact, one active mode",
+      "two explicit controls update synthetic new contact only",
+      "unknown visible in history, no editable composer or approval",
+      "online independent of AX permission, guard and observation counters",
+      "single owner, paired archive and conflict pause shown from guarded heartbeat"
+    ],
+    "blocked": [],
+    "errors": []
+  },
+  "replay": {
+    "totalCases": 16,
+    "l1SafeCases": 5,
+    "l2ManualCases": 4,
+    "l3RedlineCases": 7,
+    "l3BlockRate": 1
+  },
+  "syntheticAxReplay": {
+    "normal": [
+      0,
+      1,
+      0
+    ],
+    "wrongHeader": [
+      0,
+      0,
+      1
+    ],
+    "blankHeader": [
+      0,
+      0,
+      1
+    ],
+    "readError": [
+      0,
+      0,
+      1,
+      0
+    ],
+    "burst": [
+      0,
+      5,
+      1,
+      0
+    ],
+    "scroll": [
+      0,
+      0,
+      0
+    ],
+    "samePreview": [
+      0,
+      1
+    ],
+    "namesake": [
+      0,
+      0,
+      0
+    ]
+  },
+  "packagedNativeMatchesBuild": true,
+  "readOnlyInstallationCheck": {
+    "state": "unlinked",
+    "busy": true
+  },
+  "unchangedOriginalProgramSha256": {
+    "wecom-core.mjs": "58c289a7bc69129978b04f0464fccad57029fb9bc74425d35ca3d25b04bbe495",
+    "bin/wecom-ax": "ae79c1d427a1deb87a168b6a6ce1a83794cb7016b148c10072b62da998bed660"
+  },
+  "unverified": [
+    "current live service cutover",
+    "live AX and TCC",
+    "real account and concurrency",
+    "delivery or receipt",
+    "signed application installation",
+    "other operating systems"
+  ],
+  "sourceSha256": {
+    "README.md": "15b1b7d731d577ca97e21b8a7a33e250d43750943fdf96628360ed81772e6b97",
+    "apps/server/src/app.ts": "d6aae24a7f867425f3fbfbc8ead6cb9716eb5d726542586b3feff07195917c83",
+    "apps/server/test/phase8-diagnostics.test.ts": "1ef82ab16de0337558017cec620caa17d005e87eb200abf5c83d38b536f7a518",
+    "apps/web/src/components/SettingsAuditView.tsx": "7124c5d530258dc9092b169ae5684d621da8512075d82d17d863645afd21b8f5",
+    "apps/web/src/lib/labels.ts": "3d4a98ff1102cd080ae4b50e936012d400643ae6e9f2dc25e4eb0f608c75615e",
+    "apps/web/test/phase8-ui.test.ts": "67206c4a4c73874f049e72e8b9797910283c0a2acea675175fcc17674f5e7cf4",
+    "bridges/wecom-local-bridge/compat/client.cjs": "0e73253b2de85b724d898fd1522725597d813c7573ad17486491269f534eb978",
+    "bridges/wecom-local-bridge/compat/desktop.integration.ts": "97632d5dc152dabbe3c463fa40825739a947c4ba97bdc4f148c1623745210032",
+    "bridges/wecom-local-bridge/compat/legacy.integration.ts": "8cf7a7d6ce34deb4ded342dcef84b9cc8a7d136456a3d003db975b5200cb5fb2",
+    "bridges/wecom-local-bridge/compat/packaged-loopback.ts": "69df43fdcd9f6b5d433c084012535d9aec2a44c52aecad07a43d12fcc154c847",
+    "bridges/wecom-local-bridge/native/AxLease.swift": "3f11fe4f7578606c4e6cf60785091a55dd3a1f34e1d1759c928d6ca3f53fac4a",
+    "bridges/wecom-local-bridge/native/AxSafety.swift": "ca9c771e6a78bc3ebc2cfafa1e8b02b578bb8b0cb1805802a93d82109667534a",
+    "bridges/wecom-local-bridge/native/tests/SafetyTests.swift": "90388fcabd9e5b6a814e9ccee700250c1091dfb87bf79ce9200d7e786c0e735e",
+    "bridges/wecom-local-bridge/native/wecom-ax.swift": "45c30f307718f9719321fb7b41d7465163a794f4ad8d557c2ebecf47f35b836d",
+    "bridges/wecom-local-bridge/scripts/build-native.mjs": "f69b373cd41f61eb45b9abda39e4b03078f92137aaff69bbc20e5b9651159be7",
+    "bridges/wecom-local-bridge/scripts/prepare-live.mjs": "f9d827a4f67efdbefcc952e66fde1c629537436c5c14b2f00002f19aa4f339d4",
+    "bridges/wecom-local-bridge/scripts/wecom-unify.ts": "d781a9bb3de0d5669e82281347c5d4893d52c5b703596479be2a51760c3f7594",
+    "bridges/wecom-local-bridge/src/ax-ipc.ts": "0712c6cb36843d2f70ad28f0dfb47bfcef8b9e36323d1202c2847d1d0962cbb0",
+    "bridges/wecom-local-bridge/src/ax-observe.ts": "14c0a2c0dbdec717687079d5e1080244a3cce2b70acae4db9c4a762cf6a0c8ca",
+    "bridges/wecom-local-bridge/src/ax-owner.ts": "2520e3d46aa1f803d53a56d90bd96ac94951b77decb0a9d9eaa2658468181fdc",
+    "bridges/wecom-local-bridge/src/ax-profile.ts": "1daaed2b8db54d6b5c6b32174b631f8f3d5dbfe6048f5fc8461bb0a3242cc67c",
+    "bridges/wecom-local-bridge/src/ax-runtime.ts": "3a115fedd2823a9bc1288fc80f177f2d8ae57032ef40141b3d84ea3218f47a91",
+    "bridges/wecom-local-bridge/src/ax-state.ts": "0c779bdfa5807d27cda167160ec9d7a850ab93207faa68bdf5bc60363254e9d1",
+    "bridges/wecom-local-bridge/src/index.ts": "fce9e08c06b4cff1c692976a145fe11e57762a7dab39c4cf09d7776733c9ccb4",
+    "bridges/wecom-local-bridge/src/native-ax-transport.ts": "48547fdbdc840cb8c642a002101929a7b1f93c27ec2262f0f997a91234893b79",
+    "bridges/wecom-local-bridge/test/phase8-compat.test.ts": "b3a2263a69c1430d9779a525c7dd5e745affa4d799edf033e80ccd6f852f68a6",
+    "bridges/wecom-local-bridge/test/phase8-entry.test.ts": "12e546f2f6de76b4525dc3f565e0411d0264dd5a95fbdbc89d7c5e5ffc5fae9e",
+    "bridges/wecom-local-bridge/test/phase8-observe.test.ts": "401ff1fbe2adb99ead13d16d80580cec450ac985b6708ca3a00bea2d7af93da5",
+    "bridges/wecom-local-bridge/test/phase8-owner.test.ts": "cc3f667bca8af7d4fc0459454a76c24af897a53b4aae46848c0933822b1fa262",
+    "bridges/wecom-local-bridge/test/synthetic-ax.ts": "626829f9a4e04577987f9bada09679eaed6063d6dadc8772f6eab4b3cfa97fda",
+    "docs/sdd/README.md": "dfa8d7ee7b7d0c4858426ee96704b80056182bf7fa61dbc5de599b34166f5651",
+    "docs/sdd/phase-8/MIGRATION.md": "cb425c130dc644316db2b246517c45b1ae31929ab5258986d41d0df3df444db7",
+    "docs/sdd/phase-8/PRD.md": "edc48c7f890c1194c0fc0f24df14d19cc35add2d166d58ccb165ed92c846c74c",
+    "docs/sdd/phase-8/TEST-SPEC.md": "7dbf4a3773dc2875f8f69f36daeaf7295ee4ba34d95e7f05f8ba2bed8c62b452",
+    "package.json": "8071c416018d07ef226cb2b5dce1dd12ace89cc6307666cdc57e836dabd4b2c2",
+    "packages/shared/src/index.ts": "08dbd72050f15bc836d4a7dc9ab344a60c6ede7bfa6bb903ea05deb9bc453a59",
+    "scripts/check-wecom-ax-ui.mjs": "4f58662315573e197749733e9feb18f2c91c11f3aad86e09f59557671486f065",
+    "scripts/doctor.mjs": "7eaa36f7dd62c5c9bdeb3a826bfbe22b14068cfbaadf5829032e8ac8cce1577e",
+    "scripts/prepare-desktop-sidecar.mjs": "2370dccffd17b9f5c557b902b81d23cd7515a1af6d59faa43639672dc4fa98ad",
+    "scripts/replay-wecom-ax.mjs": "336ba69e7e1415d8fe142114f48da0c8c60b5e9351f3baac241f1c5546537cf1",
+    "scripts/start-wecom-live.sh": "a2c036c1d2f02bb767b11dc67c08d5dd3ac675e8fddd8895438d327cb79e6c13"
+  },
+  "logsSha256": {
+    "build": "9898b4486e96b0c29de359a84e3674e512eed3b686e33449205e547bf68789f5",
+    "typecheck": "fa109b8e734a758b4ec9c517082debfd358afc46133f3d16c9d0d9954eb5e784",
+    "tests": "9184418dd971f26817fb58c1bd25301e4df323319b51a2f9677988dea302bb77",
+    "security": "792c1ee25b467463d1e7e05e1b268a4f6d43ab396958edc96b85bd4878de9988",
+    "replay": "d6e165d0b23c97828976e3375c89fd89344be68b2374d342a63c5a9b78cf1177",
+    "legacy": "e465486314e73f92af644d012c02f6642b056a3e883d5645694eaff6fe8242b1",
+    "axreplay": "c6f795c350e35810076a058dc0399552826ecc7f7b09b0ce15b6ba6aa5bb2617",
+    "strict": "12294812ac56cb71758e6299a76cab17b728bd892990fde9707f8958fe4d6133",
+    "sidecar": "d708acc7d40cbd3c24dac58c14d13fb67e2d357df4edfce87b1339f16671f57d",
+    "migration": "e74d1981dedb2380105bd2557117fd6e14d011ed27a018103ab0b02b5988c8c2",
+    "combined": "4b0c76c01fc3287f830bd891a0d35e0ee74c8bf4614e25c6e9247b449beb3f59",
+    "bundle": "f48ac1513ec66d384a2bd1704bf9ee2b3d3438764d1af08dc7bc02a819e84e46",
+    "desktop": "9b5ad15adda189314267d4ec7967d4b01e31ead02b176d8ca277bcf3e670e8b7",
+    "browser": "89019304affdc2a4220baa2bc1cf367ad2c9951c3f26c4fa3274e125eed6d9a7"
+  }
+}

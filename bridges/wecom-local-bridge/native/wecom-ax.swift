@@ -1,6 +1,6 @@
 // EchoRelay — Clean-room open-source macOS Enterprise WeChat Accessibility (AXUIElement) helper
 // License: MIT
-// Zero external dependencies: uses only Apple Cocoa & ApplicationServices frameworks.
+// Zero external dependencies: uses only Apple Cocoa, ApplicationServices and CryptoKit frameworks.
 // Never modifies the WeCom app bundle, never decrypts local databases, never moves the cursor.
 
 import Cocoa
@@ -58,12 +58,8 @@ func axChildren(_ element: AXUIElement) -> [AXUIElement] {
 }
 
 func axRows(_ element: AXUIElement) -> [AXUIElement] {
-    if let val = axCopyValue(element, kAXRowsAttribute as String) as? [AXUIElement], !val.isEmpty {
-        return val
-    }
-    if let val = axCopyValue(element, kAXVisibleRowsAttribute as String) as? [AXUIElement], !val.isEmpty {
-        return val
-    }
+    if let visible = axCopyValue(element, kAXVisibleRowsAttribute as String) as? [AXUIElement] { return visible }
+    if let rows = axCopyValue(element, kAXRowsAttribute as String) as? [AXUIElement] { return rows }
     return axChildren(element)
 }
 
@@ -118,18 +114,28 @@ let knownWeComBundleIDs: Set<String> = [
     "com.tencent.WeWorkMac.en",
 ]
 
-func findWeComApp() -> NSRunningApplication? {
-    let apps = NSWorkspace.shared.runningApplications
-    if let exact = apps.first(where: { app in
-        guard let bid = app.bundleIdentifier else { return false }
-        return knownWeComBundleIDs.contains(bid)
-    }) {
-        return exact
+func weComProcesses() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications.filter {
+        knownWeComBundleIDs.contains($0.bundleIdentifier ?? "") && !$0.isTerminated
     }
-    return apps.first(where: { app in
-        let name = (app.localizedName ?? "").lowercased()
-        return name == "企业微信" || name == "wecom" || name == "wework"
-    })
+}
+
+func uniqueWeComProcess(_ candidates: [NSRunningApplication], writing: Bool) -> NSRunningApplication? {
+    if candidates.count == 1 { return candidates.first }
+    guard !writing, !candidates.isEmpty else { return nil }
+    let windows = candidates.map { app -> [String]? in
+        let el = AXUIElementCreateApplication(app.processIdentifier)
+        guard let wins = axCopyValue(el, kAXWindowsAttribute as String) as? [AXUIElement] else { return nil }
+        return wins.map { axString($0, kAXTitleAttribute as String) }
+    }
+    guard let i = readableWeComIndex(windows, writing: writing) else { return nil }
+    return candidates[i]
+}
+
+func captureOnlyEnabled(_ home: String) -> Bool {
+    let path = (home as NSString).appendingPathComponent(".echorelay-wecom/capture-only")
+    var info = stat()
+    return lstat(path, &info) == 0 || errno != ENOENT
 }
 
 struct WindowInfo {
@@ -139,42 +145,15 @@ struct WindowInfo {
     let minimized: Bool
 }
 
-func isMainWeComTitle(_ title: String) -> Bool {
-    let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return t == "企业微信" || t == "wecom" || t == "wework"
-}
-
 func findMainWeComWindow(appElement: AXUIElement) -> WindowInfo? {
     guard let rawWins = axCopyValue(appElement, kAXWindowsAttribute as String) as? [AXUIElement] else {
         return nil
     }
-    var scored: [(info: WindowInfo, score: Int)] = []
-    for win in rawWins {
-        let frame = axFrame(win) ?? .zero
-        let title = axString(win, kAXTitleAttribute as String)
-        let minimized = axBool(win, kAXMinimizedAttribute as String) ?? false
-        let info = WindowInfo(element: win, frame: frame, title: title, minimized: minimized)
-
-        var score = 0
-        if frame.width >= 480 && frame.height >= 320 {
-            score += 200
-        }
-        if isMainWeComTitle(title) {
-            score += 600
-        }
-        if findChatListContainer(win: info) != nil {
-            score += 1000
-        }
-        if !minimized {
-            score += 100
-        }
-        scored.append((info: info, score: score))
-    }
-
-    return scored.sorted { a, b in
-        if a.score != b.score { return a.score > b.score }
-        return (a.info.frame.width * a.info.frame.height) > (b.info.frame.width * b.info.frame.height)
-    }.first?.info
+    let titles = rawWins.map { axString($0, kAXTitleAttribute as String) }
+    guard let index = uniqueMainWindowIndex(titles),
+          let frame = axFrame(rawWins[index]), frame.width > 0, frame.height > 0,
+          let minimized = axBool(rawWins[index], kAXMinimizedAttribute as String) else { return nil }
+    return WindowInfo(element: rawWins[index], frame: frame, title: titles[index], minimized: minimized)
 }
 
 // MARK: - Text & Pattern Helpers
@@ -213,23 +192,6 @@ func collectTextNodes(_ root: AXUIElement, maxDepth: Int = 10, depth: Int = 0, o
     }
 }
 
-func isTimeLikeText(_ s: String) -> Bool {
-    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    if trimmed.isEmpty || trimmed.count > 24 { return false }
-    let patterns = [
-        #"^\d{1,2}:\d{2}$"#,
-        #"^(昨天|前天|星期[一二三四五六日天]|周[一二三四五六日天]|Yesterday|Mon|Tue|Wed|Thu|Fri|Sat|Sun)(\s+\d{1,2}:\d{2})?$"#,
-        #"^\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(\s+\d{1,2}:\d{2})?$"#,
-        #"^\d{1,2}[-/月]\d{1,2}日?(\s+\d{1,2}:\d{2})?$"#,
-    ]
-    for p in patterns {
-        if trimmed.range(of: p, options: .regularExpression) != nil {
-            return true
-        }
-    }
-    return false
-}
-
 func parseUnreadBadge(_ s: String) -> Int? {
     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
     if let n = Int(trimmed), n > 0 && n <= 9999 {
@@ -261,6 +223,8 @@ func collectListContainers(_ root: AXUIElement, maxDepth: Int = 10, depth: Int =
         if let f = axFrame(root), f.width >= 140 && f.height >= 160 {
             let rows = axRows(root)
             out.append(PaneContainer(element: root, role: role, frame: f, rowCount: rows.count))
+            // Do not treat embedded message cards as peer conversation panes.
+            return
         }
     }
     for child in axChildren(root) {
@@ -289,17 +253,24 @@ func findMessageListContainer(win: WindowInfo, chatList: PaneContainer?) -> Pane
     }.first
 }
 
-func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?) -> AXUIElement? {
+func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bool = false) -> AXUIElement? {
     var found: [(AXUIElement, CGRect)] = []
     func walk(_ el: AXUIElement, depth: Int) {
         if depth > 12 { return }
         let role = axRole(el)
+        if role == (kAXTableRole as String) || role == (kAXListRole as String) || role == (kAXOutlineRole as String) { return }
         if role == (kAXTextAreaRole as String) || role == (kAXTextFieldRole as String) {
             if let f = axFrame(el), f.width >= 180 && f.height >= 24 {
                 let minX = (chatList?.frame.maxX ?? (win.frame.minX + win.frame.width * 0.25)) - 20
                 let minY = win.frame.minY + win.frame.height * 0.48
-                let enabled = axBool(el, kAXEnabledAttribute as String) ?? true
-                if enabled && f.minX >= minX && f.minY >= minY {
+                guard f.minX >= minX && f.minY >= minY else { return }
+                let enabled = axBool(el, kAXEnabledAttribute as String)
+                var settable: DarwinBoolean = false
+                let check = enabled == nil && forRead
+                let writable = check && AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+                if readableComposer(enabled: enabled, textArea: role == (kAXTextAreaRole as String),
+                                    writable: writable, readable: check && axCopyValue(el, kAXValueAttribute as String) is String,
+                                    forRead: forRead) {
                     found.append((el, f))
                 }
             }
@@ -309,13 +280,7 @@ func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?) -> AXUIElem
         }
     }
     walk(win.element, depth: 0)
-    // Prefer AXTextArea in bottom-right region with largest area
-    return found.sorted { a, b in
-        let aIsArea = axRole(a.0) == (kAXTextAreaRole as String)
-        let bIsArea = axRole(b.0) == (kAXTextAreaRole as String)
-        if aIsArea != bIsArea { return aIsArea }
-        return (a.1.width * a.1.height) > (b.1.width * b.1.height)
-    }.first?.0
+    return found.count == 1 ? found.first?.0 : nil
 }
 
 func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?) -> String {
@@ -363,32 +328,6 @@ func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?) -> String {
     return headerTexts.first?.text ?? ""
 }
 
-func headerMatchesTarget(_ header: String, _ targetName: String) -> Bool {
-    let h = header.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let t = targetName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if h.isEmpty || t.isEmpty { return false }
-    return h == t
-        || h.hasPrefix("\(t) ")
-        || h.hasPrefix("\(t)(")
-        || h.hasPrefix("\(t)（")
-        || h.hasPrefix("\(t)@")
-}
-
-func waitForActiveHeaderMatch(win: WindowInfo, chatList: PaneContainer?, targetName: String, timeoutMs: Int = 750) -> String {
-    let stepMs = 75
-    var elapsed = 0
-    var last = ""
-    while elapsed <= timeoutMs {
-        last = findActiveChatHeader(win: win, chatList: chatList)
-        if headerMatchesTarget(last, targetName) {
-            return last
-        }
-        usleep(useconds_t(stepMs * 1000))
-        elapsed += stepMs
-    }
-    return last
-}
-
 // MARK: - Chat Row Parsing
 
 struct ChatRowInfo {
@@ -398,18 +337,22 @@ struct ChatRowInfo {
     let preview: String
     let timeText: String
     let unreadCount: Int
+    let hasUnreadDot: Bool
     let selected: Bool
     let frame: CGRect
 }
 
-func parseChatRows(chatList: PaneContainer, limit: Int) -> [ChatRowInfo] {
-    let rawRows = axRows(chatList.element)
+func parseChatRows(chatList: PaneContainer, window: WindowInfo, limit: Int) -> [ChatRowInfo] {
+    let visible = axCopyValue(chatList.element, kAXVisibleRowsAttribute as String) as? [AXUIElement]
+    let clip = viewport(chatList, window: window, requireScroll: visible == nil)
+    guard !clip.isNull && !clip.isEmpty else { return [] }
+    let rawRows = visible ?? axRows(chatList.element)
     var result: [ChatRowInfo] = []
 
     for row in rawRows {
         if result.count >= limit { break }
         let rowFrame = axFrame(row) ?? .zero
-        if rowFrame.height < 48 { continue }
+        guard sidebarRowVisible(rowFrame, in: clip) else { continue }
 
         var nodes: [TextNode] = []
         collectTextNodes(row, maxDepth: 8, out: &nodes)
@@ -479,6 +422,11 @@ func parseChatRows(chatList: PaneContainer, limit: Int) -> [ChatRowInfo] {
         }
 
         if !name.isEmpty {
+            let hasUnreadDot = axChildren(row).contains { child in
+                guard axRole(child) == (kAXButtonRole as String), let box = axFrame(child) else { return false }
+                return isUnreadDot(xOffset: box.minX - rowFrame.minX, size: box.size,
+                                   title: axString(child, kAXTitleAttribute as String))
+            }
             result.append(ChatRowInfo(
                 element: row,
                 name: name,
@@ -486,6 +434,7 @@ func parseChatRows(chatList: PaneContainer, limit: Int) -> [ChatRowInfo] {
                 preview: preview,
                 timeText: timeText,
                 unreadCount: unreadCount,
+                hasUnreadDot: hasUnreadDot,
                 selected: selected,
                 frame: rowFrame
             ))
@@ -495,14 +444,6 @@ func parseChatRows(chatList: PaneContainer, limit: Int) -> [ChatRowInfo] {
 }
 
 // MARK: - Message List Parsing
-
-struct ParsedMessage {
-    let direction: String
-    let sender: String
-    let text: String
-    let msgType: String
-    let timeText: String
-}
 
 func normalizeInlineAttachments(_ raw: String) -> (text: String, onlyAttachment: Bool) {
     let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -525,295 +466,269 @@ func inferMediaType(_ text: String, onlyAttachment: Bool = false) -> String {
     return "text"
 }
 
-func parseMessages(messageList: PaneContainer, chatName: String, limit: Int) -> [ParsedMessage] {
-    let rawRows = axRows(messageList.element)
-    let paneMidX = messageList.frame.midX
-    let paneLeft = messageList.frame.minX
-    let paneRight = messageList.frame.maxX
-    var currentTime = ""
-    var messages: [ParsedMessage] = []
+// MARK: - Visible message rows and guarded controls
 
-    for row in rawRows {
+func viewport(_ list: PaneContainer, window: WindowInfo, requireScroll: Bool = false) -> CGRect {
+    var clip = list.frame.intersection(window.frame)
+    var node = list.element
+    for _ in 0..<4 {
+        guard let parent = axCopyValue(node, kAXParentAttribute as String),
+              CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
+        node = parent as! AXUIElement
+        if axRole(node) == (kAXScrollAreaRole as String), let frame = axFrame(node) {
+            clip = clip.intersection(frame)
+            return clip
+        }
+    }
+    return requireScroll ? .null : clip
+}
+
+func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: String, limit: Int,
+                   allowPartial: Bool) -> (rows: [ParsedMessage], partial: Bool)? {
+    let clip = viewport(messageList, window: window)
+    let visible = axRows(messageList.element).filter { row in
+        guard let frame = axFrame(row), frame.width > 0, frame.height > 0 else { return false }
+        return clip.intersects(frame)
+    }
+    // Require the actual last row of the AX table to be on-screen and fully
+    // revealed at the lower edge. AXVisibleRows alone cannot establish this.
+    guard let last = visible.last, let lastFrame = axFrame(last), lastFrame.maxY <= clip.maxY + 2,
+          let all = axCopyValue(messageList.element, kAXRowsAttribute as String) as? [AXUIElement],
+          let end = all.last, CFEqual(last, end) else { return nil }
+    var tail = MessageTail()
+    for row in visible.suffix(limit + 10) {
         var nodes: [TextNode] = []
         collectTextNodes(row, maxDepth: 9, out: &nodes)
-
-        let textNodes = nodes.filter { node in
-            !node.text.isEmpty && (node.role == (kAXStaticTextRole as String) || node.role == (kAXTextAreaRole as String) || node.role == (kAXTextFieldRole as String))
-        }.sorted { a, b in
-            if abs(a.frame.minY - b.frame.minY) > 6 { return a.frame.minY < b.frame.minY }
+        var parts = nodes.filter { node in
+            [kAXStaticTextRole as String, kAXTextAreaRole as String, kAXTextFieldRole as String].contains(node.role)
+        }.sorted { a,b in
+            if a.frame.minY != b.frame.minY { return a.frame.minY < b.frame.minY }
             return a.frame.minX < b.frame.minX
         }
-
-        if textNodes.isEmpty {
-            let desc = axString(row, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !desc.isEmpty && isTimeLikeText(desc) {
-                currentTime = desc
+        let clockOnly = parts.count == 1 && parts[0].role == (kAXStaticTextRole as String) &&
+            classifyBubble(parts[0].frame, in: clip, text: parts[0].text) == "divider"
+        if parts.isEmpty || clockOnly {
+            // Only look at role and geometry. A single AXImage may be
+            // preceded by a clock in the same AXCell. No pixel access.
+            let cells = axChildren(row)
+            if cells.count == 1, axRole(cells[0]) == (kAXCellRole as String) {
+                let children = axChildren(cells[0])
+                let images = children.filter { axRole($0) == (kAXImageRole as String) }
+                if !images.isEmpty {
+                    guard standaloneImageAllowed(readOnly: allowPartial, images: images.count,
+                                                 children: children.count, labels: parts.count),
+                          let rect = axFrame(images[0]), let rowFrame = axFrame(row),
+                          let side = imageBubbleSide(rect, row: rowFrame, pane: clip) else { return nil }
+                    if let label = parts.first {
+                        guard children.contains(where: { CFEqual($0, label.element) }),
+                              inlineTimeLabel(label.frame, in: clip, text: label.text,
+                                              isStatic: label.role == (kAXStaticTextRole as String),
+                                              bodyTop: rect.minY) else { return nil }
+                        tail.time = label.text
+                    }
+                    tail.rows.append(ParsedMessage(direction: side,
+                        sender: side == "inbound" ? chatName : "Me",
+                        text: "[图片]", msgType: "image", timeText: tail.time))
+                    continue
+                }
+                if clockOnly && (children.count != 1 || !CFEqual(children[0], parts[0].element)) { return nil }
+            } else if clockOnly && (cells.count != 1 || !CFEqual(cells[0], parts[0].element)) {
+                return nil
             }
+        }
+        if parts.count > 1, let label = parts.first,
+           inlineTimeLabel(label.frame, in: clip, text: label.text,
+                           isStatic: label.role == (kAXStaticTextRole as String), bodyTop: parts[1].frame.minY) {
+            tail.time = label.text
+            parts.removeFirst()
+        }
+        guard let primary = parts.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
+            let description = axString(row, kAXDescriptionAttribute as String)
+            if isTimeLikeText(description) { tail.time = description; continue }
+            // A WeCom row can contain only an unlabelled control. Never
+            // merge the text from its two sides into one continuous window.
+            guard nodes.isEmpty, description.isEmpty,
+                  tail.cutBeforeUnreadable(allowPartial: allowPartial) else { return nil }
             continue
         }
-
-        // Single centered timestamp divider
-        if textNodes.count == 1 && isTimeLikeText(textNodes[0].text) {
-            currentTime = textNodes[0].text
+        let direction = classifyBubble(primary.frame, in: clip, text: primary.text)
+        if parts.count == 1 && direction == "divider" {
+            tail.time = primary.text
             continue
         }
-
-        // Geometric inbound/outbound classification
-        // Filter out off-screen virtualized rows whose AXFrame collapsed to width/height == 0
-        // (macOS WeCom NSTableView resets off-screen bubble frames to x=paneLeft, w=0, which would
-        // otherwise misclassify older outbound messages as inbound!).
-        let bubbleNodes = textNodes.filter { !isTimeLikeText($0.text) }
-        for n in textNodes where isTimeLikeText(n.text) {
-            currentTime = n.text
-        }
-        guard let primary = bubbleNodes.max(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) else {
-            continue
-        }
-        if primary.frame.width < 4 || primary.frame.height < 4 {
-            continue
-        }
-        let leftGap = primary.frame.minX - paneLeft
-        let rightGap = paneRight - primary.frame.maxX
-        let isOutbound = (leftGap > rightGap + 40) || (primary.frame.midX > paneMidX + 45)
-        let direction = isOutbound ? "outbound" : "inbound"
-
-        var sender = isOutbound ? "Me" : chatName
-        var bodyParts: [String] = []
-        for n in bubbleNodes {
-            // Top small label above a left-aligned bubble is usually group sender name
-            if !isOutbound && bodyParts.isEmpty && bubbleNodes.count >= 2 && n.frame.height <= 22 && n.frame.minY < primary.frame.minY - 6 {
-                sender = n.text
+        guard direction == "inbound" || direction == "outbound" else { return nil }
+        var sender = direction == "outbound" ? "Me" : chatName
+        var body: [String] = []
+        for part in parts {
+            guard part.frame.width > 0 && part.frame.height > 0 else { return nil }
+            if direction == "inbound" && parts.count > 1 && body.isEmpty &&
+                part.frame.height <= 22 && part.frame.minY < primary.frame.minY - 6 {
+                sender = part.text
                 continue
             }
-            bodyParts.append(n.text)
+            let side = classifyBubble(part.frame, in: clip, text: part.text)
+            guard side == direction else { return nil }
+            body.append(part.text)
         }
-
-        let rawCombined = bodyParts.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = normalizeInlineAttachments(rawCombined)
-        if normalized.text.isEmpty { continue }
-
-        messages.append(ParsedMessage(
-            direction: direction,
-            sender: sender,
-            text: normalized.text,
-            msgType: inferMediaType(normalized.text, onlyAttachment: normalized.onlyAttachment),
-            timeText: currentTime
-        ))
+        let normalized = normalizeInlineAttachments(body.joined(separator: "\n"))
+        guard !normalized.text.isEmpty else { return nil }
+        tail.rows.append(ParsedMessage(direction: direction, sender: sender, text: normalized.text,
+            msgType: inferMediaType(normalized.text, onlyAttachment: normalized.onlyAttachment), timeText: tail.time))
     }
-
-    if messages.count > limit {
-        return Array(messages.suffix(limit))
-    }
-    return messages
+    return tail.window(limit: limit)
 }
 
-// MARK: - Selection & Safe Send
-
-func selectChatRow(_ row: ChatRowInfo) -> Bool {
-    let actions = axActions(row.element)
-    if actions.contains(kAXPressAction as String) {
-        if AXUIElementPerformAction(row.element, kAXPressAction as CFString) == .success {
-            return true
-        }
-    }
-    if AXUIElementSetAttributeValue(row.element, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success {
-        return true
-    }
-    // Try pressing a child button/group inside the row
-    for child in axChildren(row.element) {
-        if axActions(child).contains(kAXPressAction as String) {
-            if AXUIElementPerformAction(child, kAXPressAction as CFString) == .success {
-                return true
-            }
-        }
-    }
-    return false
+func contextID(_ app: NSRunningApplication, _ window: WindowInfo) -> String? {
+    guard !app.isTerminated, let start = app.launchDate, let bundle = app.bundleIdentifier,
+          knownWeComBundleIDs.contains(bundle), !window.minimized, isMainWeComTitle(window.title) else { return nil }
+    let epoch = localDigest([[bundle, String(app.processIdentifier),
+                              String(start.timeIntervalSince1970), axIdentifier(window.element)]])
+    return epoch.isEmpty ? nil : epoch
 }
 
-func postKeyCodeToPid(_ pid: pid_t, keyCode: CGKeyCode, flags: CGEventFlags = []) -> Bool {
-    guard let src = CGEventSource(stateID: .hidSystemState),
-          let keyDown = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true),
-          let keyUp = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: false)
-    else {
-        return false
-    }
-    if !flags.isEmpty {
-        keyDown.flags = flags
-        keyUp.flags = flags
-    }
-    keyDown.postToPid(pid)
-    usleep(35_000)
-    keyUp.postToPid(pid)
-    return true
+func parentConnected() -> Bool {
+    var input = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+    // The bridge keeps this pipe open. EOF, another command or a closed
+    // parent must stop the operation before either UI mutation.
+    return poll(&input, 1, 0) == 0 && getppid() != 1
 }
 
-func postReturnKeyToPid(_ pid: pid_t, withCommand: Bool = false) -> Bool {
-    return postKeyCodeToPid(pid, keyCode: 36, flags: withCommand ? .maskCommand : [])
-}
+final class LiveControls: AxControls {
+    let app: NSRunningApplication
+    let window: WindowInfo
+    let list: PaneContainer
+    let context: String
+    let limit: Int
+    let deadline: Double?
+    let archive: Bool
+    let allowPartial: Bool
+    let started = ProcessInfo.processInfo.systemUptime
 
-func findChatListScrollBar(win: WindowInfo, chatList: PaneContainer) -> AXUIElement? {
-    var result: AXUIElement?
-    func walk(_ el: AXUIElement, depth: Int) {
-        if depth > 10 || result != nil { return }
-        if axRole(el) == (kAXScrollBarRole as String), let f = axFrame(el) {
-            if f.height > 150 && abs(f.minX - chatList.frame.maxX) < 40 {
-                result = el
-                return
-            }
-        }
-        for c in axChildren(el) {
-            walk(c, depth: depth + 1)
-        }
+    init(_ app: NSRunningApplication, _ window: WindowInfo, _ list: PaneContainer, _ context: String, _ limit: Int, _ deadline: Double?, archive: Bool) {
+        self.app = app
+        self.window = window
+        self.list = list
+        self.context = context
+        self.limit = limit
+        self.deadline = deadline
+        self.archive = archive
+        allowPartial = deadline == nil && captureOnlyEnabled(ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())
     }
-    walk(win.element, depth: 0)
-    return result
-}
 
-func findSearchTextField(win: WindowInfo, chatList: PaneContainer) -> AXUIElement? {
-    var result: AXUIElement?
-    func walk(_ el: AXUIElement, depth: Int) {
-        if depth > 10 || result != nil { return }
-        if axRole(el) == (kAXTextFieldRole as String), let f = axFrame(el) {
-            if f.minX >= chatList.frame.minX - 20
-                && f.maxX <= chatList.frame.maxX + 30
-                && f.minY < chatList.frame.minY + 15
-                && f.width >= 100
-            {
-                result = el
-                return
-            }
-        }
-        for c in axChildren(el) {
-            walk(c, depth: depth + 1)
+    func pause() { usleep(75_000) }
+
+    private func validWindow() -> Bool {
+        uniqueWeComProcess(weComProcesses(), writing: deadline != nil)?.processIdentifier == app.processIdentifier &&
+        contextID(app, window) == context &&
+        axBool(window.element, kAXMinimizedAttribute as String) == false &&
+        axFrame(window.element) == window.frame &&
+        isMainWeComTitle(axString(window.element, kAXTitleAttribute as String))
+    }
+
+    func mayAct() -> Bool {
+        if let deadline, (captureOnlyEnabled(ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())
+            || !parentConnected() || Date().timeIntervalSince1970 * 1000 + 100 >= deadline) { return false }
+        guard validWindow(),
+              let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session[kCGSessionOnConsoleKey as String] as? Bool == true,
+              session[kCGSessionLoginDoneKey as String] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true else { return false }
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        let margin = app.isActive ? 1.5 : 0
+        let events: [CGEventType] = [.keyDown, .leftMouseDown, .leftMouseDragged, .rightMouseDown, .scrollWheel, .flagsChanged]
+        return events.allSatisfy {
+            CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > elapsed + margin
         }
     }
-    walk(win.element, depth: 0)
-    return result
-}
 
-enum LocateChatOutcome {
-    case alreadyActive(header: String)
-    case selectedRow(ChatRowInfo)
-    case openedViaSearch(header: String)
-    case ambiguous([ChatRowInfo])
-    case notFound
-}
+    private func rows() -> [ChatRowInfo] { parseChatRows(chatList: list, window: window, limit: 200) }
 
-func matchRows(_ rows: [ChatRowInfo], targetName: String, subtitleHint: String) -> [ChatRowInfo] {
-    let normTarget = targetName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    var matches = rows.filter {
-        $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normTarget
+    func selected() -> AxTarget? {
+        guard validWindow() else { return nil }
+        let all = rows()
+        let selected = all.filter { $0.selected }
+        guard selected.count == 1, let item = selected.first,
+              all.filter({ $0.name.lowercased() == item.name.lowercased() }).count == 1,
+              headerMatchesTarget(findActiveChatHeader(win: window, chatList: list), item.name) else { return nil }
+        return AxTarget(context: context, name: item.name, subtitle: item.subtitle)
     }
-    if matches.count > 1 && !subtitleHint.isEmpty {
-        let narrowed = matches.filter { $0.subtitle.lowercased().contains(subtitleHint) }
-        if !narrowed.isEmpty { matches = narrowed }
-    }
-    return matches
-}
 
-func locateAndSelectChat(
-    app: NSRunningApplication,
-    win: WindowInfo,
-    chatList: PaneContainer,
-    targetName: String,
-    subtitleHint: String,
-    allowSearchFallback: Bool
-) -> LocateChatOutcome {
-    // Tier 1: Scan currently loaded sidebar rows
-    let initialRows = parseChatRows(chatList: chatList, limit: 150)
-    let initialMatches = matchRows(initialRows, targetName: targetName, subtitleHint: subtitleHint)
-    if initialMatches.count > 1 {
-        return .ambiguous(initialMatches)
-    }
-    if let hit = initialMatches.first {
-        if !hit.selected {
-            _ = selectChatRow(hit)
-            _ = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: hit.name, timeoutMs: 750)
+    func select(_ target: AxTarget) -> Bool {
+        let candidates = rows().filter { $0.name.lowercased() == target.name.lowercased() }
+        guard target.context == context, candidates.count == 1, let row = candidates.first,
+              row.name == target.name, row.subtitle == target.subtitle, !row.selected,
+              (!archive || archiveMaySelect(unread: row.unreadCount, hasDot: row.hasUnreadDot)),
+              composer() == "", mayAct() else { return false }
+        if axActions(row.element).contains(kAXPressAction as String) {
+            return mayAct() && AXUIElementPerformAction(row.element, kAXPressAction as CFString) == .success
         }
-        return .selectedRow(hit)
+        return mayAct() && AXUIElementSetAttributeValue(row.element, kAXSelectedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
-    // Tier 1b: Already open in right-hand active chat pane?
-    let currentHeader = findActiveChatHeader(win: win, chatList: chatList)
-    if headerMatchesTarget(currentHeader, targetName) {
-        return .alreadyActive(header: currentHeader)
+    func sample(_ target: AxTarget) -> AxObservation? {
+        let header = findActiveChatHeader(win: window, chatList: list)
+        guard headerMatchesTarget(header, target.name),
+              let pane = findMessageListContainer(win: window, chatList: list),
+              let messages = parseMessages(messageList: pane, window: window, chatName: target.name, limit: limit, allowPartial: allowPartial),
+              header == findActiveChatHeader(win: window, chatList: list) else { return nil }
+        return AxObservation(target: target, header: header, atBottom: true, messages: messages.rows, partial: messages.partial)
     }
 
-    // Tier 2: Sweep virtualized chat list scroll bar (top -> bottom)
-    if let scrollBar = findChatListScrollBar(win: win, chatList: chatList) {
-        let origVal = (axCopyValue(scrollBar, kAXValueAttribute as String) as? NSNumber)?.doubleValue
-        for pos in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            if AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: pos)) == .success {
-                usleep(140_000)
-                let swept = parseChatRows(chatList: chatList, limit: 150)
-                let sweptMatches = matchRows(swept, targetName: targetName, subtitleHint: subtitleHint)
-                if sweptMatches.count > 1 {
-                    if let orig = origVal {
-                        _ = AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: orig))
-                    }
-                    return .ambiguous(sweptMatches)
-                }
-                if let hit = sweptMatches.first {
-                    if !hit.selected {
-                        _ = selectChatRow(hit)
-                        _ = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: hit.name, timeoutMs: 750)
-                    }
-                    return .selectedRow(hit)
+    // Resolve both controls before each final message check. No slow
+    // tree traversal between the check and the write/press.
+    private var fieldForAction: AXUIElement?
+    private var buttonForAction: AXUIElement?
+    private var expectedDraft: String?
+    private func input() -> AXUIElement? {
+        fieldForAction ?? findComposerTextArea(win: window, chatList: list, forRead: deadline == nil)
+    }
+
+    func composer() -> String? {
+        guard let field = input() else { return nil }
+        return axCopyValue(field, kAXValueAttribute as String) as? String
+    }
+
+    func write(_ text: String) -> Bool {
+        guard let field = fieldForAction, axCopyValue(field, kAXValueAttribute as String) as? String == "",
+              mayAct() else { return false }
+        expectedDraft = text
+        return AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success
+    }
+
+    private func button() -> AXUIElement? {
+        guard let field = input(), let bounds = axFrame(field) else { return nil }
+        var candidates: [AXUIElement] = []
+        func walk(_ element: AXUIElement, depth: Int) {
+            if depth > 12 { return }
+            let role = axRole(element)
+            if role == (kAXTableRole as String) || role == (kAXListRole as String) || role == (kAXOutlineRole as String) { return }
+            if role == (kAXButtonRole as String), let frame = axFrame(element),
+               frame.minY >= bounds.minY - 20, frame.minX >= bounds.minX,
+               frame.width > 0, frame.height > 0, window.frame.intersects(frame) {
+                let title = axString(element, kAXTitleAttribute as String)
+                let label = title.isEmpty ? axString(element, kAXDescriptionAttribute as String) : title
+                if (label == "发送" || label.lowercased() == "send" || label.hasPrefix("发送(")),
+                    axActions(element).contains(kAXPressAction as String) {
+                    candidates.append(element)
                 }
             }
+            for child in axChildren(element) { walk(child, depth: depth + 1) }
         }
-        if let orig = origVal {
-            _ = AXUIElementSetAttributeValue(scrollBar, kAXValueAttribute as CFString, NSNumber(value: orig))
-            usleep(100_000)
-        }
+        walk(window.element, depth: 0)
+        return candidates.count == 1 ? candidates.first : nil
     }
 
-    // Tier 3: Built-in WeCom search box fallback (strictly header-verified before returning!)
-    if allowSearchFallback, let searchBox = findSearchTextField(win: win, chatList: chatList) {
-        _ = AXUIElementSetAttributeValue(searchBox, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        usleep(80_000)
-        if AXUIElementSetAttributeValue(searchBox, kAXValueAttribute as CFString, targetName as CFTypeRef) == .success {
-            usleep(450_000)
-            _ = postReturnKeyToPid(app.processIdentifier)
-            let verifiedHeader = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: targetName, timeoutMs: 900)
-            if headerMatchesTarget(verifiedHeader, targetName) {
-                return .openedViaSearch(header: verifiedHeader)
-            }
-            // Did not match expected contact — clean up search bar safely!
-            _ = AXUIElementSetAttributeValue(searchBox, kAXValueAttribute as CFString, "" as CFTypeRef)
-            _ = postKeyCodeToPid(app.processIdentifier, keyCode: 53) // Escape
-        }
+    func hasButton() -> Bool {
+        fieldForAction = findComposerTextArea(win: window, chatList: list)
+        buttonForAction = fieldForAction != nil ? button() : nil
+        return buttonForAction != nil
     }
 
-    return .notFound
-}
-
-func findSendButton(win: WindowInfo, composerFrame: CGRect?) -> AXUIElement? {
-    var result: AXUIElement?
-    func walk(_ el: AXUIElement, depth: Int) {
-        if depth > 12 || result != nil { return }
-        if axRole(el) == (kAXButtonRole as String) {
-            let title = axString(el, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
-            let desc = axString(el, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
-            let label = !title.isEmpty ? title : desc
-            if label == "发送" || label.lowercased() == "send" || label.hasPrefix("发送(") {
-                if let cf = composerFrame, let bf = axFrame(el) {
-                    if bf.minY >= cf.minY - 20 {
-                        result = el
-                        return
-                    }
-                } else {
-                    result = el
-                    return
-                }
-            }
-        }
-        for c in axChildren(el) {
-            walk(c, depth: depth + 1)
-        }
+    func press() -> Bool {
+        guard let control = buttonForAction, let text = expectedDraft, composer() == text,
+              axBool(control, kAXEnabledAttribute as String) == true, mayAct() else { return false }
+        return AXUIElementPerformAction(control, kAXPressAction as CFString) == .success
     }
-    walk(win.element, depth: 0)
-    return result
 }
 
 // MARK: - Privacy-Safe AX Tree Inspector
@@ -868,363 +783,205 @@ func hasFlag(_ name: String) -> Bool {
     return args.contains(name)
 }
 
-let axTrusted: Bool = {
-    if hasFlag("--prompt") {
-        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-        return AXIsProcessTrustedWithOptions(opts)
-    }
-    return AXIsProcessTrusted()
-}()
-let wecomApp = findWeComApp()
+@main
+struct WeComAx {
+    static func main() {
+        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        guard acquireAxLease(home) != nil else {
+            failJSON("AX_OWNER_BUSY", "本机桥正在执行其他操作。", extra: ["delivery_state":"not_attempted"])
+        }
+        let axTrusted: Bool = {
+            if cmd == "status" && hasFlag("--prompt") {
+                let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+                return AXIsProcessTrustedWithOptions(opts)
+            }
+            return AXIsProcessTrusted()
+        }()
+        let candidates = weComProcesses()
+        let writing = cmd == "send-verified"
+        if writing && (captureOnlyEnabled(home) || candidates.count != 1) {
+            failJSON("AX_READ_ONLY", "当前只允许读取。", extra: ["delivery_state":"not_attempted"])
+        }
+        // A permission probe must never enumerate windows, even when
+        // multiple processes have the same bundle identifier.
+        if cmd == "status" && (!statusReadsWindow(args) || !axTrusted) {
+            writeJSON([
+                "ok":true, "running":!candidates.isEmpty, "ax_trusted":axTrusted,
+                "status_summary": candidates.isEmpty ? "企业微信未运行" :
+                    (axTrusted ? "企业微信运行中 · AX权限已授权" : "企业微信运行中 · AX权限未授权")
+            ])
+        }
+        let wecomApp = axTrusted ? uniqueWeComProcess(candidates, writing: writing) : nil
+        if !candidates.isEmpty && wecomApp == nil {
+            failJSON(axTrusted ? "AX_CONTEXT_AMBIGUOUS" : "AX_NOT_TRUSTED",
+                     "无法核实唯一的企微主窗口。", extra: ["running":true,"ax_trusted":axTrusted])
+        }
 
-if cmd == "status" {
-    guard let app = wecomApp else {
-        writeJSON([
-            "ok": true,
-            "running": false,
-            "ax_trusted": axTrusted,
-            "status_summary": "企业微信未运行",
-        ])
-    }
-    let pid = app.processIdentifier
-    var payload: [String: Any] = [
-        "ok": true,
-        "running": true,
-        "pid": pid,
-        "bundle_id": app.bundleIdentifier ?? "",
-        "app_name": app.localizedName ?? "企业微信",
-        "ax_trusted": axTrusted,
-    ]
-    if axTrusted {
-        let appEl = AXUIElementCreateApplication(pid)
-        if let win = findMainWeComWindow(appElement: appEl) {
+        if cmd == "status" {
+            guard let app = wecomApp else {
+                writeJSON([
+                    "ok": true,
+                    "running": false,
+                    "ax_trusted": axTrusted,
+                    "status_summary": "企业微信未运行",
+                ])
+            }
+            let pid = app.processIdentifier
+            var payload: [String: Any] = [
+                "ok": true,
+                "running": true,
+                "pid": pid,
+                "is_active": app.isActive,
+                "is_hidden": app.isHidden,
+                "bundle_id": app.bundleIdentifier ?? "",
+                "app_name": app.localizedName ?? "企业微信",
+                "ax_trusted": axTrusted,
+            ]
+            if axTrusted {
+                let appEl = AXUIElementCreateApplication(pid)
+                if let win = findMainWeComWindow(appElement: appEl) {
+                    let chatList = findChatListContainer(win: win)
+                    let msgList = findMessageListContainer(win: win, chatList: chatList)
+                    let composer = findComposerTextArea(win: win, chatList: chatList)
+                    let activeChat = findActiveChatHeader(win: win, chatList: chatList)
+                    let rows = chatList.map { parseChatRows(chatList: $0, window: win, limit: 60) } ?? []
+                    let totalUnread = rows.reduce(0) { $0 + $1.unreadCount }
+
+                    payload["window_found"] = true
+                    payload["window_minimized"] = win.minimized
+                    payload["window_frame"] = [Int(win.frame.minX), Int(win.frame.minY), Int(win.frame.width), Int(win.frame.height)]
+                    payload["chat_list_found"] = chatList != nil
+                    payload["chat_rows_loaded"] = rows.count
+                    payload["message_list_found"] = msgList != nil
+                    payload["composer_found"] = composer != nil
+                    payload["active_chat"] = activeChat
+                    payload["unread_total"] = totalUnread
+                    payload["status_summary"] = "企业微信运行中 (PID \(pid)) · AX权限: 已授权 · 已识别会话 \(rows.count) 个"
+                } else {
+                    payload["window_found"] = false
+                    payload["status_summary"] = "企业微信运行中 (PID \(pid)) · AX权限: 已授权 · 主窗口未打开"
+                }
+            } else {
+                payload["status_summary"] = "企业微信运行中 (PID \(pid)) · AX权限: 未授权（请在系统设置 → 隐私与安全性 → 辅助功能中勾选终端）"
+            }
+            writeJSON(payload)
+        }
+
+        guard let app = wecomApp else {
+            failJSON("WECOM_NOT_RUNNING", "企业微信未运行，请先打开企业微信桌面端")
+        }
+        guard axTrusted else {
+            failJSON("AX_NOT_TRUSTED", "当前进程未获得 macOS 辅助功能权限", extra: [
+                "running": true,
+                "pid": app.processIdentifier,
+                "ax_trusted": false,
+            ])
+        }
+
+        let appEl = AXUIElementCreateApplication(app.processIdentifier)
+        guard let win = findMainWeComWindow(appElement: appEl) else {
+            failJSON("WINDOW_NOT_FOUND", "无法确认唯一的企业微信主窗口，请检查窗口状态。")
+        }
+
+        switch cmd {
+        case "inspect":
+            let depth = Int(flagValue("--depth") ?? "6") ?? 6
+            let showLabels = hasFlag("--show-labels")
             let chatList = findChatListContainer(win: win)
             let msgList = findMessageListContainer(win: win, chatList: chatList)
             let composer = findComposerTextArea(win: win, chatList: chatList)
-            let activeChat = findActiveChatHeader(win: win, chatList: chatList)
-            let rows = chatList.map { parseChatRows(chatList: $0, limit: 60) } ?? []
-            let totalUnread = rows.reduce(0) { $0 + $1.unreadCount }
-
-            payload["window_found"] = true
-            payload["window_minimized"] = win.minimized
-            payload["window_frame"] = [Int(win.frame.minX), Int(win.frame.minY), Int(win.frame.width), Int(win.frame.height)]
-            payload["chat_list_found"] = chatList != nil
-            payload["chat_rows_loaded"] = rows.count
-            payload["message_list_found"] = msgList != nil
-            payload["composer_found"] = composer != nil
-            payload["active_chat"] = activeChat
-            payload["unread_total"] = totalUnread
-            payload["status_summary"] = "企业微信运行中 (PID \(pid)) · AX权限: 已授权 · 已识别会话 \(rows.count) 个"
-        } else {
-            payload["window_found"] = false
-            payload["status_summary"] = "企业微信运行中 (PID \(pid)) · AX权限: 已授权 · 主窗口未打开"
-        }
-    } else {
-        payload["status_summary"] = "企业微信运行中 (PID \(pid)) · AX权限: 未授权（请在系统设置 → 隐私与安全性 → 辅助功能中勾选终端）"
-    }
-    writeJSON(payload)
-}
-
-guard let app = wecomApp else {
-    failJSON("WECOM_NOT_RUNNING", "企业微信未运行，请先打开企业微信桌面端")
-}
-guard axTrusted else {
-    failJSON("AX_NOT_TRUSTED", "当前进程未获得 macOS 辅助功能权限", extra: [
-        "running": true,
-        "pid": app.processIdentifier,
-        "ax_trusted": false,
-    ])
-}
-
-let appEl = AXUIElementCreateApplication(app.processIdentifier)
-guard let win = findMainWeComWindow(appElement: appEl) else {
-    failJSON("WINDOW_NOT_FOUND", "未找到企业微信主窗口（请先从菜单栏打开主窗口，可最小化或放后台）")
-}
-
-switch cmd {
-case "inspect":
-    let depth = Int(flagValue("--depth") ?? "6") ?? 6
-    let showLabels = hasFlag("--show-labels")
-    let chatList = findChatListContainer(win: win)
-    let msgList = findMessageListContainer(win: win, chatList: chatList)
-    let composer = findComposerTextArea(win: win, chatList: chatList)
-    var lists: [PaneContainer] = []
-    collectListContainers(win.element, out: &lists)
-    let chatListFrame: [Int] = chatList.map { [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)] } ?? []
-    let msgListFrame: [Int] = msgList.map { [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)] } ?? []
-    let composerFrame: [Int] = composer.flatMap { axFrame($0) }.map { [Int($0.minX), Int($0.minY), Int($0.width), Int($0.height)] } ?? []
-    let winFrameArr: [Int] = [Int(win.frame.minX), Int(win.frame.minY), Int(win.frame.width), Int(win.frame.height)]
-    let detectedInfo: [String: Any] = [
-        "chat_list_role": chatList?.role ?? "none",
-        "chat_list_frame": chatListFrame,
-        "chat_list_rows": chatList?.rowCount ?? 0,
-        "message_list_role": msgList?.role ?? "none",
-        "message_list_frame": msgListFrame,
-        "message_list_rows": msgList?.rowCount ?? 0,
-        "composer_found": composer != nil,
-        "composer_frame": composerFrame,
-        "all_lists_count": lists.count,
-    ]
-    let inspectPayload: [String: Any] = [
-        "ok": true,
-        "pid": app.processIdentifier,
-        "bundle_id": app.bundleIdentifier ?? "",
-        "window_frame": winFrameArr,
-        "detected": detectedInfo,
-        "tree": inspectTree(win.element, depth: 0, maxDepth: min(depth, 8), showLabels: showLabels),
-    ]
-    writeJSON(inspectPayload)
-
-case "chats":
-    let limit = Int(flagValue("--limit") ?? "40") ?? 40
-    guard let chatList = findChatListContainer(win: win) else {
-        failJSON("CHAT_LIST_NOT_FOUND", "未定位到企业微信左侧会话列表，请运行 wecom-ax inspect 协助适配")
-    }
-    let rows = parseChatRows(chatList: chatList, limit: max(1, min(limit, 200)))
-    let items: [[String: Any]] = rows.map { r in
-        [
-            "name": r.name,
-            "subtitle": r.subtitle,
-            "preview": r.preview,
-            "time_text": r.timeText,
-            "unread_count": r.unreadCount,
-            "selected": r.selected,
-        ]
-    }
-    writeJSON([
-        "ok": true,
-        "active_chat": findActiveChatHeader(win: win, chatList: chatList),
-        "count": items.count,
-        "chats": items,
-    ])
-
-case "read":
-    guard args.count >= 2 else {
-        failJSON("INVALID_ARGS", "用法: wecom-ax read <chatName> [--subtitle <hint>] [--limit 20] [--restore]")
-    }
-    let targetName = args[1].trimmingCharacters(in: .whitespacesAndNewlines)
-    let subtitleHint = (flagValue("--subtitle") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let limit = Int(flagValue("--limit") ?? "20") ?? 20
-    let restore = hasFlag("--restore")
-
-    guard let chatList = findChatListContainer(win: win) else {
-        failJSON("CHAT_LIST_NOT_FOUND", "未定位到企业微信会话列表")
-    }
-    let rows = parseChatRows(chatList: chatList, limit: 120)
-    let prevSelected = rows.first(where: { $0.selected })
-
-    var matches = rows.filter { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetName.lowercased() }
-    if matches.count > 1 && !subtitleHint.isEmpty {
-        matches = matches.filter { $0.subtitle.lowercased().contains(subtitleHint) }
-    }
-    if matches.isEmpty {
-        failJSON("CHAT_NOT_FOUND", "未在可见会话列表找到「\(targetName)」")
-    }
-    if matches.count > 1 {
-        failJSON("AMBIGUOUS_TARGET", "会话列表存在多个同名「\(targetName)」，请提供区分备注", extra: [
-            "matches": matches.map { ["name": $0.name, "subtitle": $0.subtitle] },
-        ])
-    }
-
-    let targetRow = matches[0]
-    let needSwitch = !targetRow.selected
-    if needSwitch {
-        _ = selectChatRow(targetRow)
-        _ = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: targetRow.name, timeoutMs: 650)
-    }
-
-    guard let msgList = findMessageListContainer(win: win, chatList: chatList) else {
-        failJSON("MESSAGE_LIST_NOT_FOUND", "已选中会话，但未定位到右侧消息列表")
-    }
-    let activeHeader = findActiveChatHeader(win: win, chatList: chatList)
-    let msgs = parseMessages(messageList: msgList, chatName: targetRow.name, limit: max(1, min(limit, 100)))
-
-    if restore, needSwitch, let prev = prevSelected {
-        _ = selectChatRow(prev)
-    }
-
-    writeJSON([
-        "ok": true,
-        "chat_name": targetRow.name,
-        "subtitle": targetRow.subtitle,
-        "active_header": activeHeader,
-        "count": msgs.count,
-        "messages": msgs.map { m in
-            [
-                "direction": m.direction,
-                "sender": m.sender,
-                "text": m.text,
-                "msg_type": m.msgType,
-                "time_text": m.timeText,
+            var lists: [PaneContainer] = []
+            collectListContainers(win.element, out: &lists)
+            let chatListFrame: [Int] = chatList.map { [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)] } ?? []
+            let msgListFrame: [Int] = msgList.map { [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)] } ?? []
+            let composerFrame: [Int] = composer.flatMap { axFrame($0) }.map { [Int($0.minX), Int($0.minY), Int($0.width), Int($0.height)] } ?? []
+            let winFrameArr: [Int] = [Int(win.frame.minX), Int(win.frame.minY), Int(win.frame.width), Int(win.frame.height)]
+            let detectedInfo: [String: Any] = [
+                "chat_list_role": chatList?.role ?? "none",
+                "chat_list_frame": chatListFrame,
+                "chat_list_rows": chatList?.rowCount ?? 0,
+                "message_list_role": msgList?.role ?? "none",
+                "message_list_frame": msgListFrame,
+                "message_list_rows": msgList?.rowCount ?? 0,
+                "composer_found": composer != nil,
+                "composer_frame": composerFrame,
+                "all_lists_count": lists.count,
             ]
-        },
-    ])
+            let inspectPayload: [String: Any] = [
+                "ok": true,
+                "pid": app.processIdentifier,
+                "bundle_id": app.bundleIdentifier ?? "",
+                "window_frame": winFrameArr,
+                "detected": detectedInfo,
+                "tree": inspectTree(win.element, depth: 0, maxDepth: min(depth, 8), showLabels: showLabels),
+            ]
+            writeJSON(inspectPayload)
 
-case "send":
-    guard args.count >= 3 else {
-        failJSON("INVALID_ARGS", "用法: wecom-ax send <chatName> <text> [--subtitle <hint>] [--dry-run]")
-    }
-    let targetName = args[1].trimmingCharacters(in: .whitespacesAndNewlines)
-    let textToSend = args[2]
-    let subtitleHint = (flagValue("--subtitle") ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    let dryRun = hasFlag("--dry-run")
-
-    guard !textToSend.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        failJSON("EMPTY_TEXT", "发送正文不能为空")
-    }
-    guard let chatList = findChatListContainer(win: win) else {
-        failJSON("CHAT_LIST_NOT_FOUND", "未定位到企业微信会话列表")
-    }
-    let outcome = locateAndSelectChat(
-        app: app,
-        win: win,
-        chatList: chatList,
-        targetName: targetName,
-        subtitleHint: subtitleHint,
-        allowSearchFallback: true
-    )
-
-    var resolvedChatName = targetName
-    switch outcome {
-    case .alreadyActive:
-        break
-    case .selectedRow(let row):
-        resolvedChatName = row.name
-    case .openedViaSearch:
-        break
-    case .ambiguous(let matches):
-        failJSON("AMBIGUOUS_TARGET", "存在多个同名联系人「\(targetName)」，拒绝盲发", extra: [
-            "ambiguous": true,
-            "matches": matches.map { ["name": $0.name, "subtitle": $0.subtitle] },
-        ])
-    case .notFound:
-        failJSON("CHAT_NOT_FOUND", "未在企业微信会话列表或搜索结果中找到「\(targetName)」")
-    }
-
-    let verifiedHeader = waitForActiveHeaderMatch(win: win, chatList: chatList, targetName: resolvedChatName, timeoutMs: 500)
-    if !verifiedHeader.isEmpty && !headerMatchesTarget(verifiedHeader, resolvedChatName) {
-        failJSON("HEADER_MISMATCH", "目标会话校验失败：预期「\(resolvedChatName)」，当前窗口标题「\(verifiedHeader)」")
-    }
-
-    guard let composer = findComposerTextArea(win: win, chatList: chatList) else {
-        failJSON("COMPOSER_NOT_FOUND", "未定位到企业微信消息输入框")
-    }
-
-    if dryRun {
-        writeJSON([
-            "ok": true,
-            "dry_run": true,
-            "chat_name": resolvedChatName,
-            "verified_header": verifiedHeader,
-            "composer_found": true,
-            "external_sent_id": "wecom_ax_dryrun_\(UUID().uuidString.prefix(12).lowercased())",
-        ])
-    }
-
-    func composerIsEmpty() -> Bool {
-        return axString(composer, kAXValueAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    func waitComposerCleared(timeoutMs: Int = 450) -> Bool {
-        var elapsed = 0
-        while elapsed <= timeoutMs {
-            if composerIsEmpty() { return true }
-            usleep(75_000)
-            elapsed += 75
-        }
-        return composerIsEmpty()
-    }
-
-    _ = AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-    usleep(80_000)
-    let setErr = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
-    usleep(80_000)
-    let readBack = axString(composer, kAXValueAttribute as String)
-
-    if setErr != .success || readBack.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        failJSON("COMPOSER_WRITE_FAILED", "输入框拒绝 AXValue 直接写入（err=\(setErr.rawValue)），已中止发送防止发出空消息")
-    }
-
-    // Attempt 1: Non-intrusive background dispatch (AXPress Send button or background Return)
-    var sentConfirmed = false
-    if let sendBtn = findSendButton(win: win, composerFrame: axFrame(composer)),
-       AXUIElementPerformAction(sendBtn, kAXPressAction as CFString) == .success {
-        sentConfirmed = waitComposerCleared(timeoutMs: 500)
-    } else {
-        _ = postReturnKeyToPid(app.processIdentifier, withCommand: false)
-        sentConfirmed = waitComposerCleared(timeoutMs: 450)
-        // If Return inserted a newline, WeCom's send shortcut is Cmd+Return
-        if !sentConfirmed {
-            let cur = axString(composer, kAXValueAttribute as String)
-            if cur.count > textToSend.count {
-                _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
-                usleep(60_000)
-                _ = postReturnKeyToPid(app.processIdentifier, withCommand: true)
-                sentConfirmed = waitComposerCleared(timeoutMs: 450)
+        case "chats":
+            guard let context = contextID(app, win) else {
+                failJSON("AX_CONTEXT_CHANGED", "企微窗口未就绪。")
             }
-        }
-    }
-
-    // Attempt 2: If WeCom ignored background CGEvent while inactive/minimized,
-    // briefly raise WeCom, verify header again, dispatch Return/Cmd+Return, and restore previous app.
-    if !sentConfirmed {
-        let prevFrontApp = NSWorkspace.shared.frontmostApplication
-        if win.minimized {
-            _ = AXUIElementSetAttributeValue(win.element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
-            usleep(350_000)
-        }
-        _ = AXUIElementPerformAction(win.element, kAXRaiseAction as CFString)
-        if !app.activate(options: []), let bundleURL = app.bundleURL {
-            let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
-            let sem = DispatchSemaphore(value: 0)
-            NSWorkspace.shared.openApplication(at: bundleURL, configuration: cfg) { _, _ in
-                sem.signal()
+            let limit = Int(flagValue("--limit") ?? "40") ?? 40
+            guard let chatList = findChatListContainer(win: win) else {
+                failJSON("CHAT_LIST_NOT_FOUND", "未定位到企业微信左侧会话列表，请运行 wecom-ax inspect 协助适配")
             }
-            _ = sem.wait(timeout: .now() + .milliseconds(450))
-        }
-        usleep(220_000)
-
-        let recheckHeader = findActiveChatHeader(win: win, chatList: chatList)
-        if !recheckHeader.isEmpty && !headerMatchesTarget(recheckHeader, resolvedChatName) {
-            if let prev = prevFrontApp, prev.processIdentifier != app.processIdentifier {
-                _ = prev.activate(options: [])
+            let rows = parseChatRows(chatList: chatList, window: win, limit: max(1, min(limit, 200)))
+            let items: [[String: Any]] = rows.map { r in
+                [
+                    "name": r.name,
+                    "subtitle": r.subtitle,
+                    "preview": r.preview,
+                    "time_text": r.timeText,
+                    "unread_count": r.unreadCount,
+                    "has_unread_dot": r.hasUnreadDot,
+                    "selected": r.selected,
+                ]
             }
-            failJSON("HEADER_MISMATCH", "发送前二次校验失败：预期「\(resolvedChatName)」，当前窗口「\(recheckHeader)」")
-        }
+            writeJSON([
+                "ok": true,
+                "context_id": context,
+                "active_chat": findActiveChatHeader(win: win, chatList: chatList),
+                "count": items.count,
+                "chats": items,
+            ])
 
-        _ = AXUIElementSetAttributeValue(composer, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
-        usleep(80_000)
-        _ = postReturnKeyToPid(app.processIdentifier, withCommand: false)
-        sentConfirmed = waitComposerCleared(timeoutMs: 500)
+        case "read-verified", "send-verified":
+            let sending = cmd == "send-verified"
+            let deadline = flagValue("--deadline-ms").flatMap(Double.init)
+            guard args.count >= 2, let context = contextID(app, win), context == flagValue("--context-id"),
+                  let chatList = findChatListContainer(win: win), let subtitle = flagValue("--subtitle") else {
+                failJSON("AX_CONTEXT_CHANGED", "企微上下文不可核对。", extra: ["delivery_state":"not_attempted"])
+            }
+            let target = AxTarget(context: context, name: args[1], subtitle: subtitle)
+            let archive = !sending && hasFlag("--archive")
+            let limit = max(1, min(Int(flagValue("--limit") ?? "20") ?? 20, archive ? 200 : 20))
+            let controls = LiveControls(app, win, chatList, context, limit, sending ? deadline : nil, archive: archive)
+            if sending {
+                guard let until = deadline, until.isFinite, let expected = flagValue("--expected-tail"),
+                      let line = readLine(), let body = try? JSONDecoder().decode([String: String].self, from: Data(line.utf8)),
+                      let text = body["text"] else {
+                    failJSON("AX_GUARD_REQUIRED", "发送凭据缺失。", extra: ["delivery_state":"not_attempted"])
+                }
+                let result = guardedSend(controls, target, expectedTail: expected, text: text, dryRun: hasFlag("--dry-run"))
+                if result.state == "local_visible" {
+                    writeJSON(["ok":true, "delivery_state":result.state, "external_sent_id":"ax_local_" + UUID().uuidString])
+                }
+                writeJSON(["ok":false, "delivery_state":result.state, "error_code":result.code])
+            }
+            guard let read = guardedRead(controls, target, currentOnly: hasFlag("--current-only"), restore: hasFlag("--restore")) else {
+                failJSON("AX_OBSERVATION_INCOMPLETE", "用户正在操作或缺少连续的会话证据。")
+            }
+            let messages = read.messages.map { m in
+                ["direction":m.direction, "sender":m.sender, "text":m.text, "msg_type":m.msgType, "time_text":m.timeText]
+            }
+            writeJSON([
+                "ok":true, "verified":true, "at_bottom":read.atBottom, "context_id":context,
+                "chat_name":target.name, "subtitle":target.subtitle, "active_header":read.header,
+                "messages":messages, "count":messages.count, "tail_token":read.token, "partial_window":read.partial,
+            ])
 
-        if !sentConfirmed {
-            _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, textToSend as CFTypeRef)
-            usleep(60_000)
-            _ = postReturnKeyToPid(app.processIdentifier, withCommand: true)
-            sentConfirmed = waitComposerCleared(timeoutMs: 500)
-        }
-
-        if let prev = prevFrontApp, prev.processIdentifier != app.processIdentifier {
-            _ = prev.activate(options: [])
+        default:
+            failJSON("AX_GUARD_REQUIRED", "请使用与当前版本匹配的企微桥。旧版读写指令已停用。")
         }
     }
-
-    if !sentConfirmed {
-        // Clear lingering draft text so it isn't accidentally sent later
-        _ = AXUIElementSetAttributeValue(composer, kAXValueAttribute as CFString, "" as CFTypeRef)
-        failJSON("SEND_NOT_CONFIRMED", "已写入输入框，但企业微信未响应回车发送（请确认企业微信窗口未被锁屏/模态弹窗遮挡，且发送快捷键为 Enter 或 Cmd+Enter）")
-    }
-
-    writeJSON([
-        "ok": true,
-        "dry_run": false,
-        "chat_name": resolvedChatName,
-        "verified_header": verifiedHeader,
-        "external_sent_id": "wecom_ax_sent_\(UUID().uuidString.prefix(12).lowercased())",
-    ])
-
-default:
-    failJSON("UNKNOWN_COMMAND", "未知子命令: \(cmd)。支持: status | inspect | chats | read | send")
 }

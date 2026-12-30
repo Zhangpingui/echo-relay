@@ -1,19 +1,26 @@
 import { execFile } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { observeWindow, rejected, verifiedMessages, visibleRows, type Observation } from "./ax-observe.js";
+import { AxState, blocked, digest, nameKey, unknown, type ReadJob, type SidebarRow } from "./ax-state.js";
+import { resolveDefaultWeComNativeBinPath } from "./native-driver.js";
 import {
   isLikelyWeComGroupName,
   isWeComSystemOrOaChat,
+  type AxHealth,
+  type BridgeLiveWeComContact,
   type BridgeMessageReceivedFrame,
   type MsgType,
 } from "@echo-relay/shared";
-import type { WeComCandidate, WeComSendMode, WeComSendResult, WeComTransport } from "./index.js";
-
-const execFileAsync = promisify(execFile);
+import type {
+  WeComCandidate,
+  WeComSendGuard,
+  WeComSendMode,
+  WeComSendResult,
+  WeComTransport,
+} from "./index.js";
 
 export interface WeComAxChatItem {
   name: string;
@@ -22,6 +29,7 @@ export interface WeComAxChatItem {
   time_text?: string;
   unread_count?: number;
   selected?: boolean;
+  has_unread_dot?: boolean;
 }
 
 export interface WeComAxMessageItem {
@@ -52,15 +60,26 @@ export interface WeComAxStatusResult {
   error_message?: string;
 }
 
-export type AxCommandRunner = (args: string[], timeoutMs?: number) => Promise<Record<string, unknown>>;
+interface NativeInput {
+  text: string;
+  isCurrent: () => boolean;
+}
+
+export type AxCommandRunner = (
+  args: string[],
+  timeoutMs?: number,
+  input?: NativeInput,
+) => Promise<Record<string, unknown>>;
 
 export interface NativeAxWeComTransportOptions {
   /** Path to compiled `wecom-ax` Swift helper binary. Defaults to `../dist/wecom-ax`. */
   axBinPath?: string;
   /** Local SQLite path to persist seen message fingerprints across restarts (`:memory:` for tests). */
   stateDbPath?: string;
-  /** Default true: validates target + composer without actually pressing send. */
+  /** Default true: no sending or UI mutations from a send command. */
   dryRun?: boolean;
+  /** Local acceptance mode denies sends and automatic chat switches. */
+  captureOnly?: boolean;
   /** Extra chat names to ignore in addition to built-in OA/broadcast filters. */
   ignoreChats?: string[];
   /** Restore previously selected WeCom chat after background reads (default true). */
@@ -69,37 +88,73 @@ export interface NativeAxWeComTransportOptions {
   maxChatsPerPoll?: number;
   /** Emit currently unread messages on the first poll tick after startup (default false: baseline only). */
   emitUnreadOnFirstPoll?: boolean;
+  /** Checked before every native action and while a write is in flight. */
+  ownerMode?: () => NonNullable<AxHealth["ownerMode"]>;
   /** Injectable runner for unit tests. */
   execRunner?: AxCommandRunner;
 }
 
-function parseJsonSafe(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = JSON.parse(trimmed);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    const start = trimmed.indexOf("{");
-    const end = trimmed.lastIndexOf("}");
-    if (start >= 0 && end > start) {
-      try {
-        const parsed = JSON.parse(trimmed.slice(start, end + 1));
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-          ? (parsed as Record<string, unknown>)
-          : null;
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
+function runHelper(
+  path: string,
+  args: string[],
+  timeoutMs = 15_000,
+  input?: NativeInput,
+): Promise<Record<string, unknown>> {
+  if (!existsSync(path))
+    return Promise.resolve({
+      ok: false,
+      error_code: "WECOM_AX_BIN_MISSING",
+      delivery_state: "not_attempted",
+    });
+  if (input && !input.isCurrent())
+    return Promise.resolve({ ok: false, error_code: "AX_EXPIRED", delivery_state: "not_attempted" });
+  return new Promise((resolve) => {
+    let monitor: ReturnType<typeof setInterval> | undefined;
+    const child = execFile(
+      path,
+      args,
+      { timeout: timeoutMs, encoding: "utf8", killSignal: "SIGKILL", windowsHide: true },
+      (err, stdout) => {
+        if (monitor) clearInterval(monitor);
+        if (!err?.killed && !err?.signal) {
+          try {
+            const value = JSON.parse(stdout);
+            if (
+              value &&
+              typeof value === "object" &&
+              !Array.isArray(value) &&
+              (!err || (value.ok === false && value.delivery_state === "not_attempted"))
+            ) {
+              return resolve(value);
+            }
+          } catch {
+            /* Never include process arguments, text or output in diagnostics. */
+          }
+        }
+        resolve({ ok: false, error_code: "WECOM_AX_EXEC_ERROR" });
+      },
+    );
+    child.stdin?.on("error", () => {
+      /* helper may exit before reading the pipe */
+    });
+    if (input) {
+      // A live pipe is also the native helper's permission to proceed.
+      child.stdin?.write(JSON.stringify({ text: input.text }) + "\n");
+      monitor = setInterval(() => {
+        if (!input.isCurrent()) {
+          child.stdin?.destroy();
+          child.kill("SIGKILL");
+        }
+      }, 25);
+      monitor.unref();
+    } else child.stdin?.end();
+  });
 }
 
 function normalizeMsgType(raw: unknown): MsgType {
-  const t = String(raw ?? "text").trim().toLowerCase();
+  const t = String(raw ?? "unknown")
+    .trim()
+    .toLowerCase();
   if (t === "image" || t === "voice" || t === "file" || t === "card" || t === "text") {
     return t;
   }
@@ -112,37 +167,45 @@ function normalizeMsgType(raw: unknown): MsgType {
  * never corrupt sliding-window overlap matching.
  */
 export function buildVisibleMessageKey(msg: WeComAxMessageItem): string {
-  const dir = String(msg.direction ?? "inbound").trim().toLowerCase() === "outbound" ? "outbound" : "inbound";
-  const sender = String(msg.sender ?? "").trim();
-  const msgType = normalizeMsgType(msg.msg_type);
-  const text = String(msg.text ?? "").trim();
-  return `${dir}\u001f${sender}\u001f${msgType}\u001f${text}`;
+  return JSON.stringify([
+    msg.direction,
+    msg.sender?.trim() ?? "",
+    normalizeMsgType(msg.msg_type),
+    msg.text.trim(),
+  ]);
 }
 
-/**
- * Finds where genuinely new tail messages begin in `currKeys` by anchoring
- * the longest trailing suffix of `prevKeys` against `currKeys` (leftmost match).
- * Returns `-1` when there is zero overlap (e.g. first read or full-viewport burst).
- */
-export function findWindowNewStartIndex(prevKeys: string[], currKeys: string[]): number {
-  if (prevKeys.length === 0 || currKeys.length === 0) return -1;
-  const maxK = Math.min(prevKeys.length, currKeys.length);
-  for (let k = maxK; k >= 1; k -= 1) {
-    const suffixStart = prevKeys.length - k;
-    for (let start = 0; start <= currKeys.length - k; start += 1) {
-      let matched = true;
-      for (let j = 0; j < k; j += 1) {
-        if (prevKeys[suffixStart + j] !== currKeys[start + j]) {
-          matched = false;
-          break;
-        }
-      }
-      if (matched) {
-        return start + k;
-      }
+/** A repeated suffix without a unique alignment can also be old history. */
+export function findWindowNewStartIndex(previous: string[], current: string[]): number {
+  for (let size = Math.min(previous.length, current.length); size > 0; size--) {
+    const suffix = previous.slice(-size);
+    let end = -1;
+    for (let start = 0; start + size <= current.length; start++) {
+      if (!suffix.every((key, i) => key === current[start + i])) continue;
+      // An unchanged full prefix followed by growth is ordinary repetition.
+      if (size === previous.length && start === 0) return size;
+      // A single common phrase with contradictory history is not an anchor.
+      if (size === 1 && (start > 0 || previous.length > 1)) return -1;
+      if (end !== -1) return -1;
+      end = start + size;
     }
+    if (end !== -1) return end;
   }
   return -1;
+}
+
+function previewMatchesTail(preview: string, last: WeComAxMessageItem): boolean {
+  const normalize = (text: string) => text.trim().normalize("NFC").replace(/\s+/g, " ");
+  let summary = normalize(preview);
+  const body = normalize(last.text ?? "");
+  const sender = normalize(last.sender ?? "");
+  if (summary === body && body) return true;
+  if (sender && (summary.startsWith(sender + "：") || summary.startsWith(sender + ":"))) {
+    summary = summary.slice(sender.length + 1).trim();
+  }
+  if (summary === body && body) return true;
+  const prefix = summary.replace(/(?:…+|\.{3})$/, "").trim();
+  return prefix.length >= 4 && prefix !== summary && body.startsWith(prefix);
 }
 
 export function computeNativeMessageFingerprint(
@@ -167,23 +230,12 @@ export function computeNativeMessageFingerprint(
 }
 
 export function defaultWeComAxBinPath(): string {
-  const here = dirname(fileURLToPath(import.meta.url));
-  // Works from both dist/ and src/
-  const candidateDist = join(here, "wecom-ax");
-  if (existsSync(candidateDist)) return candidateDist;
-  return join(here, "..", "dist", "wecom-ax");
+  return resolveDefaultWeComNativeBinPath(import.meta.url);
 }
 
-/**
- * Clean-room open-source macOS Enterprise WeChat transport backed directly by
- * EchoRelay's built-in Swift AXUIElement helper (`native/wecom-ax.swift`) and
- * Node 24 native `node:sqlite` fingerprint state tracking.
- *
- * Requires ZERO external proprietary CLI tools — works out of the box for any
- * macOS user who clones EchoRelay and grants Accessibility permission.
- */
 export class NativeAxWeComTransport implements WeComTransport {
   readonly isDryRun: boolean;
+  private readonly archiveCurrentOnly: boolean;
   private readonly axBinPath: string;
   private readonly stateDbPath: string;
   private readonly ignoreChats: string[];
@@ -191,9 +243,15 @@ export class NativeAxWeComTransport implements WeComTransport {
   private readonly maxChatsPerPoll: number;
   private readonly emitUnreadOnFirstPoll: boolean;
   private readonly execRunner: AxCommandRunner;
-  private readonly db: DatabaseSync;
-  private initializedBaseline = false;
+  private readonly ownerMode?: NativeAxWeComTransportOptions["ownerMode"];
+  private lastProbe: AxHealth["probe"];
+  private lastProbeAt = 0;
+  readonly axGuard = true;
+  private readonly state: AxState;
   private axLock: Promise<void> = Promise.resolve();
+  // A badge can repaint one scan after the bubble. This hint is local
+  // to a single read-only scan and never contains a name or message.
+  private badgeHint?: { id: string; tick: number; seq: number; unread: number };
 
   /**
    * Serializes all AX UI operations (`chats` / `read` / `send`) so background
@@ -219,7 +277,8 @@ export class NativeAxWeComTransport implements WeComTransport {
       options.stateDbPath ??
       process.env.WECOM_AX_STATE_DB ??
       join(process.cwd(), "data", "wecom_native_ax_state.db");
-    this.isDryRun = options.dryRun ?? true;
+    this.archiveCurrentOnly = options.dryRun ?? true;
+    this.isDryRun = this.archiveCurrentOnly || options.captureOnly === true;
     this.restoreActiveChat = options.restoreActiveChat ?? true;
     this.maxChatsPerPoll = Math.max(1, Math.min(options.maxChatsPerPoll ?? 5, 15));
     this.emitUnreadOnFirstPoll = options.emitUnreadOnFirstPoll ?? false;
@@ -230,420 +289,393 @@ export class NativeAxWeComTransport implements WeComTransport {
         .map((s) => s.trim())
         .filter(Boolean);
 
-    this.execRunner =
-      options.execRunner ??
-      (async (args: string[], timeoutMs: number = 15_000) => {
-        if (!existsSync(this.axBinPath)) {
-          return {
-            ok: false,
-            error_code: "WECOM_AX_BIN_MISSING",
-            error_message: `Built-in macOS helper not found at ${this.axBinPath}. Run: npm --workspace=@echo-relay/wecom-local-bridge run build:native`,
-          };
-        }
-        try {
-          const { stdout } = await execFileAsync(this.axBinPath, args, { timeout: timeoutMs });
-          return (
-            parseJsonSafe(stdout) ?? {
-              ok: false,
-              error_code: "WECOM_AX_PARSE_ERROR",
-              error_message: "wecom-ax returned non-JSON stdout",
-            }
-          );
-        } catch (err) {
-          const stdout =
-            err && typeof err === "object" && "stdout" in err
-              ? String((err as { stdout?: unknown }).stdout ?? "")
-              : "";
-          const parsed = parseJsonSafe(stdout);
-          if (parsed) return parsed;
-          return {
-            ok: false,
-            error_code: "WECOM_AX_EXEC_ERROR",
-            error_message: err instanceof Error ? err.message : String(err),
-          };
-        }
-      });
-
-    if (this.stateDbPath !== ":memory:") {
-      mkdirSync(dirname(this.stateDbPath), { recursive: true });
-    }
-    this.db = new DatabaseSync(this.stateDbPath);
-    if (this.stateDbPath !== ":memory:") {
-      this.db.exec("PRAGMA journal_mode = WAL;");
-      this.db.exec("PRAGMA busy_timeout = 5000;");
-    }
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS seen_messages (
-        fingerprint   TEXT PRIMARY KEY,
-        chat_name     TEXT NOT NULL,
-        direction     TEXT NOT NULL,
-        content       TEXT NOT NULL,
-        first_seen_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS chat_snapshots (
-        chat_name     TEXT PRIMARY KEY,
-        subtitle      TEXT NOT NULL DEFAULT '',
-        last_preview  TEXT NOT NULL DEFAULT '',
-        last_unread   INTEGER NOT NULL DEFAULT 0,
-        updated_at    TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS runtime_meta (
-        key           TEXT PRIMARY KEY,
-        value         TEXT NOT NULL,
-        updated_at    TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS chat_window_state (
-        chat_name     TEXT PRIMARY KEY,
-        window_json   TEXT NOT NULL DEFAULT '[]',
-        seq           INTEGER NOT NULL DEFAULT 0,
-        updated_at    TEXT NOT NULL
-      );
-    `);
-  }
-
-  private recordRuntimeMeta(key: string, value: string): void {
-    try {
-      this.db
-        .prepare(`
-          INSERT INTO runtime_meta (key, value, updated_at)
-          VALUES (?, ?, ?)
-          ON CONFLICT(key) DO UPDATE SET
-            value = excluded.value,
-            updated_at = excluded.updated_at
-        `)
-        .run(key, value, new Date().toISOString());
-    } catch {
-      // non-fatal diagnostic write
-    }
+    this.ownerMode = options.ownerMode;
+    const runner: AxCommandRunner = options.execRunner ??
+      ((args, timeout, input) => runHelper(this.axBinPath, args, timeout, input));
+    this.execRunner = (args, timeout, input) => {
+      if (this.conflict()) return Promise.resolve({ ...rejected("AX_OWNER_BUSY"), delivery_state:"not_attempted" });
+      return runner(args, timeout, input);
+    };
+    if (this.stateDbPath !== ":memory:") mkdirSync(dirname(this.stateDbPath), { recursive: true });
+    this.state = new AxState(new DatabaseSync(this.stateDbPath));
   }
 
   close(): void {
+    this.state.close();
+  }
+  private conflict() {
+    return this.ownerMode?.() === "conflict";
+  }
+  async drain(): Promise<void> {
+    await this.axLock;
+  }
+  getAxHealth(): AxHealth {
+    const health = this.state.getAxHealth();
+    if (!this.ownerMode) return health;
+    const ownerMode = this.ownerMode();
+    if (ownerMode === "conflict") return { ...health, ownerMode, status: "waiting" };
+    const probe = Date.now() - this.lastProbeAt <= 60_000 ? this.lastProbe : undefined;
+    return { ...health, ownerMode, ...(probe ? { probe } : {}) };
+  }
+  pendingInbound(): BridgeMessageReceivedFrame[] {
+    return this.conflict() ? [] : this.state.pendingInbound();
+  }
+  confirmInbound(eventId: string): void {
+    this.state.confirmInbound(eventId);
+  }
+
+  async getStatus(permissionOnly = false): Promise<WeComAxStatusResult> {
+    const args = permissionOnly ? ["status", "--permission-only"] : ["status"];
+    return this.withAxLock(async () => (await this.execRunner(args, 10_000)) as unknown as WeComAxStatusResult);
+  }
+
+  async observe(request: Observation, current: () => boolean = () => true): Promise<Record<string, unknown>> {
     try {
-      this.db.close();
+      return await this.withAxLock(() => observeWindow(request, this.execRunner, this.archiveCurrentOnly, current));
     } catch {
-      // ignore
+      return rejected("AX_UNAVAILABLE");
     }
   }
 
-  async getStatus(): Promise<WeComAxStatusResult> {
-    const res = await this.execRunner(["status"], 10_000);
-    return res as unknown as WeComAxStatusResult;
-  }
-
-  private async fetchVisibleChats(limit = 60): Promise<WeComAxChatItem[]> {
-    const res = await this.execRunner(["chats", "--limit", String(limit)], 12_000);
-    if (res.ok !== true || !Array.isArray(res.chats)) {
-      const code = String(res.error_code ?? "CHATS_FAILED");
-      const msg = String(res.error_message ?? "");
-      this.recordRuntimeMeta("last_ax_poll_status", `${code}${msg ? `: ${msg}` : ""}`);
-      return [];
-    }
-    this.recordRuntimeMeta("last_ax_poll_status", `ok:${res.chats.length}`);
-    return (res.chats as WeComAxChatItem[]).filter(
-      (c) => typeof c?.name === "string" && c.name.trim().length > 0,
-    );
-  }
-
-  async findMatchingContacts(
-    displayName: string,
-    _disambiguationHint: string,
-  ): Promise<WeComCandidate[]> {
-    return this.withAxLock(async () => {
-      const targetNorm = displayName.trim().toLowerCase();
-      const byKey = new Map<string, WeComCandidate>();
-
-      const visible = await this.fetchVisibleChats(100);
-      for (const c of visible) {
-        const name = c.name.trim();
-        if (name.toLowerCase() !== targetNorm) continue;
-        const subtitle = String(c.subtitle ?? "").trim();
-        const key = `${name.toLowerCase()}::${subtitle.toLowerCase()}`;
-        byKey.set(key, {
-          externalId: name,
-          displayName: name,
-          disambiguationHint: subtitle,
+  private async sidebar(timeout = 12_000): Promise<{ context: string; rows: SidebarRow[] } | null> {
+    try {
+      const res = await this.execRunner(["chats", "--limit", "60"], timeout);
+      const view = visibleRows(res);
+      if (!view) return null;
+      const rows: SidebarRow[] = [];
+      for (const row of view.rows) {
+        const name = row.name.trim();
+        if (isWeComSystemOrOaChat(name, undefined, this.ignoreChats)) continue;
+        rows.push({
+          name,
+          hint: row.subtitle?.trim() ?? "",
+          preview: row.preview?.trim() ?? "",
+          selected: row.selected === true,
+          unread: row.unread_count ?? 0,
         });
       }
-
-      // Fallback to persisted snapshot cache if chat scrolled out of current viewport
-      if (byKey.size === 0) {
-        const rows = this.db
-          .prepare("SELECT chat_name, subtitle FROM chat_snapshots WHERE LOWER(TRIM(chat_name)) = ?")
-          .all(targetNorm) as Array<{ chat_name: string; subtitle: string }>;
-        for (const r of rows) {
-          const key = `${r.chat_name.toLowerCase()}::${r.subtitle.toLowerCase()}`;
-          byKey.set(key, {
-            externalId: r.chat_name,
-            displayName: r.chat_name,
-            disambiguationHint: r.subtitle,
-          });
-        }
-      }
-
-      return Array.from(byKey.values());
-    });
+      return { context: view.context, rows };
+    } catch {
+      return null;
+    }
   }
 
-  async sendText(
-    target: { externalId: string; displayName: string; disambiguationHint: string },
-    text: string,
-    _mode: WeComSendMode = "human_approved",
-  ): Promise<WeComSendResult> {
+  async listLiveBindings(refresh = true): Promise<{
+    ok: boolean;
+    contacts: BridgeLiveWeComContact[];
+    conflictCount: number;
+    errorCode?: string | null;
+  }> {
+    if (this.conflict()) {
+      return { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_OWNER_BUSY" };
+    }
     return this.withAxLock(async () => {
-      const args = ["send", target.displayName, text];
-      if (target.disambiguationHint.trim()) {
-        args.push("--subtitle", target.disambiguationHint.trim());
+      if (this.conflict()) {
+        return { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_OWNER_BUSY" };
       }
-      if (this.isDryRun) {
-        args.push("--dry-run");
+      if (refresh || !this.state.hasClockTick()) {
+        const sidebar = await this.sidebar();
+        if (!sidebar) {
+          this.state.diagnostic("last_ax_poll_status", "AX_SIDEBAR_UNAVAILABLE");
+          return {
+            ok: false,
+            contacts: [],
+            conflictCount: 0,
+            errorCode: "AX_SIDEBAR_UNAVAILABLE",
+          };
+        }
+        // Limit=0 updates ax2_bindings and queues unread metadata without switching or reading chats.
+        this.state.scan(sidebar.context, sidebar.rows, 0, this.emitUnreadOnFirstPoll, true);
       }
-
-      const res = await this.execRunner(args, 20_000);
-      if (res.ok === true) {
-        const sentId =
-          typeof res.external_sent_id === "string" && res.external_sent_id
-            ? res.external_sent_id
-            : `wecom_ax_${this.isDryRun ? "dryrun" : "sent"}_${randomUUID().slice(0, 12)}`;
-        return {
-          ok: true,
-          externalSentId: sentId,
-          errorCode: null,
-          errorMessage: null,
-        };
-      }
-
-      const code = String(res.error_code ?? "WECOM_AX_SEND_ERROR");
-      const msg = String(res.error_message ?? "macOS WeCom Accessibility send failed");
+      const rows = this.state.activeBindings();
       return {
-        ok: false,
-        externalSentId: null,
-        errorCode: code,
-        errorMessage: msg,
+        ok: true,
+        contacts: rows.map((row) => ({
+          external_id: row.id,
+          display_name: row.name,
+          disambiguation_hint: row.hint,
+          chat_type: isLikelyWeComGroupName(row.name, false) ? "group" : "direct",
+          selected: Boolean(row.selected),
+          unread_count: row.unread,
+        })),
+        conflictCount: this.state.lastConflictCount(),
+        errorCode: null,
       };
     });
   }
 
-  async pollNewMessages(_sinceIso?: string): Promise<BridgeMessageReceivedFrame[]> {
+  async findMatchingContacts(displayName: string, _hint: string): Promise<WeComCandidate[]> {
     return this.withAxLock(async () => {
-      return this.pollNewMessagesUnlocked();
+      const visible = await this.sidebar();
+      if (!visible) return [];
+      const matches = visible.rows.filter((row) => nameKey(row.name) === nameKey(displayName));
+      const binding = this.state.binding(displayName);
+      if (
+        binding &&
+        (matches.length !== 1 ||
+          binding.context !== visible.context ||
+          binding.name !== matches[0].name ||
+          binding.hint !== matches[0].hint)
+      ) {
+        this.state.retire(binding.id);
+      }
+      const id = this.state.binding(displayName)?.id ?? "";
+      return matches.map((row) => ({
+        displayName: row.name,
+        disambiguationHint: row.hint,
+        externalId: id,
+      }));
     });
   }
 
-  private async pollNewMessagesUnlocked(): Promise<BridgeMessageReceivedFrame[]> {
-    const visibleChats = await this.fetchVisibleChats(60);
-    if (visibleChats.length === 0) {
+  async sendText(
+    target: WeComCandidate,
+    text: string,
+    mode: WeComSendMode = "human_approved",
+    guard?: WeComSendGuard,
+  ): Promise<WeComSendResult> {
+    return this.withAxLock(async () => {
+      if (
+        !guard ||
+        !guard.triggerExternalMsgId ||
+        !guard.idempotencyKey ||
+        !text.trim() ||
+        !Number.isSafeInteger(guard.deadlineMs) ||
+        !target.externalId.startsWith("ax2_")
+      )
+        return blocked("AX_GUARD_REQUIRED");
+      const current = () => !this.conflict() && guard.isCurrent() && Date.now() < guard.deadlineMs;
+      if (!current()) return blocked("AX_EXPIRED");
+      const intent = {
+        key: guard.idempotencyKey,
+        binding: target.externalId,
+        trigger: guard.triggerExternalMsgId,
+        digest: digest(
+          JSON.stringify([
+            target.externalId,
+            target.displayName,
+            target.disambiguationHint,
+            guard.triggerExternalMsgId,
+            mode,
+            text,
+          ]),
+        ),
+      };
+      if (this.isDryRun) return { ...blocked("AX_READ_ONLY"), deliveryState: "dry_run" };
+      const replay = this.state.replay(intent);
+      if (replay) return replay;
+      const binding = this.state.eligible(intent);
+      if (!binding || binding.name !== target.displayName || binding.hint !== target.disambiguationHint)
+        return blocked();
+      const visible = await this.sidebar(Math.max(1, Math.min(6000, guard.deadlineMs - Date.now())));
+      if (!visible || !current()) return blocked();
+      const matches = visible.rows.filter((row) => nameKey(row.name) === nameKey(binding.name));
+      if (
+        visible.context !== binding.context ||
+        matches.length !== 1 ||
+        matches[0].name !== binding.name ||
+        matches[0].hint !== binding.hint
+      ) {
+        this.state.retire(binding.id);
+        return blocked("AMBIGUOUS_TARGET");
+      }
+      if (digest(matches[0].preview) !== binding.preview || matches[0].unread > binding.unread)
+        return blocked();
+      const args = [
+        "send-verified",
+        binding.name,
+        "--subtitle",
+        binding.hint,
+        "--context-id",
+        binding.context,
+        "--expected-tail",
+        binding.tail,
+        "--deadline-ms",
+        String(guard.deadlineMs),
+      ];
+      const refusal = this.state.reserve(intent, binding.tail);
+      if (refusal) return refusal;
+      try {
+        let result: WeComSendResult = unknown();
+        if (!current()) result = blocked("AX_EXPIRED");
+        else {
+          const res = await this.execRunner(args, Math.max(1, guard.deadlineMs - Date.now()), {
+            text,
+            isCurrent: current,
+          });
+          if (
+            res.ok === true &&
+            res.delivery_state === "local_visible" &&
+            typeof res.external_sent_id === "string" &&
+            res.external_sent_id.trim() &&
+            !res.error_code &&
+            current()
+          ) {
+            result = {
+              ok: true,
+              deliveryState: "local_visible",
+              externalSentId: res.external_sent_id,
+              errorCode: null,
+              errorMessage: null,
+            };
+          } else if (res.ok === false && res.delivery_state === "not_attempted") {
+            result = blocked(res.error_code === "AX_CHECK_DRAFT" ? "AX_CHECK_DRAFT" : "AX_RECHECK_FAILED");
+          }
+        }
+        this.state.finish(intent, result);
+        return result;
+      } catch {
+        // Leave the durable reservation intact if the native child or the
+        // database failed after the operation could have started.
+        return unknown();
+      }
+    });
+  }
+
+  async pollNewMessages(_sinceIso?: string): Promise<BridgeMessageReceivedFrame[]> {
+    if (this.conflict()) return [];
+    if (this.ownerMode && Date.now() - this.lastProbeAt > 30_000) {
+      this.lastProbeAt = Date.now();
+      this.lastProbe = undefined;
+      const s = await this.getStatus(true).catch(() => null);
+      if (s?.ok && typeof s.running === "boolean" && typeof s.ax_trusted === "boolean") {
+        this.lastProbe = { running:s.running, trusted:s.ax_trusted };
+      }
+    }
+    if (this.conflict()) return [];
+    const jobs = await this.withAxLock(async () => {
+      const sidebar = await this.sidebar();
+      if (!sidebar) {
+        this.state.diagnostic("last_ax_poll_status", "AX_SIDEBAR_UNAVAILABLE");
+        return [];
+      }
+      return this.state.scan(
+        sidebar.context,
+        sidebar.rows,
+        this.maxChatsPerPoll,
+        this.emitUnreadOnFirstPoll,
+        this.isDryRun,
+      );
+    });
+    const frames: BridgeMessageReceivedFrame[] = [];
+    for (const job of jobs) {
+      if (this.conflict()) break;
+      frames.push(...(await this.withAxLock(() => this.read(job))));
+    }
+    return frames;
+  }
+
+  private async read(job: ReadJob): Promise<BridgeMessageReceivedFrame[]> {
+    const args = [
+      "read-verified",
+      job.name,
+      "--subtitle",
+      job.hint,
+      "--context-id",
+      job.context,
+      "--limit",
+      "20",
+    ];
+    if (job.selected || this.isDryRun) args.push("--current-only");
+    else if (this.restoreActiveChat) args.push("--restore");
+    let result: Record<string, unknown>;
+    try {
+      result = await this.execRunner(args, 15_000);
+    } catch {
+      result = {};
+    }
+    const messages = verifiedMessages(result, job, 20);
+    const partial = result.partial_window === true;
+    if (!messages || typeof result.tail_token !== "string" || (partial && !this.isDryRun)) {
+      this.state.retry(job);
       return [];
     }
+    return this.accept(job, messages, result.tail_token, partial);
+  }
 
-    const nowIso = new Date().toISOString();
-    const humanChats = visibleChats.filter(
-      (c) => !isWeComSystemOrOaChat(c.name, undefined, this.ignoreChats),
-    );
-
-    const prevStmt = this.db.prepare(
-      "SELECT subtitle, last_preview, last_unread FROM chat_snapshots WHERE chat_name = ?",
-    );
-    const upsertSnapStmt = this.db.prepare(`
-      INSERT INTO chat_snapshots (chat_name, subtitle, last_preview, last_unread, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(chat_name) DO UPDATE SET
-        subtitle = excluded.subtitle,
-        last_preview = excluded.last_preview,
-        last_unread = excluded.last_unread,
-        updated_at = excluded.updated_at
-    `);
-
-    const isFirstTick = !this.initializedBaseline;
-    this.initializedBaseline = true;
-
-    const chatsToRead: Array<{ chat: WeComAxChatItem; seedOnly: boolean }> = [];
-
-    for (const chat of humanChats) {
-      const name = chat.name.trim();
-      const subtitle = String(chat.subtitle ?? "").trim();
-      const preview = String(chat.preview ?? "").trim();
-      const unread = Math.max(0, Number(chat.unread_count ?? 0) || 0);
-
-      const prev = prevStmt.get(name) as
-        | { subtitle: string; last_preview: string; last_unread: number }
-        | undefined;
-
-      upsertSnapStmt.run(name, subtitle, preview, unread, nowIso);
-
-      if (isFirstTick) {
-        if (unread > 0) {
-          chatsToRead.push({ chat, seedOnly: !this.emitUnreadOnFirstPoll });
-        }
-        continue;
+  private accept(
+    job: ReadJob,
+    messages: WeComAxMessageItem[],
+    token: string,
+    partial: boolean,
+  ): BridgeMessageReceivedFrame[] {
+    const previous = JSON.parse(job.window) as string[];
+    const keys = messages.map((m) => digest(buildVisibleMessageKey(m)));
+    let start = messages.length;
+    let gap = false;
+    const hint = this.badgeHint;
+    const lastRow = messages.at(-1)!;
+    const readOnlyText =
+      this.isDryRun && partial && !!job.selected && !token && !job.trigger && !job.tail &&
+      lastRow.direction === "inbound" && normalizeMsgType(lastRow.msg_type) === "text";
+    if (previous.length) {
+      const overlap = findWindowNewStartIndex(previous, keys);
+      // Treat discontinuities as a new baseline. Never invent a last event.
+      const newInbound = messages.slice(overlap).filter((m) => m.direction === "inbound").length;
+      const lateBadge =
+        readOnlyText && job.sidebarPreview.trim() === lastRow.text.trim() &&
+        job.pending === 1 && hint?.id === job.id && hint.seq === job.seq &&
+        hint.tick + 1 === job.observed && hint.unread + 1 === job.unread &&
+        overlap === keys.length && keys.length === previous.length;
+      if (overlap < 0 || (job.pending > newInbound && !lateBadge)) gap = true;
+      else start = overlap;
+    } else if (job.pending && !partial) {
+      // On a first unread there is no prior window to prove continuity.
+      // A stale message table may already carry the correct new header.
+      const last = messages.at(-1)!;
+      if (
+        normalizeMsgType(last.msg_type) === "text" &&
+        (last.direction !== "inbound" || !previewMatchesTail(job.sidebarPreview, last))
+      ) {
+        this.state.retry(job);
+        return [];
       }
-
-      const previewChanged = prev !== undefined && preview.length > 0 && preview !== prev.last_preview;
-      const unreadIncreased = unread > 0 && (!prev || unread > prev.last_unread || previewChanged);
-      const brandNewChatWithMsg = prev === undefined && (unread > 0 || preview.length > 0);
-
-      if (unreadIncreased || previewChanged || brandNewChatWithMsg) {
-        chatsToRead.push({ chat, seedOnly: false });
-      }
+      // Unread badges count incoming rows, not historical outgoing rows.
+      while (
+        start > 0 &&
+        messages.length - start < job.pending &&
+        messages[start - 1].direction === "inbound"
+      )
+        start--;
+      if (messages.length - start < job.pending) gap = true;
     }
 
-    const selected = chatsToRead.slice(0, this.maxChatsPerPoll);
     const frames: BridgeMessageReceivedFrame[] = [];
-
-    const hasSeenStmt = this.db.prepare("SELECT 1 FROM seen_messages WHERE fingerprint = ?");
-    const markSeenStmt = this.db.prepare(
-      "INSERT OR IGNORE INTO seen_messages (fingerprint, chat_name, direction, content, first_seen_at) VALUES (?, ?, ?, ?, ?)",
-    );
-
-    for (const { chat, seedOnly } of selected) {
-      const chatName = chat.name.trim();
-      const subtitle = String(chat.subtitle ?? "").trim();
-      const readArgs = ["read", chatName, "--limit", "20"];
-      if (subtitle) {
-        readArgs.push("--subtitle", subtitle);
-      }
-      if (this.restoreActiveChat) {
-        readArgs.push("--restore");
-      }
-
-      const readRes = await this.execRunner(readArgs, 15_000);
-      if (readRes.ok !== true || !Array.isArray(readRes.messages)) {
-        continue;
-      }
-
-      const parsedMsgs = (readRes.messages as WeComAxMessageItem[]).filter(
-        (m) => String(m.text ?? "").trim().length > 0,
-      );
-      if (parsedMsgs.length === 0) {
-        continue;
-      }
-
-      const isGroup = isLikelyWeComGroupName(chatName, false);
-      const currKeys = parsedMsgs.map((m) => buildVisibleMessageKey(m));
-
-      // Load previous visible window for sliding-window overlap diffing
-      const winRow = this.db
-        .prepare("SELECT window_json, seq FROM chat_window_state WHERE chat_name = ?")
-        .get(chatName) as { window_json: string; seq: number } | undefined;
-
-      let prevKeys: string[] = [];
-      let nextSeq = Number(winRow?.seq ?? 0) || 0;
-      if (winRow?.window_json) {
-        try {
-          const parsed = JSON.parse(winRow.window_json);
-          if (Array.isArray(parsed)) {
-            prevKeys = parsed.map((x) => String(x));
-          }
-        } catch {
-          prevKeys = [];
-        }
-      }
-
-      const occurrenceCounter = new Map<string, number>();
-      const prepared = parsedMsgs.map((msg, idx) => {
-        const text = String(msg.text ?? "").trim();
-        const direction =
-          String(msg.direction ?? "inbound").trim().toLowerCase() === "outbound"
-            ? ("outbound" as const)
-            : ("inbound" as const);
-        const key = currKeys[idx];
-        const occ = occurrenceCounter.get(key) ?? 0;
-        occurrenceCounter.set(key, occ + 1);
-        const fp = computeNativeMessageFingerprint(chatName, msg, occ);
-        const alreadySeen = Boolean(hasSeenStmt.get(fp));
-        return { msg, text, direction, fp, alreadySeen };
+    for (const msg of messages.slice(start)) {
+      const id = "axm_" + job.id.slice(4) + "_" + (job.seq + frames.length + 1);
+      const kind = normalizeMsgType(msg.msg_type);
+      frames.push({
+        type: "message.received",
+        event_id: "evt_" + id,
+        external_msg_id: id,
+        contact: { external_id: job.id, display_name: job.name, disambiguation_hint: job.hint },
+        chat_type: isLikelyWeComGroupName(job.name, false) ? "group" : "direct",
+        direction: msg.direction === "inbound" ? "inbound" : "outbound",
+        sender_name: msg.direction === "outbound" ? "Me" : msg.sender?.trim() || job.name,
+        msg_type: kind,
+        content: kind === "text" ? msg.text.trim() : "",
+        timestamp: new Date().toISOString(),
+        meta: { source: "wecom_native_ax" },
       });
-
-      const unreadCap = Math.max(1, Math.min(Number(chat.unread_count ?? 1) || 1, 5));
-      let emitStartIdx: number;
-      if (seedOnly) {
-        emitStartIdx = prepared.length;
-      } else if (prevKeys.length > 0) {
-        const windowStart = findWindowNewStartIndex(prevKeys, currKeys);
-        if (windowStart >= 0) {
-          emitStartIdx = windowStart;
-        } else {
-          // Viewport completely turned over without overlap — emit only newest tail capped by unread
-          let lastSeenIndex = -1;
-          for (let i = 0; i < prepared.length; i += 1) {
-            if (prepared[i].alreadySeen) lastSeenIndex = i;
-          }
-          emitStartIdx =
-            lastSeenIndex >= 0
-              ? lastSeenIndex + 1
-              : Math.max(0, prepared.length - unreadCap);
-        }
-      } else {
-        // First time ever reading this chat: seed older visible rows silently and emit only unread tail
-        const priorCountRow = this.db
-          .prepare("SELECT COUNT(*) as cnt FROM seen_messages WHERE chat_name = ?")
-          .get(chatName) as { cnt: number };
-        const isBrandNewHistory = (priorCountRow?.cnt ?? 0) === 0;
-        if (isBrandNewHistory) {
-          emitStartIdx = Math.max(0, prepared.length - unreadCap);
-        } else {
-          let lastSeenIndex = -1;
-          for (let i = 0; i < prepared.length; i += 1) {
-            if (prepared[i].alreadySeen) lastSeenIndex = i;
-          }
-          emitStartIdx =
-            lastSeenIndex >= 0
-              ? lastSeenIndex + 1
-              : Math.max(0, prepared.length - unreadCap);
-        }
-      }
-
-      for (let i = 0; i < prepared.length; i += 1) {
-        const { msg, text, direction, fp, alreadySeen } = prepared[i];
-        if (!alreadySeen) {
-          markSeenStmt.run(fp, chatName, direction, text, nowIso);
-        }
-
-        if (i < emitStartIdx) {
-          continue;
-        }
-
-        // For sliding-window confirmed tail messages, issue a monotonic event/msg ID so
-        // genuine repeated phrases (e.g. "嗯嗯" sent again later) are never swallowed.
-        nextSeq += 1;
-        const msgId = alreadySeen ? `${fp}_s${nextSeq}` : fp;
-        const msgType = normalizeMsgType(msg.msg_type);
-        frames.push({
-          type: "message.received",
-          event_id: `wecom_ax_evt_${msgId}`,
-          external_msg_id: msgId,
-          direction,
-          chat_type: isGroup ? "group" : "direct",
-          contact: {
-            external_id: chatName,
-            display_name: chatName,
-            disambiguation_hint: subtitle,
-          },
-          sender_name:
-            direction === "outbound"
-              ? "Me"
-              : String(msg.sender ?? chatName).trim() || chatName,
-          msg_type: msgType,
-          content: msgType === "text" ? text : "",
-          timestamp: new Date().toISOString(),
-          meta: {
-            source: "wecom_native_ax",
-            time_text: msg.time_text ? String(msg.time_text) : undefined,
-          },
-        });
-      }
-
-      this.db
-        .prepare(`
-          INSERT INTO chat_window_state (chat_name, window_json, seq, updated_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(chat_name) DO UPDATE SET
-            window_json = excluded.window_json,
-            seq = excluded.seq,
-            updated_at = excluded.updated_at
-        `)
-        .run(chatName, JSON.stringify(currKeys), nextSeq, nowIso);
     }
-
-    return frames;
+    const last = frames.at(-1);
+    let tail = "",
+      trigger = "";
+    if (!gap && token.trim()) {
+      if (last?.direction === "inbound" && last.msg_type === "text") {
+        tail = token;
+        trigger = last.external_msg_id;
+      } else if (!last && job.tail === token) {
+        tail = job.tail;
+        trigger = job.trigger;
+      }
+    }
+    const committed = this.state.commitRead(job, keys, frames, trigger, tail, gap, partial);
+    if (readOnlyText && !gap && !job.pending && committed.length === 1) {
+      this.badgeHint = { id: job.id, tick: job.observed, seq: job.seq + 1, unread: job.unread };
+    } else if (hint?.id === job.id) {
+      this.badgeHint = undefined;
+    }
+    return committed;
   }
 }

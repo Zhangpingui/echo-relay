@@ -554,7 +554,7 @@ function readRegularFileNoFollowBounded(
 }
 
 /**
- * Reads ONLY explicitly allowlisted top-level status docs (`STATUS.md`, `PROGRESS.md`, `TODO.md`) (P0-02).
+ * Reads ONLY explicitly allowlisted top-level status docs, including README.md.
  * Refuses ANY symlink (even pointing inside the same directory!), uses O_NOFOLLOW bounded read <= 2KB,
  * and reports rejected symlinks so callers never treat unreadable docs as healthy.
  */
@@ -927,7 +927,7 @@ export async function reconcileWorkDashboard(
             driftType: "status_doc_rejected",
             severity: "high",
             title: `项目「${item.name}」状态文档触发安全拦截`,
-            detail: "检测到 STATUS.md / PROGRESS.md / TODO.md 为符号链接或不可安全读取，已拒绝读取",
+            detail: "项目状态文档或 README 含符号链接或不可安全读取，已跳过对应文件",
             fingerprint: fp,
           });
         } else {

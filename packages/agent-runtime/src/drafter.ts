@@ -664,6 +664,7 @@ export async function draftReply(input: DraftReplyInput): Promise<DraftReplyOutp
       confidence: rawConfidence,
       uncertaintyReason: "查证步数达上限，请人工确认",
       citations: [...groundedCitations.values()].slice(0, 5),
+      requiresReview: true,
       maxTurnsExceeded: true,
       detectedNegativeEmotion: deterministicNegativeEmotion,
       workProgressCards: [...collectedWorkCards.values()],
@@ -672,7 +673,6 @@ export async function draftReply(input: DraftReplyInput): Promise<DraftReplyOutp
 
   const lastAssistant = getLastAssistantMessage(agent.state.messages);
   if (!lastAssistant || lastAssistant.stopReason === "error" || lastAssistant.stopReason === "aborted") {
-    const errDetail = lastAssistant?.errorMessage || agent.state.errorMessage || "未知模型错误";
     return {
       executionPath,
       toolTrace,
@@ -681,8 +681,9 @@ export async function draftReply(input: DraftReplyInput): Promise<DraftReplyOutp
         typeof input.testOptions?.overrideConfidence === "number"
           ? clampConfidence(input.testOptions.overrideConfidence)
           : 0.35,
-      uncertaintyReason: `模型推理异常，已降级为人工确认草稿（${errDetail}）`,
+      uncertaintyReason: "模型推理异常，草稿需要人工确认。请检查模型配置或稍后重试。",
       citations: [...groundedCitations.values()].slice(0, 5),
+      requiresReview: true,
       maxTurnsExceeded: false,
       detectedNegativeEmotion: deterministicNegativeEmotion,
       workProgressCards: [...collectedWorkCards.values()],
@@ -712,6 +713,7 @@ export async function draftReply(input: DraftReplyInput): Promise<DraftReplyOutp
         ? "模型返回的结构化 JSON 解析失败，已降级为安全人工确认草稿"
         : "模型未返回标准结构化 JSON，已降级为人工确认草稿",
       citations: [...groundedCitations.values()].slice(0, 5),
+      requiresReview: true,
       maxTurnsExceeded: false,
       detectedNegativeEmotion: deterministicNegativeEmotion,
       workProgressCards: [...collectedWorkCards.values()],
