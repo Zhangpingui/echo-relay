@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { it } from "node:test";
+import { deferCleanup } from "./cleanup.js";
 import { NativeAxWeComTransport, WeComLocalBridge } from "../../../bridges/wecom-local-bridge/src/index.js";
 import { SyntheticAx } from "../../../bridges/wecom-local-bridge/test/synthetic-ax.js";
 import { buildServer } from "../src/app.js";
 
 it("TC-713 real HTTP/WS and two local databases, synthetic AX: replay, approval, whitelist, unknown, restart", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ax-loopback-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "server.db");
   const bridgeToken = randomUUID();
   const token = randomUUID();
@@ -39,7 +40,7 @@ it("TC-713 real HTTP/WS and two local databases, synthetic AX: replay, approval,
       },
     },
   });
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
   srv.repo.updateSettings({ presenceMode: "away", quietHoursEnabled: false, globalKillSwitch: false });
   srv.repo.updateChannelConfig("wecom-local", { defaultMode: "auto" });
   const historic = srv.repo.upsertContact({
@@ -52,7 +53,7 @@ it("TC-713 real HTTP/WS and two local databases, synthetic AX: replay, approval,
     customInstructions: "old-record-private",
   });
   const unsubscribe = srv.eventBus.subscribe((event) => events.push(event));
-  t.after(unsubscribe);
+  deferCleanup(t, unsubscribe);
   const base = await srv.app.listen({ host: "127.0.0.1", port: 0 });
   const api = async (path: string, body: unknown, method = "POST") => {
     const response = await fetch(base + "/api/v1/" + path, {
@@ -71,14 +72,14 @@ it("TC-713 real HTTP/WS and two local databases, synthetic AX: replay, approval,
     execRunner: ax.runner,
     dryRun: false,
   });
-  t.after(() => driver.close());
+  deferCleanup(t, () => driver.close());
   const ws = new WeComLocalBridge({
     bridgeToken,
     serverUrl: base.replace("http://", "ws://") + "/ws/bridge/wecom-local",
     transport: driver,
     ackTimeoutMs: 2000,
   });
-  t.after(() => ws.disconnect());
+  deferCleanup(t, () => ws.disconnect());
   await ws.connect();
   assert.equal(await ws.pollOnce(), 0);
   ax.arrive("下午好");
@@ -171,7 +172,7 @@ it("TC-713 real HTTP/WS and two local databases, synthetic AX: replay, approval,
 
 it("TC-714 additive migration from the pre-guard pending_actions shape preserves history without inventing a trigger", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ax-migrate-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rmSync(dir, { recursive: true, force: true }));
   const dbPath = join(dir, "server.db");
   const before = await buildServer({ dbPath, seedDemoData: false, debounceMs: 0 });
   const { contact, action } = await before.orchestrator.ingestMessage({

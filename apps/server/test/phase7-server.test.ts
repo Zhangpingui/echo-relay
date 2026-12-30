@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { it, type TestContext } from "node:test";
+import { deferCleanup } from "./cleanup.js";
 import type { DraftReplyInput } from "@echo-relay/agent-runtime";
 import { buildServer, type BuiltServer } from "../src/app.js";
 import { acceptLearningSuggestion, analyzeStyleFeedback } from "../src/pipeline/distiller.js";
@@ -50,14 +51,14 @@ async function setup(t: TestContext, dbPath?: string) {
     sends.push(params);
     return ok;
   };
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
   const ingest = (externalMsgId: string) => srv.orchestrator.ingestMessage({ ...origin, externalMsgId });
   return { ...srv, ingest, inputs, sends };
 }
 
 function scratch(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), "ax-server-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rmSync(dir, { recursive: true, force: true }));
   return join(dir, "fixture.db");
 }
 

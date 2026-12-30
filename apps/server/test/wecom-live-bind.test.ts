@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { deferCleanup } from "./cleanup.js";
 import WebSocket from "ws";
 import { NativeAxWeComTransport, WeComLocalBridge } from "../../../bridges/wecom-local-bridge/src/index.js";
 import { chat, SyntheticAx } from "../../../bridges/wecom-local-bridge/test/synthetic-ax.js";
@@ -24,7 +25,7 @@ async function setupWithBridge(t: TestContext, dryRun = false) {
     wecomBinPath: "/dev/null/missing",
     wecomArchiveDbPath: "/dev/null/missing",
   });
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
   await srv.app.listen({ host: "127.0.0.1", port: 0 });
   const addr = srv.app.server.address();
   assert(addr && typeof addr !== "string");
@@ -32,7 +33,7 @@ async function setupWithBridge(t: TestContext, dryRun = false) {
   const ws = new WebSocket(`ws://127.0.0.1:${addr.port}/ws/bridge/wecom-local`, {
     headers: { authorization: "Bearer live-bind-token" },
   });
-  t.after(() => ws.terminate());
+  deferCleanup(t, () => ws.terminate());
   await once(ws, "open");
 
   const helloAckPromise = nextFrame(ws);
@@ -205,7 +206,7 @@ it("proactive WeCom bind lists live chats, binds with auto-whitelist, isolates l
 
 it("E2E loopback: proactively bound WeCom contact auto-replies on first incoming message without waiting beforehand", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ax-proactive-e2e-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  deferCleanup(t, () => rmSync(dir, { recursive: true, force: true }));
   const bridgeToken = randomUUID();
   const srv = await buildServer({
     dbPath: join(dir, "server.db"),
@@ -225,7 +226,7 @@ it("E2E loopback: proactively bound WeCom contact auto-replies on first incoming
       }),
     },
   });
-  t.after(() => srv.close());
+  deferCleanup(t, () => srv.close());
   srv.repo.updateSettings({ presenceMode: "away", quietHoursEnabled: false, globalKillSwitch: false });
 
   const base = await srv.app.listen({ host: "127.0.0.1", port: 0 });
@@ -236,14 +237,14 @@ it("E2E loopback: proactively bound WeCom contact auto-replies on first incoming
     execRunner: ax.runner,
     dryRun: false,
   });
-  t.after(() => transport.close());
+  deferCleanup(t, () => transport.close());
   const bridge = new WeComLocalBridge({
     bridgeToken,
     serverUrl: base.replace("http://", "ws://") + "/ws/bridge/wecom-local",
     transport,
     ackTimeoutMs: 2000,
   });
-  t.after(() => bridge.disconnect());
+  deferCleanup(t, () => bridge.disconnect());
   await bridge.connect();
 
   // Step 1: Query live WeCom sidebar BEFORE any message arrives

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
+import { deferCleanup } from "./cleanup.js";
 import { backup } from "node:sqlite";
 import type { DraftReplyOutput } from "@echo-relay/agent-runtime";
 import { ChannelAdapterRegistry, type SendMessageParams, type SendMessageResult } from "../src/adapters/base.js";
@@ -22,7 +23,7 @@ const confirm = { finalText: "明白了" };
 
 function scratch(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "echorelay-workflow-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  deferCleanup(t, () => rmSync(directory, { recursive: true, force: true }));
   return join(directory, "test.db");
 }
 
@@ -57,7 +58,7 @@ function setup(t: TestContext, options: OrchestratorOptions = {}, channelId = "s
     await workflow.shutdown();
     db.close();
   };
-  t.after(close);
+  deferCleanup(t, close);
   return { db, repo, events, workflow, adapter, sent, contact, ingest, close };
 }
 

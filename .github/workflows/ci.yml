@@ -42,6 +42,7 @@ jobs:
         run: npm run typecheck
 
       - name: Run full unit & integration test suite
+        timeout-minutes: 10
         run: npm test
 
       - name: Smoke test production server, web, approval and loopback OneBot

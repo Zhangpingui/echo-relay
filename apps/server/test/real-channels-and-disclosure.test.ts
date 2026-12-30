@@ -960,7 +960,7 @@ describe("Real Channels & Deterministic Assistant Disclosure Tag", () => {
         assert.equal(diag.filteredSystemChats, 2);
         assert.equal(diag.totalMessages, 4);
         assert.equal(diag.bridgeDryRun, true);
-        assert.equal(diag.liveSendCommand, "./scripts/start-wecom-live.sh");
+        assert.equal(diag.liveSendCommand, process.platform === "win32" ? "" : "./scripts/start-wecom-live.sh");
 
         // 2. import-history skips OA chats and infers group chatType on *群
         const impRes = await srv.app.inject({

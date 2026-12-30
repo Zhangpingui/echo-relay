@@ -451,9 +451,12 @@ it("TC-703 verifiable group sender prefix and literal truncation match the tail"
 
 it("TC-714 a legacy name-based bridge database is retained but cannot seed a new authorization", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "legacy-ax-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cleanup = new AsyncDisposableStack();
+  t.after(() => cleanup.disposeAsync());
+  cleanup.defer(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "legacy.db");
   const legacy = new DatabaseSync(path);
+  cleanup.defer(() => { if (legacy.isOpen) legacy.close(); });
   legacy.exec(
     "CREATE TABLE runtime_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_at TEXT NOT NULL);" +
       "CREATE TABLE chat_snapshots(chat_name TEXT PRIMARY KEY, subtitle TEXT, last_preview TEXT,last_unread INTEGER,updated_at TEXT);" +
@@ -468,7 +471,7 @@ it("TC-714 a legacy name-based bridge database is retained but cannot seed a new
   const ax = new SyntheticAx();
   ax.chats = [chat("小甲", 3)];
   const tr = new NativeAxWeComTransport({ stateDbPath: path, execRunner: ax.runner, dryRun: false });
-  t.after(() => tr.close());
+  cleanup.defer(() => tr.close());
   assert.equal(tr.getAxHealth().status, "waiting");
   assert.deepEqual(await tr.pollNewMessages(), []);
   ax.arrive("新来信");
