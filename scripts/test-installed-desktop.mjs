@@ -25,8 +25,9 @@ const resources = win ? bin : resolve(bin, "../Resources");
 const root = existsSync(join(resources, "server/server.mjs")) ? resources : join(resources, "resources");
 const node = join(bin, win ? "echorelay-node.exe" : "echorelay-node");
 const server = join(root, "server/server.mjs");
+const bridge = join(root, "wecom/wecom-bridge.mjs");
 const helper = join(root, "wecom", win ? "wecom-uia.exe" : "wecom-ax");
-for (const file of [exe, node, server, helper, join(root, "wecom/wecom-bridge.mjs")]) {
+for (const file of [exe, node, server, helper, bridge]) {
   assert(statSync(file).size > 0, "Missing or empty installed file: " + file);
 }
 
@@ -35,6 +36,7 @@ const database = join(dir, "desktop.db");
 const local = "127.0.0.1";
 const secret = () => randomBytes(32).toString("hex");
 const peerKey = secret();
+const bridgeKey = secret();
 const env = {
   ...Object.fromEntries(Object.entries(process.env).filter(([key]) =>
     /^(SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|LANG|ProgramFiles(\(x86\))?|ProgramData|CommonProgramFiles(\(x86\))?|LOCALAPPDATA|APPDATA|SystemDrive|USERNAME|USER|LOGNAME|__CF_USER_TEXT_ENCODING)$/i.test(key))),
@@ -119,7 +121,7 @@ async function stop(child, base, graceful) {
 async function withSidecar(run) {
   const token = secret();
   const child = spawn(node, [server], { ...opts, stdio: ["pipe", "pipe", "inherit"],
-    env: { ...env, ECHORELAY_DESKTOP_TOKEN: token, ECHORELAY_DESKTOP_MODE: "true" } });
+    env: { ...env, ECHORELAY_DESKTOP_TOKEN: token, ECHORELAY_BRIDGE_TOKEN: bridgeKey, ECHORELAY_DESKTOP_MODE: "true" } });
   let output = "", base;
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => { if (!base) output += chunk; });
@@ -139,10 +141,35 @@ async function withSidecar(run) {
       assert.equal(res.status, status, method + " " + path + " HTTP " + res.status + " " + (json.errorCode || ""));
       return json;
     };
-    await run(request);
+    await run(request, base);
   } finally {
     await stop(child, base, true);
   }
+}
+async function checkReadOnlyBridge(request, base) {
+  const child = spawn(node, [bridge], { ...opts, stdio: ["pipe", "ignore", "inherit"],
+    env: { ...env, ECHORELAY_RUN_WECOM_BRIDGE_CLI: "true", ECHORELAY_BRIDGE_TOKEN: bridgeKey,
+      ECHORELAY_SERVER_URL: base.replace("http:", "ws:") + "/ws/bridge/wecom-local",
+      WECOM_TRANSPORT: "native_ax", WECOM_AX_BIN: helper, WECOM_BRIDGE_DRY_RUN: "true",
+      WECOM_AX_STATE_DB: join(dir, "bridge.db"), WECOM_LIVE_POLL: "false" } });
+  const diagnostics = () => request("GET", "/channels/wecom-local/diagnostics");
+  try {
+    const info = await until("installed bridge handshake", async () => {
+      const state = await diagnostics();
+      return state.bridgeOnline && state.axHealth?.ownerMode && state;
+    }, child);
+    assert.equal(info.hostPlatform, process.platform);
+    assert.equal(info.cliExists, true);
+    assert.equal(info.axGuardNegotiated, true);
+    assert.equal(info.bridgeDryRun, true);
+    assert.equal(info.axHealth.ownerMode, "standalone");
+    const { channels } = await request("GET", "/channels");
+    assert.equal(channels.find(item => item.id === "wecom-local").config.capabilities.send_text, false);
+  } finally {
+    await stop(child, null, true);
+  }
+  await until("bridge disconnect", async () => !(await diagnostics()).bridgeOnline);
+  console.log("PASS installed WeCom bridge handshake, platform helper detected, guarded, no polling, send_text=false, clean disconnect");
 }
 function readText(file) {
   return existsSync(file) ? readFileSync(file, "utf8").trim() : "";
@@ -194,8 +221,9 @@ async function exercise() {
   model.listen(0, local);
   await Promise.all([listening, once(model, "listening")]);
   let approvalPath;
-  await withSidecar(async (request) => {
+  await withSidecar(async (request, base) => {
     assert.deepEqual((await request("GET", "/contacts")).contacts, []);
+    await checkReadOnlyBridge(request, base);
     const { settings } = await request("GET", "/settings");
     await request("PATCH", "/settings", { debounceMs: 0, l1BufferSeconds: 1, llmProfiles: [...settings.llmProfiles, {
       id: "loopback", name: "Installer fixture", provider: "ollama",

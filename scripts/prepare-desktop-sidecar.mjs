@@ -80,7 +80,15 @@ export function stageDesktopHelper({
     throw new Error(`Cannot build ${name} on ${platform}. Prepare ${targetTriple} on a ${target} host.`);
   }
   try {
-    execFileSync(process.execPath, [join(bridgeDir, "scripts", "build-native.mjs"), "--require-native"], {
+    const flags = ["--require-native"];
+    if (target === "darwin") {
+      const config = createRequire(import.meta.url)(join(tauriRoot, "tauri.conf.json"));
+      const min = config.bundle.macOS.minimumSystemVersion;
+      const arch = { aarch64: "arm64", x86_64: "x86_64" }[targetTriple.split("-")[0]];
+      if (!arch || !/^\d+\.\d+$/.test(min)) throw new Error("Unsupported macOS deployment target");
+      flags.push(`--swift-target=${arch}-apple-macosx${min}`);
+    }
+    execFileSync(process.execPath, [join(bridgeDir, "scripts", "build-native.mjs"), ...flags], {
       cwd: bridgeDir,
       stdio: "inherit",
       env: rustReleaseEnv(),

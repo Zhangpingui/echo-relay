@@ -122,6 +122,26 @@ it("keeps Linux sidecar checks independent of desktop helpers", async (t) => {
   stageDesktopHelper({ platform: "linux", targetTriple: "x86_64-unknown-linux-gnu", bridgeDir: dir, outputDir: dir });
 });
 
+it("targets the packaged macOS minimum for both Swift helper architectures", async (t) => {
+  const { stageDesktopHelper } = await import(prepare.href);
+  const conf = new URL("../../../apps/desktop/src-tauri/tauri.conf.json", import.meta.url);
+  const min = JSON.parse(readFileSync(conf, "utf8")).bundle.macOS.minimumSystemVersion;
+  const bridgeDir = fixture(t);
+  const outputDir = join(bridgeDir, "resources");
+  mkdirSync(join(bridgeDir, "scripts"));
+  mkdirSync(join(bridgeDir, "dist"));
+  writeFileSync(join(bridgeDir, "scripts/build-native.mjs"), [
+    'import { writeFileSync } from "node:fs";',
+    'writeFileSync("dist/wecom-ax", JSON.stringify(process.argv.slice(2)));',
+  ].join("\n"));
+  for (const [rust, swift] of [["aarch64", "arm64"], ["x86_64", "x86_64"]]) {
+    stageDesktopHelper({ platform: "darwin", targetTriple: rust + "-apple-darwin", bridgeDir, outputDir });
+    assert.deepEqual(JSON.parse(readFileSync(join(outputDir, "wecom-ax"), "utf8")), [
+      "--require-native", "--swift-target=" + swift + "-apple-macosx" + min,
+    ]);
+  }
+});
+
 it("allows the Web workspace build without native compilers and rejects explicit native builds", {
   skip: process.platform !== "darwin" && process.platform !== "win32",
 }, (t) => {

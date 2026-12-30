@@ -3,9 +3,38 @@ import { it } from "node:test";
 import type { Contact } from "@echo-relay/shared";
 import {
   detectBrowserOs,
+  fetchDesktopRuntimeConfig,
   formatQuickDraftShortcut,
+  reportDesktopViewReady,
 } from "../src/lib/desktop-bridge";
 import { axDiagnosticLabels, contactBindingKind } from "../src/lib/labels";
+
+it("only the opt-in installer check reports the first view count, without runtime credentials", async (t) => {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "window", previous);
+    else Reflect.deleteProperty(globalThis, "window");
+  });
+  let smokeTest = false;
+  const calls: unknown[] = [];
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { __TAURI_INTERNALS__: {
+      invoke: async (cmd: string, args?: unknown) => {
+        if (cmd === "get_runtime_config") return { isDesktop: true, apiToken: "fixture", smokeTest };
+        calls.push({ cmd, args });
+      },
+    } },
+  });
+  await fetchDesktopRuntimeConfig();
+  reportDesktopViewReady(3);
+  assert.deepEqual(calls, []);
+  smokeTest = true;
+  await fetchDesktopRuntimeConfig();
+  reportDesktopViewReady(2);
+  reportDesktopViewReady(1);
+  assert.deepEqual(calls, [{ cmd: "desktop_view_ready", args: { pending: 2 } }]);
+});
 
 it("TC-811 online paired, standalone and conflicting clients are visibly distinct", () => {
   const info = (ownerMode: "paired" | "standalone" | "conflict") =>

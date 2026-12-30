@@ -53,9 +53,13 @@ if (process.platform === "darwin") {
 
   mkdirSync(distDir, { recursive: true });
   try {
+    // swiftc otherwise embeds the build machine's OS version, even with
+    // MACOSX_DEPLOYMENT_TARGET set by the desktop packaging environment.
+    const target = process.argv.find((a) => a.startsWith("--swift-target="))?.split("=")[1];
     execFileSync(
       "swiftc",
-      ["-O", ...(requireNative ? ["-warnings-as-errors"] : []), safetyPath, leasePath, srcPath, "-o", outBin],
+      ["-O", ...(target ? ["-target", target] : []),
+        ...(requireNative ? ["-warnings-as-errors"] : []), safetyPath, leasePath, srcPath, "-o", outBin],
       { stdio: "inherit" },
     );
     console.log(`[wecom-ax] Compiled macOS Accessibility helper -> ${outBin}`);

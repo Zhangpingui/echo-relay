@@ -46,6 +46,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "macOS": {
+      "minimumSystemVersion": "13.5"
+    },
     "externalBin": [
       "binaries/echorelay-node"
     ],

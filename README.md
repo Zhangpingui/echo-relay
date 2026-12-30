@@ -8,6 +8,22 @@ EchoRelay 是一个个人自托管的消息回复工作台。它结合聊天历�
 
 **先用模拟器试用。** 默认空库，不需要模型密钥、聊天账号或桌面辅助权限。模拟消息只写入仿真通道。连接真实账号后，联系人默认只拟草稿，内置演示模型不会在真实通道无人值守发送。
 
+## 安装桌面版
+
+桌面包已包含工作台、Node 24 服务和对应系统的企微助手。只使用安装包无需安装 Node、Git、Rust 或 Xcode。使用本地项目的 Git 历史时仍需 Git。
+
+登录 GitHub，进入[桌面构建记录](https://github.com/Zhangpingui/echo-relay/actions/workflows/release-desktop.yml)，确认分支和提交，选择 **全部安装验证通过** 的运行。从 Artifacts 下载对应的 ZIP，解压后用同目录的 `SHA256SUMS` 核对文件。构建产物会过期，见 [GitHub 下载说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)。维护者可以在该工作流选择分支并点击 Run workflow 重新生成。
+
+| 电脑 | 选择的产物 | 安装 |
+| --- | --- | --- |
+| Mac，Apple 芯片 | `EchoRelay-macOS-arm64` | 打开 DMG，将 EchoRelay 拖到 Applications，推出映像，从应用程序中打开 |
+| Mac，Intel 芯片 | `EchoRelay-macOS-x64` | 安装方式同上，两个 Mac 包的编译目标均为 macOS 13.5 及以上 |
+| Windows x64 | `EchoRelay-Windows-x64` | 通常双击 `-setup.exe`。由管理员分发时可选 `.msi`，两者只安装一种 |
+
+- Mac 在解压目录运行 `shasum -a 256 -c SHA256SUMS`。Windows 在 PowerShell 运行 `Get-FileHash *.exe,*.msi -Algorithm SHA256`，与 `Get-Content SHA256SUMS` 逐项比较。校验值用于检查文件是否完整。
+- 当前工作流生成测试包。Mac 使用临时签名，未经 Apple 公证，Windows 未配置发布者签名。系统可能提示未知发布者或阻止启动。请使用可信来源的构建，遇到限制可使用下方源码启动方式。Windows 缺少 WebView2 时，默认安装程序需要联网获取[运行时](https://v2.tauri.app/distribute/windows-installer/)。
+- 首次启动可以先试[模拟来信与审批](#试一次自动回复和审批)。企微权限只影响本机桥。关闭窗口后程序会留在托盘，更新、卸载或备份前请在托盘菜单中彻底退出。Mac 默认数据目录为 `~/Library/Application Support/io.echorelay.desktop/`，Windows 为 `%APPDATA%\io.echorelay.desktop\`。备份整个目录，卸载前保留副本。
+
 ## 从源码启动
 
 安装 [Node.js 24](https://nodejs.org/) 和 Git。在 macOS、Windows PowerShell 或 Linux 终端依次执行以下命令。下载 ZIP 的用户可先解压并进入包含 `package.json` 的目录，从 `npm ci` 开始。
@@ -73,9 +89,11 @@ npm start
 
 ### 企业微信本机桥
 
-先在使用企微客户端的电脑上安装原生工具。macOS 需要 Xcode Command Line Tools 和辅助功能权限。Windows 需要 Rust 的 MSVC 工具链、Visual Studio C++ 构建工具与 Windows SDK。单独使用 Web、官方应用或 OneBot 无需安装这些原生工具。
+使用桌面安装包时，直接通过托盘菜单管理内置助手。Mac 上需要辅助功能权限。Windows 上请让企微与 EchoRelay 使用相同权限级别。无需为此提升系统权限。
 
-在项目根目录生成 `.env` 后保留 `WECOM_BRIDGE_DRY_RUN=true`，先退出其他正在控制该企微窗口的桥。构建成功后使用以下命令联合启动。若已通过 `npm start` 启动服务，请先停止它，或在相同配置下另开终端运行 `npm run bridge:wecom`。
+**只有从源码编译本机桥时**才需要原生构建工具。macOS 需要 Xcode Command Line Tools。Windows 需要 Rust 的 MSVC 工具链、Visual Studio C++ 构建工具与 Windows SDK。单独使用 Web、官方应用或 OneBot 无需安装这些工具。
+
+源码用户在项目根目录生成 `.env` 后保留 `WECOM_BRIDGE_DRY_RUN=true`，先退出其他正在控制该企微窗口的桥。构建成功后使用以下命令联合启动。若已通过 `npm start` 启动服务，请先停止它，或在相同配置下另开终端运行 `npm run bridge:wecom`。
 
 ```bash
 npm start -- --with-wecom-bridge
@@ -179,6 +197,8 @@ npm run desktop:bundle
 ```
 
 打包脚本通过 npm 获取固定版本的 Tauri CLI，并重映射 Rust 诊断中的构建机路径。桌面包包含静态页面、Node 运行时和本机助手，输出位于 `apps/desktop/src-tauri/target/release/bundle/`。如果之后要用 `npm start` 运行动态 Web 服务，请在根目录再跑 `npm run build`。仓库提供 [CI](./.github/workflows/ci.yml) 和 [桌面构建工作流](./.github/workflows/release-desktop.yml)。生成构建产物与对外签名、公证、发布是独立步骤。
+
+桌面工作流在全新的运行器上分别下载安装包并验证哈希。Mac 复制应用并推出映像，Windows 分别静默安装 EXE、MSI。随后验证内置运行时、企微助手权限查询、工作台与浮窗加载、本地 OneBot 自动回复、人工审批、高风险拦截、重启去重和卸载。详细判定见[桌面安装验收](./docs/sdd/phase-9/TEST-SPEC.md#桌面安装验收)。请勿在已有个人安装的电脑上执行卸载测试脚本。
 
 ### 代码和文档
 

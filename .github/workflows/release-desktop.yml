@@ -28,14 +28,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - run: npm ci
       - name: Build static web export
         run: npm run desktop:web
@@ -54,6 +54,7 @@ jobs:
           test -x apps/desktop/src-tauri/resources/wecom/wecom-ax
           npm run desktop:bundle -- --bundles app
           app=apps/desktop/src-tauri/target/release/bundle/macos/EchoRelay.app
+          codesign --force --sign - --identifier io.echorelay.desktop.wecom-ax "$app/Contents/Resources/resources/wecom/wecom-ax"
           codesign --force --deep --sign - "$app"
           codesign --verify --deep --strict "$app"
           version=$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")
@@ -83,7 +84,7 @@ jobs:
           $sums
           [System.IO.File]::WriteAllText("installers/SHA256SUMS", ($sums -join [char]10) + [char]10)
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.artifact }}
           path: installers/
@@ -112,16 +113,16 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
           cache: npm
       - name: Install test harness dependencies only
         run: npm ci --ignore-scripts --no-audit --no-fund
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ matrix.artifact }}
           path: installers
