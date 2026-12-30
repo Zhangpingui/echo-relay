@@ -26,7 +26,7 @@ EchoRelay 是一个个人自托管的消息回复工作台。它结合聊天历�
 
 ## 从源码启动
 
-安装 [Node.js 24](https://nodejs.org/) 和 Git。在 macOS、Windows PowerShell 或 Linux 终端依次执行以下命令。下载 ZIP 的用户可先解压并进入包含 `package.json` 的目录，从 `npm ci` 开始。
+安装 [Node.js 24](https://nodejs.org/) 和 Git。在 macOS、Windows PowerShell 或 Linux 终端依次执行以下命令。下面的 `git clone` 获取默认分支。若要复现指定分支的构建，可在该分支的 GitHub 页面选择 **Code → Download ZIP**，解压并进入包含 `package.json` 的目录，从 `npm ci` 开始。使用 Git 时，在 `git clone` 后、仓库地址前加上 `--branch 分支名 --single-branch`。
 
 ```bash
 git clone https://github.com/Zhangpingui/echo-relay.git

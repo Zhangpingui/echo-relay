@@ -34,6 +34,7 @@ if (Test-Path -LiteralPath $root) { throw 'Test target exists' }
 $msiLog = Join-Path $env:RUNNER_TEMP 'install.log'
 Write-Host ([Environment]::OSVersion.VersionString)
 Write-Host "SHA256 $((Get-FileHash -LiteralPath $installer).Hash) $($files[0].Name)"
+Write-Host "Installer Authenticode: $((Get-AuthenticodeSignature -LiteralPath $installer).Status)"
 try {
   if ($Format -eq 'nsis') {
     # NSIS parses everything after /D= as a literal path, including spaces.
@@ -51,6 +52,7 @@ try {
     throw 'Missing installed EchoRelay executable'
   }
   $binary = $apps[0].FullName
+  Write-Host "Application Authenticode: $((Get-AuthenticodeSignature -LiteralPath $binary).Status)"
   $version = (Get-Content -Raw -LiteralPath 'package.json' | ConvertFrom-Json).version
   if ($apps[0].VersionInfo.ProductVersion -notin @($version, "$version.0")) {
     throw "Unexpected installed version $($apps[0].VersionInfo.ProductVersion), expected $version"
@@ -71,12 +73,16 @@ try {
     Invoke-Installer "$root\uninstall.exe" '/S'
   }
 }
+$components = @($binary, "$root\echorelay-node.exe", "$root\uninstall.exe")
+foreach ($resources in @($root, "$root\resources")) {
+  $components += @("$resources\server\server.mjs", "$resources\wecom\wecom-bridge.mjs", "$resources\wecom\wecom-uia.exe")
+}
 $limit = (Get-Date).AddSeconds(30)
 do {
-  $remaining = (Test-Path -LiteralPath $binary) -or (Test-Path -LiteralPath "$root\echorelay-node.exe") -or
-    (Test-Path -LiteralPath "$root\resources\server\server.mjs") -or (Get-EchoRelayInstall)
+  $leftovers = @($components | Where-Object { Test-Path -LiteralPath $_ })
+  $remaining = $leftovers.Count -gt 0 -or (Get-EchoRelayInstall)
   if (-not $remaining) { break }
   Start-Sleep -Milliseconds 400
 } while ((Get-Date) -lt $limit)
-if ($remaining) { throw "$Format left installed components or product registration" }
-Write-Host "PASS $Format uninstall, application, runtime and registration removed"
+if ($remaining) { throw "$Format left installed components or product registration: $leftovers" }
+Write-Host "PASS $Format uninstall, application, runtime, bridge and registration removed"

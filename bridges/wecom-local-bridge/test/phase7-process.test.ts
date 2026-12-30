@@ -42,7 +42,9 @@ for (const mode of ["ok", "bad-exit", "disconnect"]) {
     },
     async (t) => {
       const dir = mkdtempSync(join(tmpdir(), "bridge-child-"));
-      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      const cleanup = new AsyncDisposableStack();
+      t.after(() => cleanup.disposeAsync());
+      cleanup.defer(() => rmSync(dir, { recursive: true, force: true }));
       const axBinPath = join(dir, "synthetic.cjs");
       const attempts = join(dir, "attempts");
       writeFileSync(axBinPath, fixture, { mode: 0o700 });
@@ -53,7 +55,7 @@ for (const mode of ["ok", "bad-exit", "disconnect"]) {
         emitUnreadOnFirstPoll: true,
         dryRun: false,
       });
-      t.after(() => tr.close());
+      cleanup.defer(() => tr.close());
       const [frame] = await tr.pollNewMessages();
       assert(frame);
       tr.confirmInbound(frame.event_id);

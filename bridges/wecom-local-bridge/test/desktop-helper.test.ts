@@ -165,10 +165,14 @@ it("allows the Web workspace build without native compilers and rejects explicit
   });
   const web = invoke();
   assert.equal(web.status, 0, web.stderr);
-  assert.match(web.stderr, /Skipping native WeCom helper build/);
+  const windows = process.platform === "win32";
+  assert.match(web.stderr, windows
+    ? /Skipping native Windows WeCom UIA helper build/
+    : /Skipping native WeCom helper build/);
   const desktop = invoke("--require-native");
   assert.equal(desktop.status, 1);
-  assert.match(desktop.stderr, /swiftc not found|cargo not found/);
+  assert.match(desktop.stderr, windows ? /cargo not found/ : /swiftc not found/);
+  assert.doesNotMatch(desktop.stderr, /Skipping native/);
 });
 
 it("keeps paths with spaces intact while remapping release paths and preserving Cargo flags", async () => {
