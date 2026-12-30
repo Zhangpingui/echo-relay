@@ -27,6 +27,7 @@ pub struct DesktopRuntimeConfig {
     pub api_token: Option<String>,
     pub is_desktop: bool,
     pub platform: String,
+    pub smoke_test: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -678,6 +679,26 @@ fn get_runtime_config(state: tauri::State<'_, Arc<AppState>>) -> DesktopRuntimeC
         api_token: Some(state.api_token.clone()),
         is_desktop: true,
         platform: std::env::consts::OS.to_string(),
+        smoke_test: std::env::var_os("ECHORELAY_DESKTOP_SMOKE_FILE").is_some(),
+    }
+}
+
+// A running sidecar does not prove the packaged WebViews loaded. Only the
+// opt-in installer test observes their first authenticated render. Never
+// accept a path, label, arbitrary content or session credential from JS.
+#[tauri::command]
+fn desktop_view_ready(window: tauri::WebviewWindow, pending: u32) {
+    let Some(mut path) = std::env::var_os("ECHORELAY_DESKTOP_SMOKE_FILE") else {
+        return;
+    };
+    match window.label() {
+        "main" => path.push(".main"),
+        "overlay" => path.push(".overlay"),
+        _ => return,
+    }
+    if let Ok(mut file) = std::fs::File::create_new(path) {
+        use std::io::Write;
+        let _ = writeln!(file, "{pending}");
     }
 }
 
@@ -1157,6 +1178,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_runtime_config,
+            desktop_view_ready,
             overlay_set_expanded,
             overlay_hide,
             open_main_window,

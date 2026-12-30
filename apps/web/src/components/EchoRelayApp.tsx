@@ -61,6 +61,7 @@ import { WorkbenchView } from "@/components/WorkbenchView";
 import {
   formatQuickDraftShortcut,
   getClientPlatformInfo,
+  reportDesktopViewReady,
   type ClientOs,
 } from "@/lib/desktop-bridge";
 
@@ -767,6 +768,12 @@ export function EchoRelayApp() {
     }
     return { allActive, l3, l1Buffering, l2, processed, unverified };
   }, [sortedActions]);
+
+  useEffect(() => {
+    if (settings && !initialLoading && !connectionError && sseStatus === "connected") {
+      reportDesktopViewReady(queueCounts.allActive);
+    }
+  }, [settings, initialLoading, connectionError, sseStatus, queueCounts.allActive]);
 
   const filteredActions = useMemo(() => {
     return sortedActions.filter((a) => {

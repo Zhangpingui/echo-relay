@@ -32,6 +32,7 @@ import {
   hideDesktopOverlay,
   listenForOverlayRefresh,
   openMainWorkbench,
+  reportDesktopViewReady,
   setOverlayExpanded,
 } from "@/lib/desktop-bridge";
 
@@ -181,6 +182,10 @@ export function OverlayView() {
       clearInterval(timer);
     };
   }, [refreshSummary]);
+
+  useEffect(() => {
+    if (summary) reportDesktopViewReady(summary.totalActiveCount);
+  }, [summary]);
 
   const items = summary?.items ?? [];
   const currentItem: TraySummaryItem | null = items[activeIndex] ?? items[0] ?? null;

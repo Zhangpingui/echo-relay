@@ -3,6 +3,7 @@ export interface DesktopRuntimeConfig {
   apiToken: string | null;
   isDesktop: boolean;
   platform: string;
+  smokeTest?: boolean;
 }
 
 export type ClientOs = "macos" | "windows" | "linux" | "unknown";
@@ -100,8 +101,21 @@ export async function invokeDesktop<T>(
   }
 }
 
+let installerProbe = false;
+let reported = false;
+
 export async function fetchDesktopRuntimeConfig(): Promise<DesktopRuntimeConfig | null> {
-  return invokeDesktop<DesktopRuntimeConfig>("get_runtime_config");
+  const config = await invokeDesktop<DesktopRuntimeConfig>("get_runtime_config");
+  installerProbe = config?.smokeTest === true;
+  return config;
+}
+
+// Called after React has committed the authenticated initial data in each
+// WebView. Normal launches and browser builds never make this IPC call.
+export function reportDesktopViewReady(pending: number): void {
+  if (!installerProbe || reported) return;
+  reported = true;
+  void invokeDesktop("desktop_view_ready", { pending });
 }
 
 // A hidden WebView may suspend its event stream. Showing the non-activating
