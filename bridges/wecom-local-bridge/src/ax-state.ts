@@ -158,8 +158,12 @@ export class AxState {
       | undefined;
   }
 
-  hasClockTick(): boolean {
-    return !!this.db.prepare("SELECT 1 FROM ax2_clock WHERE singleton=1").get();
+  hasRecentSidebar(): boolean {
+    // The clock survives restarts and failed scans. Only this process's last
+    // successful poll can substantiate a cached list of visible contacts.
+    if (!this.lastPollAt || Date.now() - this.lastPollAt > 60_000) return false;
+    const status = this.db.prepare("SELECT value FROM runtime_meta WHERE key='last_ax_poll_status'").get()?.value;
+    return typeof status === "string" && (status.startsWith("ok:") || status.startsWith("AX_AMBIGUOUS:"));
   }
 
   activeBindings(): Array<AxBinding & { selected: number }> {

@@ -44,6 +44,7 @@ import {
   RELATION_LABELS,
   REPLY_MODE_SHORT,
   TONE_LABELS,
+  weComPickerIssue,
 } from "@/lib/labels";
 
 interface ContactsViewProps {
@@ -275,6 +276,25 @@ export function ContactsView({
     }
     void loadWeComLiveChats(false);
   }, [wecomLocalOnline, loadWeComLiveChats]);
+
+  const pickerIssue = liveChats?.bridgeOnline && !liveChats.ok ? weComPickerIssue(liveChats.errorCode) : null;
+  useEffect(() => {
+    if (!pickerOpen || !pickerIssue?.retryOnFocus || !wecomLocalOnline || liveChatsLoading || bindingExternalId) return;
+    // Returning from WeCom can fire both events. Retry once, keeping the
+    // local search filter. Do not activate WeCom or poll a minimized window.
+    let requested = false;
+    const retry = () => {
+      if (requested || document.hidden) return;
+      requested = true;
+      void loadWeComLiveChats(true);
+    };
+    window.addEventListener("focus", retry);
+    document.addEventListener("visibilitychange", retry);
+    return () => {
+      window.removeEventListener("focus", retry);
+      document.removeEventListener("visibilitychange", retry);
+    };
+  }, [pickerOpen, pickerIssue?.retryOnFocus, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
 
   const openWeComPicker = (initialQuery = "") => {
     setPickerQuery(initialQuery);
@@ -1321,14 +1341,13 @@ export function ContactsView({
                     请确认企业微信桌面端与 EchoRelay 企微桥正在运行后再刷新。
                   </p>
                 </div>
-              ) : !liveChats.ok ? (
-                <div className="space-y-1.5 py-10 text-center">
+              ) : pickerIssue ? (
+                <div role="status" className="space-y-1.5 py-10 text-center">
                   <div className="text-[13.5px] font-medium text-neutral-800">
-                    暂时无法读取企微会话列表
+                    {pickerIssue.title}
                   </div>
-                  <p className="text-[12px] text-neutral-500">
-                    请确认企业微信主窗口已打开，本机桥已获得读取会话的权限（错误码 {liveChats.errorCode ?? "UNKNOWN"}）。
-                  </p>
+                  <p className="text-[12px] text-neutral-600">{pickerIssue.hint}</p>
+                  {liveChats.errorCode && <p className="font-mono text-[11px] text-neutral-500">{liveChats.errorCode}</p>}
                 </div>
               ) : filteredLiveChats.length === 0 ? (
                 <div className="py-10 text-center text-[13px] text-neutral-500">

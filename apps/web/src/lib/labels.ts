@@ -707,6 +707,45 @@ const AX_OBSERVATIONS: Record<AxHealth["status"], string> = {
   read_pending: "正在补读",
 };
 
+export function weComPickerIssue(code?: string | null) {
+  switch (code) {
+    case "AX_WINDOW_MINIMIZED":
+      return {
+        title: "企业微信主窗口已最小化",
+        hint: "请还原企微主窗口，保持左侧会话列表可见。回到这里会自动刷新，也可点「刷新列表」。",
+        retryOnFocus: true,
+      };
+    case "WECOM_NOT_RUNNING":
+    case "WINDOW_NOT_FOUND":
+      return {
+        title: code === "WECOM_NOT_RUNNING" ? "未检测到企业微信" : "未找到企微主窗口",
+        hint: "请打开并登录企业微信，切到「消息」页后回到这里刷新。",
+        retryOnFocus: true,
+      };
+    case "CHAT_LIST_NOT_FOUND":
+      return {
+        title: "未找到企微左侧会话列表",
+        hint: "请切到企微「消息」页，退出搜索或通讯录，再回到这里刷新。",
+        retryOnFocus: true,
+      };
+    case "AX_NOT_TRUSTED":
+      return {
+        title: "企微桥没有读取窗口的权限",
+        hint: "macOS 请检查「隐私与安全性 → 辅助功能」授权。Windows 请让企微与 EchoRelay 以相同权限级别运行。",
+        retryOnFocus: true,
+      };
+    case "AX_OWNER_BUSY":
+    case "BRIDGE_TIMEOUT":
+      return { title: "企微桥暂时忙碌", hint: "请稍后点「刷新列表」。", retryOnFocus: false };
+    default:
+      return {
+        title: "暂时无法读取企微会话列表",
+        hint: "请确认企微主窗口没有最小化，切到「消息」页后点「刷新列表」。若仍失败，请检查设置中的企微桥状态。",
+        retryOnFocus: code === "AX_SIDEBAR_UNAVAILABLE",
+      };
+  }
+}
+
 export function axDiagnosticLabels(state: {
   bridgeOnline: boolean;
   bridgeDryRun: boolean;

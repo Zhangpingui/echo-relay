@@ -360,6 +360,26 @@ export class NativeAxWeComTransport implements WeComTransport {
     }
   }
 
+  // Both native drivers reject a minimized context. A failed "chats" command
+  // alone cannot distinguish it from a closed window or missing permission.
+  // Only diagnose a requested list, under the existing lock, never a send or
+  // background poll. Do not return any titles, previews or native messages.
+  private async sidebarFailureCode(): Promise<string> {
+    const status = await this.execRunner(["status"], 2_000).catch(() => null);
+    if (status?.ok === true) {
+      if (status.running === false) return "WECOM_NOT_RUNNING";
+      if (status.running === true && status.ax_trusted === false) return "AX_NOT_TRUSTED";
+      if (status.running === true && status.ax_trusted === true) {
+        if (status.window_found === false) return "WINDOW_NOT_FOUND";
+        if (status.window_found === true && status.window_minimized === true) return "AX_WINDOW_MINIMIZED";
+        if (status.window_found === true && status.window_minimized === false && status.chat_list_found === false) {
+          return "CHAT_LIST_NOT_FOUND";
+        }
+      }
+    }
+    return "AX_SIDEBAR_UNAVAILABLE";
+  }
+
   async listLiveBindings(refresh = true): Promise<{
     ok: boolean;
     contacts: BridgeLiveWeComContact[];
@@ -373,15 +393,16 @@ export class NativeAxWeComTransport implements WeComTransport {
       if (this.conflict()) {
         return { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_OWNER_BUSY" };
       }
-      if (refresh || !this.state.hasClockTick()) {
-        const sidebar = await this.sidebar();
+      if (refresh || !this.state.hasRecentSidebar()) {
+        // Leave room for a bounded status probe inside the 10s picker deadline.
+        const sidebar = await this.sidebar(7_000);
         if (!sidebar) {
           this.state.diagnostic("last_ax_poll_status", "AX_SIDEBAR_UNAVAILABLE");
           return {
             ok: false,
             contacts: [],
             conflictCount: 0,
-            errorCode: "AX_SIDEBAR_UNAVAILABLE",
+            errorCode: await this.sidebarFailureCode(),
           };
         }
         // Limit=0 updates ax2_bindings and queues unread metadata without switching or reading chats.

@@ -7,7 +7,7 @@ import {
   formatQuickDraftShortcut,
   reportDesktopViewReady,
 } from "../src/lib/desktop-bridge";
-import { axDiagnosticLabels, contactBindingKind } from "../src/lib/labels";
+import { axDiagnosticLabels, contactBindingKind, weComPickerIssue } from "../src/lib/labels";
 
 it("only the opt-in installer check reports the first view count, without runtime credentials", async (t) => {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
@@ -74,6 +74,21 @@ it("contactBindingKind marks retired ax2 bindings as stale when activeExternalId
   assert.equal(contactBindingKind(live, peers, activeIds), "bound");
   assert.equal(contactBindingKind(retired, peers, activeIds), "stale");
   assert.equal(contactBindingKind(retired, peers, null), "bound");
+});
+
+it("a minimized picker prompts restoration and retries on return without suggesting a permission change", () => {
+  const minimized = weComPickerIssue("AX_WINDOW_MINIMIZED");
+  assert.match(minimized.title, /最小化/);
+  assert.match(minimized.hint, /恢复|还原/);
+  assert.doesNotMatch(minimized.hint, /授权|权限/);
+  assert.equal(minimized.retryOnFocus, true);
+  const access = weComPickerIssue("AX_NOT_TRUSTED");
+  assert.match(access.hint, /辅助功能/);
+  assert.match(access.hint, /Windows/);
+  assert.doesNotMatch(access.title, /最小化/);
+  assert.match(weComPickerIssue("CHAT_LIST_NOT_FOUND").hint, /消息/);
+  assert.match(weComPickerIssue("AX_SIDEBAR_UNAVAILABLE").hint, /最小化/);
+  assert.equal(weComPickerIssue("unknown").retryOnFocus, false);
 });
 
 it("formatQuickDraftShortcut returns platform-appropriate shortcut hints", () => {

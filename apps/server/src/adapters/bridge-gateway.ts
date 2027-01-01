@@ -182,6 +182,7 @@ export class BridgeGateway implements ChannelAdapter {
     return new Promise<LiveWeComContactsResult>((resolve) => {
       const timer = setTimeout(() => {
         this.pendingContactLists.delete(commandId);
+        conn.liveBindings.clear();
         resolve({
           ok: false,
           bridgeOnline: true,
@@ -578,6 +579,9 @@ export class BridgeGateway implements ChannelAdapter {
 
     clearTimeout(pending.timer);
     this.pendingContactLists.delete(snapshot.command_id);
+    // A failed or invalid refresh must not keep the previous picker options
+    // eligible for a new binding. Persisted contacts and rules stay intact.
+    conn.liveBindings.clear();
 
     if (!snapshot.ok) {
       pending.resolve({

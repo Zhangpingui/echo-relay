@@ -101,6 +101,8 @@ npm start -- --with-wecom-bridge
 
 在 **联系人 → 企业微信 → 从企微列表绑定** 中选择可见会话，先仅绑定。列表不全时可手动将目标会话滚到可见区域并刷新。姓名相同、绑定失效或客户端重启时，先核对会话再重新绑定。仅按姓名保存的旧记录不继承发送授权。
 
+如果提示 `AX_WINDOW_MINIMIZED` 或旧版的 `AX_SIDEBAR_UNAVAILABLE`，先还原企微主窗口并切回「消息」页，保持左侧会话列表可见。返回绑定弹窗时会尝试自动刷新，也可手动点「刷新列表」。读取失败时不能用旧列表新增绑定，已经保存的规则会保留。
+
 - 只读模式仍会观察消息，可能需要切换窗口。输入框有草稿、会话内容已变化、身份无法复核或客户端不提供所需控件时，应保留人工处理。
 - **命令行启动的桥** 要发送需设置 `WECOM_BRIDGE_DRY_RUN=false`，Windows 还需 `WECOM_WIN_ALLOW_SEND=true`。改完重启。已有 `capture-only` 保护仍有效。
 - **Tauri 桌面安装包** 由托盘管理本机桥。macOS 默认自动启动，可以在启动进程前设 `ECHORELAY_AUTO_START_WECOM=false`。Windows 默认手动开启且只读，自动启动需 `ECHORELAY_AUTO_START_WECOM=true`，允许发送需单独设置 `ECHORELAY_WECOM_WIN_ALLOW_SEND=true`。安装包不读取源码目录的 `.env`。

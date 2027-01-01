@@ -84,3 +84,59 @@ it("proactive live bindings respect owner conflict and sidebar unavailability", 
   assert.equal(unavailable.ok, false);
   assert.equal(unavailable.errorCode, "AX_SIDEBAR_UNAVAILABLE");
 });
+
+it("a minimized window hides earlier bindings until a fresh sidebar scan succeeds", async (t) => {
+  const ax = new SyntheticAx();
+  let minimized = false;
+  const commands: string[] = [];
+  const tr = new NativeAxWeComTransport({
+    stateDbPath: ":memory:",
+    execRunner: async (args) => {
+      commands.push(args[0]);
+      if (args[0] === "status") return {
+        ok: true, running: true, ax_trusted: true, window_found: true,
+        window_minimized: minimized, chat_list_found: true, chat_rows_loaded: 2,
+        active_chat: "private status header",
+      };
+      if (minimized) return { ok: false, error_code: "WECOM_AX_EXEC_ERROR" };
+      return ax.runner(args);
+    },
+  });
+  t.after(() => tr.close());
+  const first = await tr.listLiveBindings();
+  assert.equal(first.contacts.length, 1);
+  minimized = true;
+  await tr.pollNewMessages();
+  assert.equal(tr.getAxHealth().status, "sidebar_unavailable");
+  assert.deepEqual(commands, ["chats", "chats"]);
+  for (const refresh of [false, true]) {
+    const result = await tr.listLiveBindings(refresh);
+    assert.deepEqual(result, { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_WINDOW_MINIMIZED" });
+  }
+  minimized = false;
+  const restored = await tr.listLiveBindings(true);
+  assert.deepEqual(restored, first);
+  assert.ok(commands.every((cmd) => cmd === "chats" || cmd === "status"));
+});
+
+it("picker reports only confirmed causes, never chat headers or raw driver errors", async (t) => {
+  let status: Record<string, unknown> = {};
+  const tr = new NativeAxWeComTransport({
+    stateDbPath: ":memory:",
+    execRunner: async ([cmd]) => cmd === "status"
+      ? { active_chat: "private header", ...status }
+      : { ok: false, error_code: "private data" },
+  });
+  t.after(() => tr.close());
+  for (const [probe, expected] of [
+    [{ ok: true, running: false }, "WECOM_NOT_RUNNING"],
+    [{ ok: true, running: true, ax_trusted: false }, "AX_NOT_TRUSTED"],
+    [{ ok: true, running: true, ax_trusted: true, window_found: false }, "WINDOW_NOT_FOUND"],
+    [{ ok: true, running: true, ax_trusted: true, window_found: true, window_minimized: false, chat_list_found: false }, "CHAT_LIST_NOT_FOUND"],
+    [{ ok: false, error_code: "private data", window_minimized: true }, "AX_SIDEBAR_UNAVAILABLE"],
+    [{ ok: true, running: true, window_minimized: true }, "AX_SIDEBAR_UNAVAILABLE"],
+  ] as const) {
+    status = probe;
+    assert.deepEqual(await tr.listLiveBindings(), { ok: false, contacts: [], conflictCount: 0, errorCode: expected });
+  }
+});

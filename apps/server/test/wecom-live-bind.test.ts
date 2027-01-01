@@ -204,6 +204,41 @@ it("proactive WeCom bind lists live chats, binds with auto-whitelist, isolates l
   assert.equal(afterDisconnect.statusCode, 409);
 });
 
+it("a failed picker refresh invalidates old choices without changing saved contacts", async (t) => {
+  const { srv, ws } = await setupWithBridge(t, true);
+  const path = "/api/v1/channels/wecom-local";
+  const refresh = async (ok: boolean) => {
+    const frame = nextFrame(ws);
+    const response = srv.app.inject({ method: "GET", url: path + "/live-chats?refresh=true" });
+    const { command_id } = await frame;
+    const ack = nextFrame(ws);
+    ws.send(JSON.stringify({
+      type: "contacts.snapshot", command_id, ok, conflict_count: 0,
+      contacts: ok ? [{
+        external_id: "ax2_visible", display_name: "小甲", disambiguation_hint: "",
+        chat_type: "direct", selected: false, unread_count: 0,
+      }] : [],
+      error_code: ok ? null : "AX_WINDOW_MINIMIZED",
+    }));
+    assert.equal((await ack).ok, true);
+    return (await response).json();
+  };
+  const bind = (auto: boolean) => srv.app.inject({
+    method: "POST", url: path + "/bind",
+    payload: { externalId: "ax2_visible", displayName: "小甲", replyMode: auto ? "auto" : "draft", autoWhitelist: auto },
+  });
+  assert.deepEqual((await refresh(true)).activeExternalIds, ["ax2_visible"]);
+  const id = (await bind(false)).json().contact.id;
+  const unavailable = await refresh(false);
+  assert.equal(unavailable.errorCode, "AX_WINDOW_MINIMIZED");
+  assert.equal(unavailable.activeExternalIds, null);
+  assert.deepEqual(unavailable.staleBoundContactIds, []);
+  assert.equal((await bind(true)).statusCode, 409);
+  assert.equal(srv.repo.getContactById(id)?.autoWhitelist, false);
+  assert.equal((await refresh(true)).chats[0].boundContactId, id);
+  assert.equal((await bind(false)).statusCode, 200);
+});
+
 it("E2E loopback: proactively bound WeCom contact auto-replies on first incoming message without waiting beforehand", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ax-proactive-e2e-"));
   deferCleanup(t, () => rmSync(dir, { recursive: true, force: true }));
