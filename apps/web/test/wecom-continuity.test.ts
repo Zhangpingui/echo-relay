@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { AxContinuity, AxHealth, Contact } from "@echo-relay/shared";
 import { bindWeComContact, type WeComLiveChatsResponse } from "../src/lib/api";
 import { axDiagnosticLabels, contactBindingKind } from "../src/lib/labels";
-import { ContactsView } from "../src/components/ContactsView";
+import { ContactsView, discardWeComRows } from "../src/components/ContactsView";
 import { notifyWeComWindow, observeWeComWindow, WeComContinuity } from "../src/components/WeComContinuity";
 import {
   alertReviewTarget,
@@ -509,4 +509,72 @@ it("the open inbox checks a transition at once, the picker retries only on resto
   stopInbox();
   notifyWeComWindow("watching", target);
   assert.deepEqual([inbox, picker], [5, 2]);
+});
+
+it("restoring a picker while another chat is offscreen does not wait for all reads to finish", () => {
+  const target = new EventTarget();
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  let retries = 0;
+  const stop = observeWeComWindow(() => retries++, "picker", target, page);
+  notifyWeComWindow("paused", target);
+  notifyWeComWindow("recovering", target);
+  assert.equal(retries, 1);
+  stop();
+});
+
+it("reconnecting after missing a transition asks for fresh evidence without waiting for another heartbeat change", () => {
+  const target = new EventTarget();
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const calls: string[] = [];
+  const stop = observeWeComWindow(
+    () => calls.push("read"), "picker", target, page,
+    (reason) => calls.push(reason ?? "offline"),
+  );
+  notifyWeComWindow("blocked", target);
+  notifyWeComWindow(null, target);
+  notifyWeComWindow("reconnected", target);
+  assert.deepEqual(calls, ["blocked", "offline", "read"]);
+  stop();
+});
+
+it("an interrupted picker discards current rows even while hidden and defers requests until restored", () => {
+  const target = new EventTarget();
+  const page = Object.assign(new EventTarget(), { hidden: true });
+  const calls: string[] = [];
+  const stop = observeWeComWindow(() => calls.push("read"), "picker", target, page, () => calls.push("invalidate"));
+  for (const phase of ["paused", "blocked", null] as const) {
+    notifyWeComWindow(phase, target);
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    target.dispatchEvent(new Event("focus"));
+    assert.deepEqual(calls, ["invalidate"]);
+    page.hidden = true;
+    notifyWeComWindow("recovering", target);
+    assert.deepEqual(calls, ["invalidate"]);
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(calls, ["invalidate", "read"]);
+    calls.length = 0;
+    page.hidden = true;
+  }
+  stop();
+  notifyWeComWindow("paused", target);
+  assert.deepEqual(calls, []);
+});
+
+it("retiring picker evidence revokes intake and rebind consent while preserving saved profile links", () => {
+  const oldIntake = latestReviewTarget(fresh, [other], 3);
+  assert.ok(oldIntake);
+  const invalid = discardWeComRows(fresh)!;
+  assert.deepEqual(invalid.chats, []);
+  assert.equal(invalid.activeExternalIds, null);
+  assert.equal(invalid.axHealth, null);
+  assert.deepEqual(invalid.profileIdByContactId, fresh.profileIdByContactId);
+  assert.deepEqual(invalid.currentContactIdByProfileId, fresh.currentContactIdByProfileId);
+  assert.equal(latestReviewTarget(invalid, [other], 3), null);
+  const pair = weComRebindKey(source, target);
+  assert.ok(weComRebindRequest(source, snapshot, pair));
+  const invalidSource = discardWeComRows(snapshot)!;
+  assert.equal(contactBindingKind(source, [], invalidSource), "pending");
+  assert.equal(weComRebindRequest(source, invalidSource, pair), null);
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
@@ -47,6 +47,8 @@ for (const mode of ["ok", "bad-exit", "disconnect"]) {
       cleanup.defer(() => rmSync(dir, { recursive: true, force: true }));
       const axBinPath = join(dir, "synthetic.cjs");
       const attempts = join(dir, "attempts");
+      // File creation alone is not evidence that the child processed stdin.
+      writeFileSync(attempts, "");
       writeFileSync(axBinPath, fixture, { mode: 0o700 });
       writeFileSync(join(dir, "mode"), mode);
       const tr = new NativeAxWeComTransport({
@@ -69,7 +71,7 @@ for (const mode of ["ok", "bad-exit", "disconnect"]) {
           triggerExternalMsgId: frame.external_msg_id,
           idempotencyKey: id,
           deadlineMs: Date.now() + 7000,
-          isCurrent: () => mode !== "disconnect" || !existsSync(attempts),
+          isCurrent: () => mode !== "disconnect" || statSync(attempts).size === 0,
         });
       const receipt = await send("first");
       assert.equal(readFileSync(attempts, "utf8"), "1");

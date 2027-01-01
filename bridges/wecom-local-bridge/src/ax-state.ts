@@ -369,15 +369,20 @@ export class AxState {
           !!reappeared ||
           (!!previousId && previousId !== id) ||
           (!!anchor && anchor !== "ready");
-        // A contacts-only refresh has no message table. It must leave the
-        // first recovered read pending even when the preview did not change.
+        // A returned row with no current unread evidence must not inherit
+        // a retired row's empty retry. Keep genuine gaps in the review ledger.
+        const newlySelected = row.selected && !old?.selected;
         const inspect =
           (row.selected && (limit > 0 || resumed)) ||
           increase > 0 ||
           changed ||
-          !!unfinished ||
           (same && watch !== null && old!.window !== "[]");
-        if (!inspect) continue;
+        if (!inspect) {
+          // A contacts-only scan can observe a manual selection first. Release
+          // any existing backoff without enrolling a new read on its behalf.
+          if (newlySelected && old) this.db.prepare("UPDATE ax2_due SET due=0 WHERE binding=?").run(id);
+          continue;
+        }
         if (recovering)
           this.recovery.note(
             id,
@@ -385,25 +390,29 @@ export class AxState {
             "pending",
             dot || !!(resumed && changed && !increase && !wasPending && old?.window === "[]"),
           );
+        // Only fresh evidence renews a failed background attempt. retry()
+        // keeps its checkpoint, so success still requires manual review.
+        const fresh = changed || increase > 0;
         this.db
           .prepare(
             `INSERT INTO ax2_due (binding,pending) VALUES (?,?)
           ON CONFLICT(binding) DO UPDATE SET pending=MIN(10000,ax2_due.pending+excluded.pending),
+            failures=CASE WHEN ? THEN 0 ELSE ax2_due.failures END,
             due=CASE WHEN ? THEN 0 ELSE ax2_due.due END`,
           )
-          .run(
-            id,
-            Math.min(10000, increase),
-            Number(resumed || increase > 0 || (row.selected && !old?.selected)),
-          );
+          .run(id, Math.min(10000, increase), Number(fresh), Number(resumed || fresh || newlySelected));
       }
       this.recovery.resume(anchor);
       this.diagnostic("last_ax_poll_status", conflicts ? "AX_AMBIGUOUS:" + conflicts : "ok:" + rows.length);
+      // Park failed zero-count work before LIMIT so it cannot monopolize
+      // window switches. A badge cleared on another client stays in d.pending.
       const jobs = this.db
         .prepare(
           `SELECT b.*,d.ticket,d.pending,d.failures FROM ax2_due d
         JOIN ax2_bindings b ON b.id=d.binding
-        WHERE d.due<=? AND b.observed=? AND (?=0 OR b.selected=1) ORDER BY d.ticket LIMIT ?`,
+        WHERE d.due<=? AND b.observed=? AND (?=0 OR b.selected=1)
+          AND (b.selected=1 OR d.pending>0 OR d.failures=0)
+        ORDER BY d.ticket LIMIT ?`,
         )
         .all(tick, tick, Number(currentOnly || (!!anchor && anchor !== "ready")), limit) as unknown as Omit<
         ReadJob,

@@ -7,9 +7,11 @@ import { axObservation, formatDateTime, isActiveAction } from "@/lib/labels";
 import { alertReviewTarget, WeComReviewAction } from "./WeComReview";
 
 const observationChanged = "echorelay:wecom-observation";
-type Phase = AxContinuity["phase"] | null;
+// The browser can miss a transition while SSE is down. A reconnect is a
+// reason to ask the bridge again, never a claim that its window is ready.
+type WindowSignal = AxContinuity["phase"] | "reconnected" | null;
 
-export function notifyWeComWindow(phase: Phase, target: EventTarget = window) {
+export function notifyWeComWindow(phase: WindowSignal, target: EventTarget = window) {
   target.dispatchEvent(new CustomEvent(observationChanged, { detail: phase }));
 }
 
@@ -18,14 +20,20 @@ export function observeWeComWindow(
   surface: "diagnostics" | "picker",
   target: EventTarget = window,
   page: EventTarget & { readonly hidden: boolean } = document,
+  invalidate?: (reason: "paused" | "blocked" | null) => void,
 ) {
+  let suspended = false;
   const visible = () => {
-    if (!page.hidden) refresh();
+    if (!page.hidden && !suspended) refresh();
   };
   const changed = (event: Event) => {
-    const phase = (event as CustomEvent<Phase>).detail;
-    // A failed picker may request a fresh sidebar only after observation resumes.
-    if (surface === "diagnostics" || phase === "watching" || phase === "review") visible();
+    const phase = (event as CustomEvent<WindowSignal>).detail;
+    // Other conversations may still need a read even after the sidebar
+    // returns. Invalidate old consent immediately, including in a hidden tab.
+    suspended = surface === "picker" && phase !== "watching" && phase !== "review"
+      && phase !== "recovering" && phase !== "reconnected";
+    if (suspended) invalidate?.(phase === "paused" || phase === "blocked" ? phase : null);
+    else visible();
   };
   target.addEventListener(observationChanged, changed);
   target.addEventListener("focus", visible);

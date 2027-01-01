@@ -203,6 +203,20 @@ export function autoReplyHold(channel: Channel | undefined, settings?: SystemSet
   return null;
 }
 
+// Keep saved profile links, but revoke every decision based on the old sidebar.
+export function discardWeComRows(list: WeComLiveChatsResponse | null): WeComLiveChatsResponse | null {
+  return list && {
+    ...list,
+    ok: false,
+    chats: [],
+    activeExternalIds: null,
+    staleBoundContactIds: [],
+    conflictCount: 0,
+    axHealth: null,
+    errorCode: null,
+  };
+}
+
 export function ContactsView({
   contacts,
   channels,
@@ -224,6 +238,8 @@ export function ContactsView({
   const [savedFlashId, setSavedFlashId] = useState<string | null>(null);
   const [liveChats, setLiveChats] = useState<WeComLiveChatsResponse | null>(null);
   const liveChatRequest = useRef(0);
+  const interruptedThrough = useRef(0);
+  const [pickerWake, setPickerWake] = useState(false);
   const [freshListRevision, setFreshListRevision] = useState<number | null>(null);
   const [liveChatsLoading, setLiveChatsLoading] = useState<boolean>(false);
   const [liveChatsError, setLiveChatsError] = useState<string | null>(null);
@@ -269,20 +285,19 @@ export function ContactsView({
 
   const loadWeComLiveChats = useCallback(async (refresh = true) => {
     const request = ++liveChatRequest.current;
+    setPickerWake(false);
     setFreshListRevision(null);
     setLiveChatsLoading(true);
     setLiveChatsError(null);
     try {
       const res = await getWeComLiveChats(refresh);
-      if (request === liveChatRequest.current) {
+      if (request === liveChatRequest.current && request > interruptedThrough.current) {
         setLiveChats(res);
         if (refresh && res.ok) setFreshListRevision(request);
       }
     } catch (err) {
-      if (request !== liveChatRequest.current) return;
-      // Keep known profile links through a transient failure, never the
-      // permission to treat an older sidebar snapshot as still current.
-      setLiveChats((prev) => prev && { ...prev, ok: false, activeExternalIds: null, chats: [], axHealth: null });
+      if (request !== liveChatRequest.current || request <= interruptedThrough.current) return;
+      setLiveChats(discardWeComRows);
       setLiveChatsError(err instanceof Error ? err.message : "读取企微会话列表失败");
     } finally {
       if (request === liveChatRequest.current) setLiveChatsLoading(false);
@@ -301,17 +316,33 @@ export function ContactsView({
 
   const pickerIssue = liveChats?.bridgeOnline && !liveChats.ok ? weComPickerIssue(liveChats.errorCode) : null;
   useEffect(() => {
-    if (!pickerOpen || !pickerIssue?.retryOnFocus || !wecomLocalOnline || liveChatsLoading || bindingExternalId) return;
-    // Returning from WeCom can fire both events. Retry once, keeping the
-    // local search filter. Do not activate WeCom or poll a minimized window.
-    let requested = false;
-    const retry = () => {
-      if (requested || document.hidden) return;
-      requested = true;
-      void loadWeComLiveChats(true);
+    if (!pickerOpen) return;
+    const interrupt = (reason: "paused" | "blocked" | null) => {
+      interruptedThrough.current = liveChatRequest.current;
+      setPickerWake(false);
+      setFreshListRevision(null);
+      setLiveChats(discardWeComRows);
+      setLiveChatsError(
+        reason === "paused"
+          ? "企微窗口已最小化或暂时不可读。请还原窗口并切到「消息」页，恢复后会自动刷新。"
+          : reason === "blocked"
+            ? "暂时无法核对当前会话。请先处理企微草稿或退出搜索，恢复后再核对目标。"
+            : "暂时失去企微窗口状态。重新连接后会刷新列表，请再次核对目标。",
+      );
     };
-    return observeWeComWindow(retry, "picker");
-  }, [pickerOpen, pickerIssue?.retryOnFocus, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
+    return observeWeComWindow(() => setPickerWake(true), "picker", window, document, interrupt);
+  }, [pickerOpen]);
+
+  // Coalesce focus, visibility and restore events. An in-flight read or bind
+  // settles first, but can never reinstate the invalidated list.
+  useEffect(() => {
+    if (!pickerWake || liveChatsLoading || bindingExternalId) return;
+    setPickerWake(false);
+    if (!pickerOpen || !wecomLocalOnline || document.hidden) return;
+    if (pickerIssue?.retryOnFocus || liveChatRequest.current === interruptedThrough.current) {
+      void loadWeComLiveChats(true);
+    }
+  }, [pickerWake, pickerOpen, pickerIssue?.retryOnFocus, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
 
   const openWeComPicker = (source?: Contact) => {
     setRebindFromId(source?.id ?? null);
@@ -327,6 +358,8 @@ export function ContactsView({
     });
 
   const bindContact = async (request: BindWeComContactRequest) => {
+    const revision = liveChatRequest.current;
+    if (revision <= interruptedThrough.current || !wecomLocalOnline) return;
     setBindingExternalId(request.externalId);
     try {
       const { contact, profileId } = await bindWeComContact(request);
@@ -367,7 +400,7 @@ export function ContactsView({
             }
           : prev,
       );
-      if (!request.rebindFromContactId && needsIntakeRefresh(liveChats, contact.externalId)) {
+      if (revision > interruptedThrough.current && !request.rebindFromContactId && needsIntakeRefresh(liveChats, contact.externalId)) {
         void loadWeComLiveChats(true);
       }
       onNotify(
@@ -379,7 +412,7 @@ export function ContactsView({
     } catch (err) {
       const msg = err instanceof Error ? err.message : "绑定企微联系人失败";
       onNotify(msg, "error");
-      void loadWeComLiveChats(true);
+      if (revision > interruptedThrough.current) void loadWeComLiveChats(true);
     } finally {
       setBindingExternalId(null);
     }
@@ -1395,7 +1428,7 @@ export function ContactsView({
             </div>
 
             <div className="flex-1 overflow-y-auto px-5 py-3">
-              {liveChatsLoading ? (
+              {liveChatsLoading && !liveChatsError ? (
                 <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-neutral-500">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   <span>正在读取企业微信会话列表...</span>
@@ -1404,7 +1437,7 @@ export function ContactsView({
                 <div className="py-10 text-center text-[13px] text-rose-600">
                   {liveChatsError}
                 </div>
-              ) : !liveChats?.bridgeOnline ? (
+              ) : !wecomLocalOnline || !liveChats?.bridgeOnline ? (
                 <div className="space-y-1.5 py-10 text-center">
                   <div className="text-[13.5px] font-medium text-neutral-800">
                     企微本机桥未连接
@@ -1422,7 +1455,7 @@ export function ContactsView({
                   {liveChats.errorCode && <p className="font-mono text-[11px] text-neutral-500">{liveChats.errorCode}</p>}
                 </div>
               ) : rebindFromId ? (
-                rebindFrom ? <WeComRebindPanel contact={rebindFrom} snapshot={liveChats}
+                rebindFrom ? <WeComRebindPanel key={freshListRevision} contact={rebindFrom} snapshot={liveChats}
                   busy={!!bindingExternalId} onBind={bindContact} onIndependent={() => setRebindFromId(null)} />
                   : <p role="alert" className="text-[13px] text-amber-900">未找到原档案，请关闭后重新选择。</p>
               ) : filteredLiveChats.length === 0 ? (

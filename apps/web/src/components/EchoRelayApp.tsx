@@ -564,11 +564,13 @@ export function EchoRelayApp() {
       onStatusChange: (status) => {
         setSseStatus(status);
         if (status === "reconnecting" || status === "disconnected") {
+          if (!hadDisconnectOrErrorRef.current) notifyWeComWindow(null);
           hadDisconnectOrErrorRef.current = true;
         }
         if (status === "connected") {
           if (hadDisconnectOrErrorRef.current) {
             hadDisconnectOrErrorRef.current = false;
+            notifyWeComWindow("reconnected");
             void loadAllData();
           }
         }

@@ -81,6 +81,100 @@ function setup(t: TestContext, dryRun = false) {
   return { ax, view, calls, first, poll, restart, health, send, path, list, active: () => transport };
 }
 
+it("failed preview-only rows survive restart without switching or delaying new unread work", async (t) => {
+  const f = setup(t);
+  const oldRows = Array.from({ length: 7 }, (_, i) => chat("旧会话" + i));
+  f.ax.chats = [...oldRows, chat("新会话"), chat("当前")];
+  await f.poll();
+  oldRows.forEach((row) => (row.preview = "预览变化"));
+  f.ax.readPatch = (name) => (name.startsWith("旧会话") ? { verified: false } : {});
+  await f.poll();
+  await f.poll();
+  assert.equal(f.active().getAxHealth().pendingReads, 7);
+  f.restart();
+  const before = f.calls.length;
+  f.ax.chats[7] = chat("新会话", 1);
+  f.ax.chats[8].selected = true;
+  f.ax.messages.push(bubble("新"));
+  const fresh = await f.poll();
+  assert.deepEqual(
+    fresh.map((row) => row.contact.display_name),
+    ["新会话"],
+  );
+  assert.ok(f.calls.slice(before).some((args) => args[1] === "当前" && args.includes("--current-only")));
+  for (let i = 0; i < 70; i++) assert.deepEqual(await f.poll(), []);
+  assert.equal(f.calls.slice(before).filter((args) => args[1]?.startsWith("旧会话")).length, 0);
+  assert.equal(f.active().getAxHealth().pendingReads, 7);
+  oldRows[0].unread_count = 1;
+  oldRows[0].preview = "新";
+  await f.poll();
+  oldRows[0].unread_count = 0;
+  f.ax.readPatch = () => ({});
+  const [recovered] = await f.poll();
+  assert.equal(recovered?.contact.display_name, "旧会话0");
+  assert.equal(recovered.meta.wecom_recovered, true);
+  assert.deepEqual(await f.poll(), []);
+  assert.deepEqual(f.ax.writes, []);
+});
+
+it("a different preview reopens a parked read once and keeps it manual", async (t) => {
+  const f = setup(t);
+  f.ax.chats[0].selected = true;
+  await f.poll();
+  f.ax.chats[0].selected = false;
+  f.ax.readPatch = () => ({ verified: false });
+  f.ax.chats[0].preview = "变化";
+  await f.poll();
+  const before = f.calls.length;
+  f.ax.chats[0].preview = "再变";
+  for (let i = 0; i < 12; i++) await f.poll();
+  assert.equal(f.calls.slice(before).filter((args) => args.includes("--restore")).length, 1);
+  f.ax.messages.push(bubble("新正文"));
+  f.ax.chats[0].preview = "新正文";
+  f.ax.readPatch = () => ({});
+  await f.list();
+  const [item] = await f.poll();
+  assert.equal(item?.content, "新正文");
+  assert.equal(item.meta.wecom_recovered, true);
+  assert.deepEqual(await f.poll(), []);
+});
+
+it("a parked empty job cannot follow a name across an offscreen identity change", async (t) => {
+  const f = setup(t);
+  const before = await f.first();
+  f.ax.chats[0].preview = "变化";
+  f.ax.readPatch = () => ({ verified: false });
+  await f.poll();
+  const saved = f.ax.chats;
+  f.ax.chats = [chat("小乙")];
+  await f.poll();
+  f.ax.chats = saved;
+  const offset = f.calls.length;
+  assert.notEqual(await f.first(), before);
+  assert.deepEqual(await f.poll(), []);
+  assert.ok(f.calls.slice(offset).every((args) => args[0] === "chats"));
+  assert.equal(f.active().getAxHealth().pendingReads, 0);
+});
+
+it("manual reselection through a contacts-only refresh releases outstanding backoff without switching", async (t) => {
+  const f = setup(t);
+  f.ax.chats[0].selected = true;
+  f.ax.readPatch = () => ({ verified: false });
+  for (let i = 0; i < 16; i++) await f.poll();
+  f.ax.chats[0].selected = false;
+  await f.poll();
+  f.ax.chats[0].selected = true;
+  f.ax.readPatch = () => ({});
+  const before = f.calls.length;
+  await f.list();
+  assert.ok(f.calls.slice(before).every((args) => args[0] === "chats"));
+  assert.deepEqual(await f.poll(), []);
+  const reads = f.calls.slice(before).filter((args) => args[0] === "read-verified");
+  assert.equal(reads.length, 2);
+  assert.ok(reads.every((args) => args.includes("--current-only")));
+  assert.equal(f.active().getAxHealth().pendingReads, 0);
+});
+
 it("watch collects only hints, preserves peak after mobile clears and recovers once after restart for review", async (t) => {
   const f = setup(t);
   const id = await f.first();
