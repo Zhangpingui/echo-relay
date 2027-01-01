@@ -91,6 +91,7 @@ export const PolicyHitCodeSchema = z.enum([
   "UNSUPPORTED_MEDIA_TYPE",
   "AMBIGUOUS_TARGET",
   "WECOM_RECOVERED",
+  "AX_PREWRITE_HOLD",
   "SEND_OUTCOME_UNKNOWN",
   "NEGATIVE_EMOTION_RISK",
   "WORKSPACE_LEAK_RISK",
@@ -835,6 +836,8 @@ export type QuickDraftPolishResponse = z.infer<typeof QuickDraftPolishResponseSc
 
 export const ApproveActionRequestSchema = z.object({
   finalText: z.string().min(1),
+  // Required for a fresh decision following an AX pre-write interruption.
+  expectedUpdatedAt: z.string().min(1).optional(),
   polishTag: z.string().optional(),
   userInstruction: z.string().optional(),
   l3Confirmed: z.boolean().optional(),
@@ -996,6 +999,13 @@ export type AxContinuity = z.infer<typeof AxContinuitySchema>;
 export const AX_BUTTON_UNAVAILABLE = {
   code: "AX_BUTTON_UNAVAILABLE",
   message: "企微当前会话未检测到可核验的发送按钮，未发送，待人工确认",
+} as const;
+
+// A guarded helper may have reserved the dispatch, but has not yet called
+// the native composer write. A retry requires a new human decision.
+export const AX_PREWRITE_HOLD = {
+  code: "AX_PREWRITE_HOLD",
+  message: "企微写入前无法继续核验窗口、输入框或发送控件，未发送，请核对后重新确认",
 } as const;
 
 export const AxHealthSchema = z.object({

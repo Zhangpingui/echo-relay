@@ -936,6 +936,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .send({ error: "Invalid approve payload", details: parsed.error.issues });
     }
     const action = repo.getPendingActionById(req.params.id, false);
+    if (action) orchestrator.checkApprovalVersion(action, parsed.data.expectedUpdatedAt);
     if (
       action?.channelId === "wecom-local" &&
       (action.status === "pending" || action.status === "buffering") &&

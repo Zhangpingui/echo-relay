@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { AX_PREWRITE_HOLD } from "@echo-relay/shared";
 import type {
   PendingAction,
   PolishPreset,
@@ -38,7 +39,7 @@ import {
   setOverlayExpanded,
 } from "@/lib/desktop-bridge";
 
-import { actionOutcomeLabel, bufferCountdown, channelSendHold, isActiveAction, weComSendHold } from "@/lib/labels";
+import { actionOutcomeLabel, bufferCountdown, channelSendHold, isActiveAction, isWeComPrewriteHold, weComSendHold } from "@/lib/labels";
 
 const PLATFORM_META: Record<
   string,
@@ -60,8 +61,18 @@ const QUICK_POLISH: ReadonlyArray<{
   { preset: "decline", label: "婉拒" },
 ];
 
+const prewriteNotice = "未发送，草稿已保留。请在工作台核对企微原会话后重新确认。";
+const isPrewriteLabel = (label: string) => label === AX_PREWRITE_HOLD.message || label === AX_PREWRITE_HOLD.code;
+
+// The tray has labels only. Always recheck the full action before approving
+// even when a stale or redacted summary was missing the marker.
+function trayPrewriteHold(item: TraySummaryItem) {
+  return item.platform === "wecom" && item.status === "pending" &&
+    item.policyHitLabels.some(isPrewriteLabel);
+}
+
 export function overlayCanApprove(item: TraySummaryItem, now: number) {
-  return !item.redacted && item.riskLevel !== "L3" && (
+  return !item.redacted && item.riskLevel !== "L3" && !trayPrewriteHold(item) && (
     item.status === "pending" ||
     bufferCountdown(item, now).remainingSec > 0
   );
@@ -70,6 +81,7 @@ export function overlayCanApprove(item: TraySummaryItem, now: number) {
 // The tray summary gives only the platform. Use the fetched action to keep
 // the native guard specific to the local bridge, including on keyboard submit.
 export async function overlaySendHold(action: PendingAction) {
+  if (isWeComPrewriteHold(action)) return prewriteNotice;
   const hold = action.channel ? channelSendHold(action.channel) : null;
   if (hold || action.channelId !== "wecom-local") return hold;
   return weComSendHold(await getWeComLocalDiagnostics(action.id).catch(() => null), action);
@@ -199,6 +211,8 @@ export function OverlayView() {
 
   const items = summary?.items ?? [];
   const currentItem: TraySummaryItem | null = items[activeIndex] ?? items[0] ?? null;
+  const prewriteHold = currentItem && !currentItem.redacted && trayPrewriteHold(currentItem);
+  const firstRisk = currentItem?.policyHitLabels.find((label) => !isPrewriteLabel(label));
   visibleAction.current = currentItem?.actionId;
   const working = busyId !== null || polishingId !== null;
   const canApprove = currentItem && !working && overlayCanApprove(currentItem, nowMs) &&
@@ -216,7 +230,7 @@ export function OverlayView() {
 
   const handlePolish = useCallback(
     async (item: TraySummaryItem, preset: Exclude<PolishPreset, "custom">) => {
-      if (item.status !== "pending" || item.redacted || item.riskLevel === "L3") return;
+      if (item.status !== "pending" || item.redacted || item.riskLevel === "L3" || trayPrewriteHold(item)) return;
       const text = (draftsById[item.actionId] ?? item.selectedDraft).trim();
       if (!text) return;
       setPolishingId(item.actionId);
@@ -239,7 +253,7 @@ export function OverlayView() {
   const handleApproveL1OrL2 = useCallback(
     async (item: TraySummaryItem) => {
       // SEC-501: Overlay NEVER approves L3 directly
-      if (item.riskLevel === "L3") {
+      if (item.riskLevel === "L3" || trayPrewriteHold(item)) {
         await openMainWorkbench(item.actionId);
         return;
       }
@@ -547,9 +561,9 @@ export function OverlayView() {
                   <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
                   <span>L3 高危拦截 · 禁止小窗直接发送</span>
                 </div>
-                {currentItem.policyHitLabels.length > 0 && (
+                {firstRisk && (
                   <p className="mt-1 line-clamp-2 text-[11px] text-rose-700">
-                    {currentItem.policyHitLabels[0]}
+                    {firstRisk}
                   </p>
                 )}
                 {draftsById[currentItem.actionId] && (
@@ -561,15 +575,23 @@ export function OverlayView() {
               </div>
             )}
 
+            {prewriteHold && (
+              <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11.5px] text-amber-900">
+                {prewriteNotice}
+                {currentItem.riskLevel !== "L3" && draftsById[currentItem.actionId] && (
+                  <p className="mt-1 select-text whitespace-pre-wrap break-words text-neutral-800">
+                    小窗改稿供核对 · {draftsById[currentItem.actionId]}
+                  </p>
+                )}
+              </div>
+            )}
             {/* L2 pending reason chip so owner knows why manual approval is requested */}
-            {currentItem.riskLevel === "L2" &&
-              currentItem.status === "pending" &&
-              currentItem.policyHitLabels.length > 0 && (
-                <div className="rounded-lg border border-amber-200/90 bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-900">
-                  <span className="font-semibold">需人工确认：</span>
-                  <span>{currentItem.policyHitLabels[0]}</span>
-                </div>
-              )}
+            {currentItem.riskLevel === "L2" && currentItem.status === "pending" && firstRisk && (
+              <div className="rounded-lg border border-amber-200/90 bg-amber-50 px-2.5 py-1.5 text-[11px] leading-snug text-amber-900">
+                <span className="font-semibold">需人工确认：</span>
+                <span>{firstRisk}</span>
+              </div>
+            )}
 
             {/* Incoming snippet */}
             <div className="rounded-lg border border-neutral-200/80 bg-neutral-50 px-2.5 py-2 text-[12px] leading-relaxed text-neutral-700">
@@ -582,7 +604,7 @@ export function OverlayView() {
             </div>
 
             {/* Draft editor (only editable on L1/L2) */}
-            {currentItem.riskLevel !== "L3" && (
+            {currentItem.riskLevel !== "L3" && !prewriteHold && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[10.5px] text-neutral-400">
                   <span>{currentItem.status === "buffering" ? "点击「拦下」后可修改草稿" : "AI 拟稿（可直接修改）"}</span>
@@ -644,10 +666,10 @@ export function OverlayView() {
               </button>
             </div>
 
-            {currentItem.riskLevel === "L3" ? (
+            {currentItem.riskLevel === "L3" || prewriteHold ? (
               <button
                 type="button"
-                data-testid="overlay-l3-open-main"
+                data-testid={currentItem.riskLevel === "L3" ? "overlay-l3-open-main" : "overlay-prewrite-open-main"}
                 onClick={() => void openMainWorkbench(currentItem.actionId)}
                 className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-rose-700"
               >
@@ -659,7 +681,10 @@ export function OverlayView() {
                 type="button"
                 data-testid="overlay-approve-btn"
                 disabled={!canApprove}
-                onClick={() => void handleApproveL1OrL2(currentItem)}
+                onClick={(event) => {
+                  if (event.detail > 1 && currentItem.platform === "wecom") return;
+                  void handleApproveL1OrL2(currentItem);
+                }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-neutral-900 px-3 py-1.5 text-[11.5px] font-semibold text-white hover:bg-neutral-800 disabled:opacity-50"
               >
                 {busyId === currentItem.actionId && (

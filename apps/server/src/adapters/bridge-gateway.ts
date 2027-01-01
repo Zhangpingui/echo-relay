@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import type { FastifyRequest } from "fastify";
 import type WebSocket from "ws";
 import {
-  AX_BUTTON_UNAVAILABLE,
   AxHealthSchema,
   type AxHealth,
   BridgeInboundFrameSchema,
@@ -20,6 +19,7 @@ import {
 import type { EchoRelayRepository } from "../db/repository.js";
 import type { EventBus } from "../pipeline/event-bus.js";
 import { maskChannelForResponse } from "../utils/masking.js";
+import { axApprovalHolds } from "./ax-approval.js";
 import {
   unknownSendOutcome,
   type ChannelAdapter,
@@ -39,6 +39,7 @@ interface PendingCommand {
   channelId: string;
   socket: WebSocket;
   key: string;
+  mode: SendMessageParams["mode"];
   digest?: string;
   deadline: number;
   resolve: (result: SendMessageResult) => void;
@@ -50,9 +51,6 @@ const nativeRefusals = new Map([
   ["AX_CHECK_DRAFT", "已停止操作，请在企微查看输入框中的草稿。"],
   ["AX_GUARD_REQUIRED", "企微连接或发送凭据失效，未执行发送。"],
   ["AX_RECHECK_FAILED", "来信或用户操作状态无法复核，未执行发送。"],
-  ["AX_APPROVAL_WAITING", "请在企微打开该会话并停在最新来信，待核对后重新确认。审批已保留，未发送。"],
-  ["AX_APPROVAL_BUSY", "当前无法确认键鼠空闲。审批已保留，未发送。请重新确认，并保持键鼠静止约两秒。"],
-  [AX_BUTTON_UNAVAILABLE.code, AX_BUTTON_UNAVAILABLE.message],
   ["AX_INTENT_CONFLICT", "发送内容与此前请求不一致，操作已停止。"],
   ["AX_ALREADY_ATTEMPTED", "已尝试回复该来信，请在企微核对。"],
   ["AX_EXPIRED", "发送请求已过期，未执行发送。"],
@@ -800,17 +798,29 @@ export class BridgeGateway implements ChannelAdapter {
     )
       return false;
     if (pending.digest && pending.digest !== receipt.request_digest) return false;
-    const buttonRefusal = Boolean(pending.digest) && receipt.error_code === AX_BUTTON_UNAVAILABLE.code;
+    const hold = pending.digest && receipt.error_code ? axApprovalHolds.get(receipt.error_code) : undefined;
     // A contradictory, authenticated report ends this attempt. A second receipt
     // for the same command must never convert it into a safe-to-retry refusal.
-    if (
-      buttonRefusal &&
-      (receipt.ok || receipt.external_sent_id !== null || receipt.delivery_state !== "not_attempted")
-    ) {
+    if (hold) {
       clearTimeout(pending.timer);
       this.pendingCommands.delete(receipt.command_id);
-      pending.resolve(unknownSendOutcome());
-      return false;
+      if (
+        receipt.ok !== false ||
+        receipt.external_sent_id !== null ||
+        receipt.delivery_state !== "not_attempted" ||
+        (hold.manualOnly && pending.mode !== "human_approved")
+      ) {
+        pending.resolve(unknownSendOutcome());
+        return false;
+      }
+      pending.resolve({
+        ok: false,
+        externalSentId: null,
+        errorCode: receipt.error_code,
+        errorMessage: hold.message,
+        verifiedAxNotAttempted: true,
+      });
+      return true;
     }
     // Legacy v1 peers may omit delivery_state. A supplied state must agree with the receipt.
     if (receipt.ok) {
@@ -836,17 +846,13 @@ export class BridgeGateway implements ChannelAdapter {
       const code = receipt.error_code!;
       const description = nativeRefusals.get(code);
       pending.resolve(
-        receipt.delivery_state === "unknown" ||
-          !description ||
-          ((code === "AX_APPROVAL_WAITING" || code === "AX_APPROVAL_BUSY") &&
-            receipt.delivery_state !== "not_attempted")
+        receipt.delivery_state === "unknown" || !description
           ? unknownSendOutcome()
           : {
               ok: false,
               externalSentId: null,
               errorCode: code,
               errorMessage: description,
-              ...(buttonRefusal && { verifiedAxNotAttempted: true as const }),
             },
       );
       return true;
@@ -1078,6 +1084,7 @@ export class BridgeGateway implements ChannelAdapter {
         channelId: params.channel.id,
         socket: conn.socket,
         key: frame.idempotency_key,
+        mode: frame.mode,
         digest: frame.request_digest,
         deadline,
         resolve,

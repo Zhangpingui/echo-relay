@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { it, type TestContext } from "node:test";
+import { AX_PREWRITE_HOLD } from "@echo-relay/shared";
 import { NativeAxWeComTransport, type WeComSendGuard } from "../src/index.js";
 import { bubble, chat, SyntheticAx } from "./synthetic-ax.js";
 
@@ -297,7 +298,102 @@ it("TC-711 serial and concurrent replay uses one reservation, exact payload, sin
   );
 });
 
-for (const response of ["throw", "unknown", "missing", "fake", "crash"]) {
+const prewriteHold = { ok: false, delivery_state: "not_attempted", error_code: AX_PREWRITE_HOLD.code };
+
+for (const first of ["human_approved", "auto_whitelist"] as const) {
+  it("a native pre-write interruption freezes " + first + " until a fresh manual decision", async (t) => {
+    const { ax, tr, guard, send, target, open, path } = await seeded(t);
+    ax.chats.push(chat("另一个会话", 0, true));
+    ax.beforeWrite = () => prewriteHold;
+    const start = (driver = tr) => driver.sendText(target, "原草稿", first, guard);
+    const held = await start();
+    assert.equal(held.errorCode, AX_PREWRITE_HOLD.code);
+    assert.equal(held.errorMessage, AX_PREWRITE_HOLD.message);
+    assert.equal(held.deliveryState, "not_attempted");
+    ax.beforeWrite = undefined;
+    assert.deepEqual(await start(), held);
+    assert.equal((await send(tr, "改旧请求")).errorCode, "AX_INTENT_CONFLICT");
+    assert.equal((await tr.sendText(target, "改编号", "auto_whitelist", {
+      ...guard, idempotencyKey: "another-auto",
+    })).ok, false);
+    assert.deepEqual(ax.writes, []);
+    const manual = { ...guard, idempotencyKey: "first:review-2" };
+    assert.ok(tr.canApprove(target.externalId, guard.triggerExternalMsgId));
+    const decisions = await Promise.all([send(tr, "本次核实的新文案", manual), send(tr, "本次核实的新文案", manual)]);
+    assert.ok(decisions.every((r) => r.ok && r.externalSentId === "local-receipt"));
+    assert.deepEqual(ax.writes, ["本次核实的新文案"]);
+    tr.close();
+    const again = open();
+    assert.deepEqual(await start(again), held);
+    assert.equal((await send(again, "新请求", { ...manual, idempotencyKey: "review-3" })).errorCode,
+      "AX_ALREADY_ATTEMPTED");
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const receipts = db.prepare("SELECT receipt,reserved FROM ax2_attempts ORDER BY rowid").all();
+      assert.deepEqual(receipts.map((r) => r.reserved), [0, 1]);
+      assert.doesNotMatch(JSON.stringify(receipts), /原草稿|本次核实的新文案/);
+    } finally {
+      db.close();
+    }
+  });
+}
+
+it("a sidebar lost after approval never invokes the writer, and recovery cannot restart the countdown", async (t) => {
+  const { ax, tr, guard, send, target } = await seeded(t);
+  ax.beforeScan = async () => { throw Error("fixture minimized"); };
+  const stopped = await send();
+  assert.equal(stopped.errorCode, AX_PREWRITE_HOLD.code);
+  ax.beforeScan = undefined;
+  assert.deepEqual(await send(), stopped);
+  assert.equal((await tr.sendText(target, "旧倒计时", "auto_whitelist", {
+    ...guard, idempotencyKey: "auto",
+  })).ok, false);
+  assert.equal(ax.calls.filter(([op]) => op === "send-verified").length, 0);
+  assert.ok((await send(tr, "人工重审", { ...guard, idempotencyKey: "manual" })).ok);
+  assert.deepEqual(ax.writes, ["人工重审"]);
+});
+
+it("a helper that already touched the draft cannot re-enter via another approval key", async (t) => {
+  const { ax, tr, guard, send, target } = await seeded(t);
+  ax.onSend = async () => ({ ...prewriteHold, error_code: "AX_CHECK_DRAFT" });
+  assert.equal((await send()).errorCode, "AX_CHECK_DRAFT");
+  assert.equal(tr.canApprove(target.externalId, guard.triggerExternalMsgId), false);
+  assert.equal((await send(tr, "新决定", { ...guard, idempotencyKey: "manual" })).errorCode,
+    "AX_ALREADY_ATTEMPTED");
+  assert.equal(ax.writes.length, 1);
+});
+
+it("a stale native target is a terminal refusal and cannot be presented as a recoverable hold", async (t) => {
+  const { ax, send } = await seeded(t);
+  ax.beforeWrite = () => ({ ...prewriteHold, error_code: "AX_RECHECK_FAILED" });
+  assert.equal((await send()).errorCode, "AX_RECHECK_FAILED");
+  assert.deepEqual(ax.writes, []);
+});
+
+it("a crash saving a pre-write hold cannot release half a reservation", async (t) => {
+  const { ax, tr, path, guard, send, open } = await seeded(t);
+  const db = new DatabaseSync(path);
+  try {
+    db.exec("CREATE TRIGGER abort_hold BEFORE INSERT ON ax2_manual_triggers BEGIN SELECT RAISE(ABORT,'fixture'); END");
+    ax.beforeWrite = () => prewriteHold;
+    assert.equal((await send()).errorCode, "SEND_OUTCOME_UNKNOWN");
+    const row = db.prepare("SELECT reserved,receipt FROM ax2_attempts WHERE key=?").get(guard.idempotencyKey);
+    assert.equal(row?.reserved, 1);
+    assert.equal(row?.receipt, null);
+    db.exec("DROP TRIGGER abort_hold");
+    tr.close();
+    ax.beforeWrite = undefined;
+    const restarted = open();
+    assert.equal((await send(restarted, "新决定", { ...guard, idempotencyKey: "new" })).deliveryState, "unknown");
+    assert.deepEqual(ax.writes, []);
+  } finally {
+    db.close();
+  }
+});
+
+for (const response of [
+  "throw", "unknown", "missing", "fake", "crash", "conflicting-id", "conflicting-ok", "conflicting-unknown", "expired-hold",
+]) {
   it(
     "TC-711 " + response + " cannot become a successful receipt or be retried under a different key",
     async (t) => {
@@ -307,11 +403,19 @@ for (const response of ["throw", "unknown", "missing", "fake", "crash"]) {
         if (response === "crash") tr.close();
         if (response === "missing") return { ok: true, delivery_state: "local_visible" };
         if (response === "fake") return { ok: true, external_sent_id: "made-up" };
+        if (response === "conflicting-id") return { ...prewriteHold, external_sent_id: "conflict" };
+        if (response === "conflicting-ok") return { ...prewriteHold, ok: true };
+        if (response === "conflicting-unknown") return { ...prewriteHold, error_code: "SEND_OUTCOME_UNKNOWN" };
+        if (response === "expired-hold") {
+          guard.isCurrent = () => false;
+          return prewriteHold;
+        }
         return { ok: false, delivery_state: "unknown", error_message: "private-tail-secret" };
       };
       const result = await send();
       assert.equal(result.errorCode, "SEND_OUTCOME_UNKNOWN");
       assert(!JSON.stringify(result).includes("private-tail-secret"));
+      guard.isCurrent = () => true;
       tr.close();
       const again = open();
       assert.equal((await send(again)).ok, false);

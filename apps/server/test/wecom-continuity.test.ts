@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { it, type TestContext } from "node:test";
+import { AX_PREWRITE_HOLD } from "@echo-relay/shared";
 import { buildServer } from "../src/app.js";
 import { NativeAxWeComTransport, WeComLocalBridge } from "../../../bridges/wecom-local-bridge/src/index.js";
 import { SyntheticAx, chat } from "../../../bridges/wecom-local-bridge/test/synthetic-ax.js";
@@ -139,6 +140,42 @@ it("the picker and approval refusal reflect a fresh selected-chat button probe w
   assert.equal((await api(path, { finalText: "已确认" })).action.status, "approved");
   assert.equal(ax.writes.length, 1);
   assert.match(ax.writes[0], /已确认/);
+});
+
+it("pre-write interruption keeps the old bridge receipt and only a fresh edit reaches the synthetic composer", async (t) => {
+  const { srv, ws, ax, api, initial, transport } = await fixture(t);
+  const dispatch = transport.sendText.bind(transport);
+  const attempts: Parameters<typeof dispatch>[] = [];
+  transport.sendText = (...args) => {
+    attempts.push(args);
+    return dispatch(...args);
+  };
+  ax.arrive("你好");
+  assert.equal(await ws.pollOnce(), 1);
+  const [action] = srv.repo.listBufferingActions(initial.contact.id);
+  ax.beforeWrite = () => ({ ok: false, delivery_state: "not_attempted", error_code: AX_PREWRITE_HOLD.code });
+  await srv.orchestrator.autoSendBufferedAction(action.id);
+  const held = srv.repo.getPendingActionById(action.id, false)!;
+  assert.equal(held.status, "pending");
+  assert.equal(held.uncertaintyReason, AX_PREWRITE_HOLD.message);
+  assert.equal(attempts[0][3]?.idempotencyKey, action.id);
+  ax.beforeWrite = undefined;
+  const path = "actions/" + action.id + "/approve";
+  const stale = await api(path, { finalText: "迟到的旧改稿", expectedUpdatedAt: action.updatedAt }, 409);
+  assert.equal(stale.errorCode, "ACTION_STALE");
+  assert.equal(attempts.length, 1);
+  assert.equal((await dispatch(...attempts[0])).errorCode, AX_PREWRITE_HOLD.code);
+  assert.deepEqual(ax.writes, []);
+  const reviewed = { finalText: "重新核对的改稿", expectedUpdatedAt: held.updatedAt };
+  const receipt = await api(path, reviewed);
+  assert.equal(receipt.action.status, "approved");
+  assert.equal(attempts[1][3]?.idempotencyKey, held.id + ":" + held.updatedAt);
+  assert.equal((await dispatch(...attempts[0])).errorCode, AX_PREWRITE_HOLD.code);
+  assert.equal((await dispatch(...attempts[1])).externalSentId, receipt.action.externalSentId);
+  await api(path, reviewed, 409);
+  assert.equal(attempts.length, 2);
+  assert.equal(ax.writes.length, 1);
+  assert.match(ax.writes[0], /重新核对的改稿/);
 });
 
 it("manual Return checks recent input before reserving and preserves the approval on takeover", async (t) => {

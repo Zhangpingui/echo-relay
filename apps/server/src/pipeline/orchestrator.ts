@@ -9,7 +9,7 @@ import {
   type PolishDraftOutput,
 } from "@echo-relay/agent-runtime";
 import {
-  AX_BUTTON_UNAVAILABLE,
+  AX_PREWRITE_HOLD,
   formatReplyWithDisclosure,
   isWeComAxBinding,
   stripReplyDisclosureTag,
@@ -33,6 +33,7 @@ import {
   type StyleFeedback,
   type SystemSettings,
 } from "@echo-relay/shared";
+import { axApprovalHolds } from "../adapters/ax-approval.js";
 import {
   unknownSendOutcome,
   type ChannelAdapter,
@@ -211,6 +212,16 @@ export class HttpStatusError extends Error {
 
 function summarizeMessages(messages: Message[]): string {
   return messages.map((m) => m.content.trim() || `[${m.msgType} 附件未解析]`).join("\n");
+}
+
+const prewriteHit = {
+  code: AX_PREWRITE_HOLD.code,
+  severity: "L2",
+  reason: AX_PREWRITE_HOLD.message,
+} as const;
+
+function hasPrewriteHold(action: PendingAction): boolean {
+  return action.policyHits.some((hit) => hit.code === AX_PREWRITE_HOLD.code);
 }
 
 function recoveredReview(action: Pick<PendingAction, "policyHits" | "riskLevel" | "uncertaintyReason">) {
@@ -1283,28 +1294,42 @@ export class EchoRelayOrchestrator {
     if (channel.platform !== "simulator" && result.ok && !result.externalSentId?.trim()) {
       return unknownSendOutcome();
     }
-    const missingButton =
-      result.errorCode === AX_BUTTON_UNAVAILABLE.code && isWeComAxBinding(channel.id, contact.externalId);
-    if (missingButton && (result.verifiedAxNotAttempted !== true || result.ok || result.externalSentId !== null)) {
+    const hold = result.errorCode && isWeComAxBinding(channel.id, contact.externalId)
+      ? axApprovalHolds.get(result.errorCode)
+      : undefined;
+    if (hold && (
+      result.verifiedAxNotAttempted !== true ||
+      result.ok !== false ||
+      result.externalSentId !== null ||
+      (hold.manualOnly && params.mode !== "human_approved")
+    )) {
       return unknownSendOutcome();
     }
-    if (!missingButton && (!cancelled || result.errorCode !== "DISPATCH_CANCELLED")) return result;
+    if (!hold && (!cancelled || result.errorCode !== "DISPATCH_CANCELLED")) return result;
 
     // Only a local cancellation or a verified pre-attempt refusal can release
     // the claim here. This never schedules a replacement countdown.
     const stopped = this.repo.transaction(() => {
+      // A new inbound or owner reply may have arrived while the bridge was
+      // verifying the composer. Never reopen the superseded draft.
+      const superseded = hold && !this.repo.isCurrentAxDispatch(action, contact.externalId);
       const updated = this.repo.updatePendingActionIfStatus(action.id, ["sending"], {
-        status: stale ? "expired" : "pending",
+        status: stale || superseded ? "expired" : "pending",
         riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
         bufferSendAt: null,
-        uncertaintyReason: result.errorMessage ?? "本次未发送，请重新核对。",
-        ...(missingButton && params.mode === "human_approved" && {
+        uncertaintyReason: superseded
+          ? "会话已更新，原回复未发送，审批已失效。"
+          : hold?.message ?? result.errorMessage ?? "本次未发送，请重新核对。",
+        ...(hold && params.mode === "human_approved" && {
           selectedDraft: stripReplyDisclosureTag(params.text, settings.replyDisclosureTag),
+        }),
+        ...(hold && !superseded && result.errorCode === AX_PREWRITE_HOLD.code && !hasPrewriteHold(action) && {
+          policyHits: [...action.policyHits, prewriteHit],
         }),
         ...(recovered && recoveredReview(action)),
       });
       if (updated) this.repo.releaseUnattemptedClaim(action.id);
-      if (updated && missingButton) {
+      if (updated && hold) {
         this.repo.createAuditLog({
           eventType: "bridge_error",
           channelId: channel.id,
@@ -1313,7 +1338,7 @@ export class EchoRelayOrchestrator {
             mode: params.mode,
             contactId: contact.id,
             errorCode: result.errorCode,
-            errorMessage: result.errorMessage,
+            errorMessage: hold.message,
           },
         });
       }
@@ -1321,7 +1346,7 @@ export class EchoRelayOrchestrator {
     });
     if (!stopped) throw new HttpStatusError(409, "待办已变化，请重新核对。");
     this.eventBus.emit({ type: "action.updated", payload: stopped });
-    return { ...result, cancelled: stopped };
+    return { ...result, errorMessage: hold ? stopped.uncertaintyReason : result.errorMessage, cancelled: stopped };
   }
 
   private scheduleBufferTimer(actionId: string, delayMs: number): void {
@@ -1657,12 +1682,24 @@ export class EchoRelayOrchestrator {
     }
   }
 
+  // Once a pre-write hold has reserved an immutable bridge key, only a
+  // decision on the current version may dispatch under a fresh key.
+  checkApprovalVersion(action: PendingAction, expectedUpdatedAt?: string): boolean {
+    const held = hasPrewriteHold(action) &&
+      isWeComAxBinding(action.channelId, this.repo.getContactById(action.contactId)?.externalId ?? "");
+    if ((held || expectedUpdatedAt !== undefined) && expectedUpdatedAt !== action.updatedAt) {
+      throw new HttpStatusError(409, "待办已变化，请刷新后重新核对。", "ACTION_STALE");
+    }
+    return held;
+  }
+
   async approveAction(actionId: string, req: ApproveActionRequest): Promise<ApproveActionResult> {
     if (this.closing) throw new HttpStatusError(503, "服务正在关闭，请稍后核对待办。");
     const action = this.repo.getPendingActionById(actionId, false);
     if (!action) {
       throw new HttpStatusError(404, `Action '${actionId}' not found`);
     }
+    const prewriteRetry = this.checkApprovalVersion(action, req.expectedUpdatedAt);
     if (
       this.activeDispatches.has(actionId) ||
       action.status === "sending" ||
@@ -1812,7 +1849,7 @@ export class EchoRelayOrchestrator {
     try {
       const sendRes = await this.sendClaimed(adapter, action, settings, {
         actionId: action.id,
-        idempotencyKey: action.id,
+        idempotencyKey: prewriteRetry ? action.id + ":" + action.updatedAt : action.id,
         triggerExternalMsgId: action.triggerExternalMsgId,
         channel,
         contact,
@@ -1838,11 +1875,8 @@ export class EchoRelayOrchestrator {
           });
         }
 
-        const awaitingReview =
-          (sendRes.errorCode === "AX_APPROVAL_WAITING" || sendRes.errorCode === "AX_APPROVAL_BUSY") &&
-          isWeComAxBinding(channel.id, contact.externalId);
         const failed = this.repo.updatePendingAction(action.id, {
-          status: awaitingReview ? "pending" : "failed",
+          status: "failed",
           bufferSendAt: null,
           riskLevel: sendRes.errorCode === "AMBIGUOUS_TARGET" ? "L3" : action.riskLevel,
           policyHits: nextHits,
@@ -1918,7 +1952,8 @@ export class EchoRelayOrchestrator {
           status: "approved",
           bufferSendAt: null,
           ...(isWeComAxBinding(channel.id, contact.externalId) &&
-            action.uncertaintyReason === AX_BUTTON_UNAVAILABLE.message && { uncertaintyReason: "" }),
+            [...axApprovalHolds.values()].some((h) => h.message === action.uncertaintyReason) &&
+            { uncertaintyReason: "" }),
           selectedDraft: cleanHumanFinalText,
           finalSentText: formatted.text,
           externalSentId: sendRes.externalSentId,
@@ -2669,13 +2704,16 @@ export class EchoRelayOrchestrator {
         now,
       });
 
-      // P1-12: Preserve any unresolved L3 hard blocks from the original action
-      const preservedL3Hits = claimed.policyHits.filter(
-        (h) => h.severity === "L3" && !decision.policyHits.some((nh) => nh.code === h.code),
+      // A work refresh cannot erase an unresolved L3 block or make an
+      // already reserved AX key available again.
+      const preservedHits = claimed.policyHits.filter(
+        (h) => (h.severity === "L3" || h.code === AX_PREWRITE_HOLD.code) &&
+          !decision.policyHits.some((nh) => nh.code === h.code),
       );
-      const mergedPolicyHits = [...preservedL3Hits, ...decision.policyHits];
+      const mergedPolicyHits = [...preservedHits, ...decision.policyHits];
       const mergedRiskLevel =
-        decision.riskLevel === "L3" || preservedL3Hits.length > 0 ? "L3" : "L2";
+        decision.riskLevel === "L3" || preservedHits.some((hit) => hit.severity === "L3") ||
+        (hasPrewriteHold(claimed) && claimed.riskLevel === "L3") ? "L3" : "L2";
 
       if (this.activeDispatches.has(actionId)) {
         throw new HttpStatusError(

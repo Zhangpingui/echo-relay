@@ -14,6 +14,8 @@ final class Fixture: AxControls {
     var partial = false
     var recentWindow = false
     var canSend = true
+    var writeResult = true
+    var pressResult = true
     var rows = [old, message]
     var otherRows = [ParsedMessage(direction: "inbound", sender: "乙", text: "另一条", msgType: "text", timeText: "")]
     var log: [String] = []
@@ -51,13 +53,13 @@ final class Fixture: AxControls {
         log.append("write")
         draft = text
         afterWrite?()
-        return true
+        return writeResult
     }
     func press() -> Bool {
         log.append("press")
         draft = ""
         afterPress?()
-        return true
+        return pressResult
     }
     func pause() {}
     func send(dry: Bool = false) -> String {
@@ -68,6 +70,62 @@ let baseline = AxObservation(target: first, header: "甲", atBottom: true, messa
 
 @main
 struct SafetyTests {
+    static func prewriteChecks() {
+        let idle = Fixture()
+        idle.active = false
+        let held = guardedSend(idle, first, expectedTail: baseline, text: "收到", dryRun: false)
+        precondition(held.checkingDeadline(1101, now: 1000).code == "AX_PREWRITE_HOLD")
+        for (deadline, now) in [(1100.0, 1000.0), (900, 1000), (.infinity, 1000), (1200, .nan), (1200, 0)] {
+            let result = held.checkingDeadline(deadline, now: now)
+            precondition(result.state == "not_attempted" && result.code == "AX_RECHECK_FAILED")
+        }
+        for (token, text) in [("", "收到"), ("bad-token", "收到"), (baseline, "  ")] {
+            let f = Fixture()
+            f.active = false
+            let result = guardedSend(f, first, expectedTail: token, text: text, dryRun: false)
+            precondition(result.state == "not_attempted" && result.code == "AX_RECHECK_FAILED" && f.log.isEmpty)
+        }
+        for reason in ["lost", "draft", "user", "partial", "changed", "outbound", "partialReply", "partialChanged"] {
+            let f = Fixture()
+            f.preparing = { [unowned f] in
+                switch reason {
+                case "lost": f.atBottom = false
+                case "user": f.active = false
+                case "draft": f.draft = "使用者文字"
+                case "partial": f.partial = true
+                case "changed": f.rows.append(message)
+                case "partialReply": f.partial = true; f.rows.append(old)
+                case "partialChanged": f.partial = true; f.rows = f.otherRows
+                default: f.rows.append(old)
+                }
+            }
+            let result = guardedSend(f, first, expectedTail: baseline, text: "收到", dryRun: false)
+            let expected = ["changed", "outbound", "partialReply", "partialChanged"].contains(reason)
+                ? "AX_RECHECK_FAILED" : "AX_PREWRITE_HOLD"
+            precondition(result.state == "not_attempted" && result.code == expected && f.log.isEmpty, reason)
+        }
+        for replied in [false, true] {
+            let f = Fixture()
+            f.partial = true
+            if replied { f.rows.append(old) }
+            let result = guardedSend(f, first, expectedTail: baseline, text: "收到", dryRun: false)
+            precondition(result.code == (replied ? "AX_RECHECK_FAILED" : "AX_PREWRITE_HOLD") && f.log.isEmpty)
+        }
+        let failed = Fixture()
+        failed.writeResult = false
+        failed.afterWrite = { [unowned failed] in failed.draft = "人工修改" }
+        let written = guardedSend(failed, first, expectedTail: baseline, text: "收到", dryRun: false)
+        precondition(written.state == "not_attempted" && written.code == "AX_CHECK_DRAFT")
+        precondition(written.checkingDeadline(900, now: 1000).code == written.code)
+        precondition(failed.log == ["write"] && failed.draft == "人工修改")
+        let pressed = Fixture()
+        pressed.pressResult = false
+        let uncertain = guardedSend(pressed, first, expectedTail: baseline, text: "收到", dryRun: false)
+        precondition(uncertain.state == "unknown" && uncertain.code == "SEND_OUTCOME_UNKNOWN")
+        precondition(uncertain.checkingDeadline(900, now: 1000).code == uncertain.code)
+        precondition(pressed.log == ["write", "press"])
+    }
+
     static func sendArgumentChecks() {
         let base = ["send-verified", "甲", "--subtitle", "一组", "--context-id", "epoch",
                     "--expected-tail", "tail", "--deadline-ms", "1000000"]
@@ -548,6 +606,7 @@ struct SafetyTests {
     }
 
     static func main() {
+        prewriteChecks()
         sidebarUnreadChecks()
         sendArgumentChecks()
         staleResizedTableChecks()
@@ -673,10 +732,12 @@ struct SafetyTests {
                 f.rows.append(
                     ParsedMessage(direction: "unknown", sender: "", text: "居中", msgType: "text", timeText: ""))
             }
-            precondition(f.send() == "not_attempted" && f.log.isEmpty, reason)
+            let result = guardedSend(f, first, expectedTail: baseline, text: "收到", dryRun: false)
+            let expected = ["new", "reply"].contains(reason) ? "AX_RECHECK_FAILED" : "AX_PREWRITE_HOLD"
+            precondition(result.state == "not_attempted" && result.code == expected && f.log.isEmpty, reason)
         }
 
-        for reason in ["input", "changed", "moved", "new", "unknown"] {
+        for reason in ["input", "changed", "moved", "new", "button", "unknown"] {
             let f = Fixture()
             f.afterWrite = { [unowned f] in
                 switch reason {
@@ -684,10 +745,12 @@ struct SafetyTests {
                 case "changed": f.draft = "人改过"
                 case "moved": f.current = second
                 case "new": f.rows.append(message)
+                case "button": f.canSend = false
                 default: f.draft = nil
                 }
             }
-            precondition(f.send() == "not_attempted" && f.log == ["write"], reason)
+            let result = guardedSend(f, first, expectedTail: baseline, text: "收到", dryRun: false)
+            precondition(result.state == "not_attempted" && result.code == "AX_CHECK_DRAFT" && f.log == ["write"], reason)
             if reason == "changed" { precondition(f.draft == "人改过") }
         }
         for phase in [1, 2] {

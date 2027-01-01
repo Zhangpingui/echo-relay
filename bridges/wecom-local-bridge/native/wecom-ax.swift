@@ -1438,6 +1438,7 @@ struct WeComAx {
                 }
                 let result = guardedSend(controls, target, expectedTail: expected, text: text,
                                          dryRun: hasFlag("--dry-run"), currentOnly: hasFlag("--current-only"))
+                    .checkingDeadline(until, now: Date().timeIntervalSince1970 * 1000)
                 if result.state == "local_visible" {
                     writeJSON(["ok":true, "delivery_state":result.state, "external_sent_id":"ax_local_" + UUID().uuidString])
                 }

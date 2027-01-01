@@ -756,32 +756,58 @@ func guardedRead(_ ui: AxControls, _ target: AxTarget, currentOnly: Bool, restor
     return nil
 }
 
-struct AxSendResult {
+struct AxSendResult: Equatable {
     let state: String
     let code: String
+
+    static let denied = Self(state: "not_attempted", code: "AX_RECHECK_FAILED")
+    static let hold = Self(state: "not_attempted", code: "AX_PREWRITE_HOLD")
+    static let checkDraft = Self(state: "not_attempted", code: "AX_CHECK_DRAFT")
+
+    // A partial read cannot issue a token. Still reject a known reply or
+    // any visible change to the previously confirmed suffix.
+    fileprivate static func unmatched(_ view: AxObservation, previous: AxObservation? = nil) -> Self {
+        guard view.partial, let last = view.messages.last, last.direction == "inbound", last.msgType == "text"
+        else { return .denied }
+        if let previous, zip(view.keys.reversed(), previous.keys.reversed()).contains(where: { $0.0 != $0.1 }) {
+            return .denied
+        }
+        return .hold
+    }
+
+    // mayAct also rejects an expired lease. Keep its 100 ms safety margin
+    // when deciding whether a pre-write refusal may be held for review.
+    func checkingDeadline(_ deadline: Double, now: Double) -> Self {
+        guard self == .hold else { return self }
+        return deadline.isFinite && now.isFinite && now > 0 && now + 100 < deadline ? self : .denied
+    }
 }
 
 func guardedSend(_ ui: AxControls, _ target: AxTarget, expectedTail: String, text: String, dryRun: Bool,
                  currentOnly: Bool = false)
     -> AxSendResult
 {
-    let denied = AxSendResult(state: "not_attempted", code: "AX_RECHECK_FAILED")
     let unknown = AxSendResult(state: "unknown", code: "SEND_OUTCOME_UNKNOWN")
-    guard !expectedTail.isEmpty, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-        return denied
+    guard expectedTail.utf8.count == 64,
+          expectedTail.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+          !target.context.isEmpty, !target.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        return .denied
     }
     if dryRun { return AxSendResult(state: "dry_run", code: "AX_READ_ONLY") }
-    guard ui.mayAct(),
-        let observed = guardedRead(ui, target, currentOnly: currentOnly, restore: false),
-        let previous = observed.matching(token: expectedTail), ui.hasButton(), ui.mayAct(),
-        let ready = observe(ui, target)?.pinned(to: previous.scope), ready.token == expectedTail,
-        ui.composer() == "", ui.mayAct(), ui.write(text)
-    else { return denied }
-    // Never clear or restore a draft: the user may have taken over.
-    guard ui.mayAct(), ui.hasButton(), let current = observe(ui, target)?.pinned(to: previous.scope), current.token == expectedTail,
-        ui.composer() == text,
-        ui.mayAct()
-    else { return AxSendResult(state: "not_attempted", code: "AX_CHECK_DRAFT") }
+    guard ui.mayAct(), let observed = guardedRead(ui, target, currentOnly: currentOnly, restore: false)
+    else { return .hold }
+    guard let previous = observed.matching(token: expectedTail) else { return .unmatched(observed) }
+    guard ui.hasButton(), ui.mayAct(), let sample = observe(ui, target) else { return .hold }
+    guard let ready = sample.pinned(to: previous.scope), ready.token == expectedTail
+    else { return .unmatched(sample, previous: previous) }
+    guard ui.composer() == "", ui.mayAct() else { return .hold }
+    // Even a failed write may have changed the draft. Do not clear it,
+    // attempt another write or report a pre-write hold past this point.
+    guard ui.write(text), ui.mayAct(), ui.hasButton(),
+          let current = observe(ui, target)?.pinned(to: previous.scope), current.token == expectedTail,
+          ui.composer() == text, ui.mayAct()
+    else { return .checkDraft }
     guard ui.press() else { return unknown }
     for _ in 0..<12 {
         ui.pause()

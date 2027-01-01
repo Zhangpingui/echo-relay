@@ -39,6 +39,7 @@ import {
   hasRealModelBinding,
   isActiveAction,
   isQueueOpenAction,
+  isWeComPrewriteHold,
   needsSendVerification,
   sortActionsByPriority,
 } from "@/lib/labels";
@@ -83,7 +84,8 @@ export function mergeAction(
     Date.parse(next.updatedAt) < Date.parse(prev.updatedAt) ||
     (!isQueueOpenAction(prev.status) && isQueueOpenAction(next.status)) ||
     (prev.status !== "buffering" && next.status === "buffering") ||
-    (prev.updatedAt === next.updatedAt && prev.status === "sending" && next.status === "pending");
+    (prev.updatedAt === next.updatedAt && next.status === "pending" &&
+      (prev.status === "sending" || (isWeComPrewriteHold(prev) && !isWeComPrewriteHold(next))));
   const latest = stale ? prev : next;
   const older = stale ? next : prev;
   return {

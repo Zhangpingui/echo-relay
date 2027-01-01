@@ -1161,6 +1161,36 @@ pub struct AxSendResult {
     pub code: &'static str,
 }
 
+impl AxSendResult {
+    const DENIED: Self = Self { state: "not_attempted", code: "AX_RECHECK_FAILED" };
+    const HOLD: Self = Self { state: "not_attempted", code: "AX_PREWRITE_HOLD" };
+    const CHECK_DRAFT: Self = Self { state: "not_attempted", code: "AX_CHECK_DRAFT" };
+
+    // A partial read cannot issue a token. Still reject a known reply or
+    // any visible change to the previously confirmed suffix.
+    fn unmatched(view: &AxObservation, previous: Option<&AxObservation>) -> Self {
+        if !view.partial || !view.messages.last().is_some_and(|m| m.direction == "inbound" && m.msg_type == "text") {
+            return Self::DENIED;
+        }
+        if let Some(prior) = previous {
+            if view.keys().iter().rev().zip(prior.keys().iter().rev()).any(|(a, b)| a != b) {
+                return Self::DENIED;
+            }
+        }
+        Self::HOLD
+    }
+
+    // may_act also rejects an expired lease. Keep its 100 ms safety margin
+    // when deciding whether a pre-write refusal may be held for review.
+    pub fn checking_deadline(self, deadline: f64, now: f64) -> Self {
+        if self != Self::HOLD || (deadline.is_finite() && now.is_finite() && now > 0.0 && now + 100.0 < deadline) {
+            self
+        } else {
+            Self::DENIED
+        }
+    }
+}
+
 pub fn guarded_send(
     ui: &mut dyn AxControls,
     target: &AxTarget,
@@ -1169,16 +1199,15 @@ pub fn guarded_send(
     dry_run: bool,
     current_only: bool,
 ) -> AxSendResult {
-    let denied = AxSendResult {
-        state: "not_attempted",
-        code: "AX_RECHECK_FAILED",
-    };
     let unknown = AxSendResult {
         state: "unknown",
         code: "SEND_OUTCOME_UNKNOWN",
     };
-    if expected_tail.is_empty() || text.trim().is_empty() {
-        return denied;
+    if expected_tail.len() != 64
+        || !expected_tail.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || target.context.is_empty() || target.name.trim().is_empty() || text.trim().is_empty()
+    {
+        return AxSendResult::DENIED;
     }
     if dry_run {
         return AxSendResult {
@@ -1187,45 +1216,39 @@ pub fn guarded_send(
         };
     }
     if !ui.may_act() {
-        return denied;
+        return AxSendResult::HOLD;
     }
-    let Some(previous) = guarded_read(ui, target, current_only, false).and_then(|o| o.matching(expected_tail)) else {
-        return denied;
+    let Some(observed) = guarded_read(ui, target, current_only, false) else {
+        return AxSendResult::HOLD;
+    };
+    let Some(previous) = observed.matching(expected_tail) else {
+        return AxSendResult::unmatched(&observed, None);
     };
     if !ui.has_button() || !ui.may_act() {
-        return denied;
+        return AxSendResult::HOLD;
     }
-    let Some(ready) = observe(ui, target).and_then(|o| o.pinned(previous.scope)) else {
-        return denied;
+    let Some(sample) = observe(ui, target) else {
+        return AxSendResult::HOLD;
     };
-    if ready.tail_token() != expected_tail
-        || ui.composer().as_deref() != Some("")
-        || !ui.may_act()
-        || !ui.write(text)
-    {
-        return denied;
+    if !sample.pinned(previous.scope).is_some_and(|ready| ready.tail_token() == expected_tail) {
+        return AxSendResult::unmatched(&sample, Some(&previous));
     }
-    // Never clear or restore a draft: the user may have taken over.
-    if !ui.may_act() || !ui.has_button() {
-        return AxSendResult {
-            state: "not_attempted",
-            code: "AX_CHECK_DRAFT",
-        };
+    if ui.composer().as_deref() != Some("") || !ui.may_act() {
+        return AxSendResult::HOLD;
+    }
+    // Even a failed write may have changed the draft. Do not clear it,
+    // attempt another write or report a pre-write hold past this point.
+    if !ui.write(text) || !ui.may_act() || !ui.has_button() {
+        return AxSendResult::CHECK_DRAFT;
     }
     let Some(current) = observe(ui, target).and_then(|o| o.pinned(previous.scope)) else {
-        return AxSendResult {
-            state: "not_attempted",
-            code: "AX_CHECK_DRAFT",
-        };
+        return AxSendResult::CHECK_DRAFT;
     };
     if current.tail_token() != expected_tail
         || ui.composer().as_deref() != Some(text)
         || !ui.may_act()
     {
-        return AxSendResult {
-            state: "not_attempted",
-            code: "AX_CHECK_DRAFT",
-        };
+        return AxSendResult::CHECK_DRAFT;
     }
     if !ui.press() {
         return unknown;
@@ -1786,6 +1809,8 @@ mod tests {
         recent_window: bool,
         partial: bool,
         can_send: bool,
+        write_result: bool,
+        press_result: bool,
         rows: Vec<ParsedMessage>,
         other_rows: Vec<ParsedMessage>,
         log: Vec<String>,
@@ -1809,6 +1834,8 @@ mod tests {
                 recent_window: false,
                 partial: false,
                 can_send: true,
+                write_result: true,
+                press_result: true,
                 rows: vec![msg_old(), msg_inbound()],
                 other_rows: vec![ParsedMessage {
                     sender: "乙".into(), text: "另一条".into(), ..msg_inbound()
@@ -1900,7 +1927,7 @@ mod tests {
                 cb(self);
                 self.after_write = Some(cb);
             }
-            true
+            self.write_result
         }
 
         fn press(&mut self) -> bool {
@@ -1910,7 +1937,7 @@ mod tests {
                 cb(self);
                 self.after_press = Some(cb);
             }
-            true
+            self.press_result
         }
 
         fn pause(&mut self) {}
@@ -2244,6 +2271,71 @@ mod tests {
     }
 
     #[test]
+    fn hold_ends_before_the_first_write_attempt() {
+        let mut idle = Fixture::new();
+        idle.active = false;
+        let held = idle.send(false);
+        assert_eq!(held.checking_deadline(1101.0, 1000.0).code, "AX_PREWRITE_HOLD");
+        for (deadline, now) in [
+            (1100.0, 1000.0), (900.0, 1000.0), (f64::INFINITY, 1000.0), (1200.0, f64::NAN), (1200.0, 0.0),
+        ] {
+            let result = held.checking_deadline(deadline, now);
+            assert_eq!((result.state, result.code), ("not_attempted", "AX_RECHECK_FAILED"));
+        }
+        let token = baseline_token();
+        for (expected, text) in [("", "收到"), ("bad-token", "收到"), (&token[..], "  ")] {
+            let mut f = Fixture::new();
+            f.active = false;
+            let result = guarded_send(&mut f, &target_first(), expected, text, false, false);
+            assert_eq!((result.state, result.code), ("not_attempted", "AX_RECHECK_FAILED"));
+            assert!(f.log.is_empty());
+        }
+        for reason in ["lost", "draft", "user", "partial", "changed", "outbound", "partial_reply", "partial_changed"] {
+            let mut f = Fixture::new();
+            f.preparing = Some(Box::new(move |fx| match reason {
+                "lost" => fx.at_bottom = false,
+                "draft" => fx.draft = Some("使用者文字".into()),
+                "user" => fx.active = false,
+                "partial" => fx.partial = true,
+                "changed" => fx.rows.push(msg_inbound()),
+                "partial_reply" => { fx.partial = true; fx.rows.push(msg_old()); }
+                "partial_changed" => { fx.partial = true; fx.rows = fx.other_rows.clone(); }
+                _ => fx.rows.push(msg_old()),
+            }));
+            let result = f.send(false);
+            let code = if matches!(reason, "changed" | "outbound" | "partial_reply" | "partial_changed") {
+                "AX_RECHECK_FAILED"
+            } else {
+                "AX_PREWRITE_HOLD"
+            };
+            assert_eq!((result.state, result.code), ("not_attempted", code), "{reason}");
+            assert!(f.log.is_empty());
+        }
+        for replied in [false, true] {
+            let mut f = Fixture::new();
+            f.partial = true;
+            if replied { f.rows.push(msg_old()); }
+            let result = f.send(false);
+            assert_eq!(result.code, if replied { "AX_RECHECK_FAILED" } else { "AX_PREWRITE_HOLD" });
+            assert!(f.log.is_empty());
+        }
+        let mut failed = Fixture::new();
+        failed.write_result = false;
+        failed.after_write = Some(Box::new(|fx| fx.draft = Some("人工修改".into())));
+        let written = failed.send(false);
+        assert_eq!((written.state, written.code), ("not_attempted", "AX_CHECK_DRAFT"));
+        assert_eq!(written.checking_deadline(900.0, 1000.0), written);
+        assert_eq!(failed.log, vec!["write"]);
+        assert_eq!(failed.draft.as_deref(), Some("人工修改"));
+        let mut pressed = Fixture::new();
+        pressed.press_result = false;
+        let result = pressed.send(false);
+        assert_eq!((result.state, result.code), ("unknown", "SEND_OUTCOME_UNKNOWN"));
+        assert_eq!(result.checking_deadline(900.0, 1000.0), result);
+        assert_eq!(pressed.log, vec!["write", "press"]);
+    }
+
+    #[test]
     fn test_guarded_send_invariants() {
         // Pre-write blockers must never touch composer or button
         for reason in [
@@ -2284,11 +2376,13 @@ mod tests {
             }
             let res = f.send(false);
             assert_eq!(res.state, "not_attempted", "reason={reason}");
+            let code = if matches!(reason, "new" | "reply") { "AX_RECHECK_FAILED" } else { "AX_PREWRITE_HOLD" };
+            assert_eq!(res.code, code, "reason={reason}");
             assert!(f.log.is_empty(), "reason={reason}");
         }
 
         // Post-write drift returns AX_CHECK_DRAFT and never clears user draft
-        for reason in ["input", "changed", "moved", "new", "unknown"] {
+        for reason in ["input", "changed", "moved", "new", "button", "unknown"] {
             let mut f = Fixture::new();
             let r = reason.to_string();
             f.after_write = Some(Box::new(move |fx| match r.as_str() {
@@ -2296,6 +2390,7 @@ mod tests {
                 "changed" => fx.draft = Some("人改过".into()),
                 "moved" => fx.current = Some(target_second()),
                 "new" => fx.rows.push(msg_inbound()),
+                "button" => fx.can_send = false,
                 _ => fx.draft = None,
             }));
             let res = f.send(false);

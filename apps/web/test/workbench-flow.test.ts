@@ -3,6 +3,7 @@ import { it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
+  AX_PREWRITE_HOLD,
   MASKED_API_KEY_PLACEHOLDER,
   type AxContinuity,
   type AxHealth,
@@ -82,6 +83,13 @@ const pending: PendingAction = {
 };
 const realPending: PendingAction = {
   ...pending, channelId: bridge.id, channel: bridge, contactId: realPerson.id, contact: realPerson,
+};
+const prewrite: PendingAction = {
+  ...realPending,
+  updatedAt: "2025-01-01T00:00:01.000Z",
+  uncertaintyReason: AX_PREWRITE_HOLD.message,
+  policyHits: [{ code: AX_PREWRITE_HOLD.code, severity: "L2", reason: AX_PREWRITE_HOLD.message }],
+  citations: [{ sourceType: "work_progress", sourceId: "work_1", title: "记录", excerpt: "已核验" }],
 };
 const renderWorkbench = (
   action?: PendingAction,
@@ -247,6 +255,64 @@ it("the collapsed WeCom headline explains a preserved draft even at high confide
   assert.equal(button(renderWorkbench({ ...pending, uncertaintyReason: reason }), "未检测到企微发送按钮"), "");
 });
 
+it("an interrupted pre-write is clear alongside evidence, other risks and local send restrictions", () => {
+  const notice = /未发送.*草稿已保留.*核对.*企微原会话.*重新确认/;
+  const html = renderWorkbench(prewrite);
+  assert.match(html, notice);
+  assert.match(html, /已查证 1 项/);
+  assert.match(html, /只读模式/);
+  assert.match(button(html, "重新确认发送"), / disabled=""/);
+  assert.doesNotMatch(button(html, "复制草稿"), / disabled=""/);
+  assert.doesNotMatch(html, /AX_PREWRITE_HOLD|即将自动发|<textarea[^>]*readonly/i);
+  const l3 = renderWorkbench({ ...prewrite, riskLevel: "L3", policyHits: [
+    ...prewrite.policyHits,
+    { code: "MONEY_OR_PAYMENT_RISK", severity: "L3", reason: "风险" },
+    { code: "WECOM_RECOVERED", severity: "L2", reason: "补读" },
+  ] });
+  assert.match(l3, notice);
+  assert.match(l3, /资金与付款红线/);
+  assert.match(l3, /中断期间补读/);
+  assert.match(l3, /我已核对收件人、风险提示和当前回复内容/);
+  assert.match(button(l3, "核验发送"), / disabled=""/);
+  assert.match(button(l3, "复制草稿"), / disabled=""/);
+  for (const status of ["approved", "sending", "rejected", "expired", "failed"] as const) {
+    const later = renderWorkbench({ ...prewrite, status });
+    assert.doesNotMatch(later, /草稿已保留|重新确认|<textarea/);
+  }
+  const unknown = renderWorkbench({ ...prewrite, status: "failed", policyHits: [
+    ...prewrite.policyHits,
+    { code: "SEND_OUTCOME_UNKNOWN", severity: "L3", reason: "回执未确认" },
+  ] });
+  assert.match(unknown, /发送结果待核对/);
+  assert.match(unknown, /不会自动重试/);
+  assert.doesNotMatch(unknown, /未发送|草稿已保留|重新确认|<textarea/);
+  assert.doesNotMatch(renderWorkbench({ ...prewrite, channelId: sim.id, channel: sim, contact: person }), notice);
+});
+
+it("stale pending snapshots cannot erase a fresh pre-write review or reuse L3 consent", () => {
+  const old = { ...realPending, riskLevel: "L3" as const, updatedAt: prewrite.updatedAt };
+  const held = { ...prewrite, riskLevel: "L3" as const };
+  const key = approvalKey(held, realPerson, "保留的文本");
+  assert.notEqual(approvalKey(old, realPerson, "保留的文本"), key);
+  assert.notEqual(approvalKey(prewrite, realPerson, "保留的文本"), key);
+  assert.notEqual(approvalKey(held, realPerson, "重新编辑"), key);
+  for (const stale of [realPending, old]) {
+    assert.deepEqual(mergeAction(held, stale).policyHits, held.policyHits);
+  }
+  const sent = { ...held, status: "approved" as const };
+  assert.equal(mergeAction(sent, held).status, "approved");
+});
+
+it("a held WeCom reply requires the workbench even with an older tray summary", async (t) => {
+  const item = { status: "pending", platform: "wecom", riskLevel: "L2", redacted: false,
+    policyHitLabels: ["前一条风险", AX_PREWRITE_HOLD.message] } as TraySummaryItem;
+  assert.equal(overlayCanApprove(item, Date.parse(now)), false);
+  assert.equal(overlayCanApprove({ ...item, policyHitLabels: ["普通原因"] }, Date.parse(now)), true);
+  const request = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected call"); });
+  assert.match(await overlaySendHold(prewrite) ?? "", /工作台.*核对/);
+  assert.equal(request.mock.callCount(), 0);
+});
+
 it("the inbox flags recovered WeCom content before opening details and preserves stronger risk warnings", () => {
   const recovered = {
     ...realPending,
@@ -325,6 +391,13 @@ it("local WeCom approvals require live recovery evidence, independent of old dra
   // never a pause, loss of the owner, or a prior revision of this action.
   const approvalCheck = { actionId: realPending.id, updatedAt: realPending.updatedAt, ready: true };
   const checked = { ...live, approvalCheck };
+  const currentReview = { ...live, approvalCheck: { ...approvalCheck, updatedAt: prewrite.updatedAt } };
+  const reviewed = render(currentReview, active, prewrite);
+  assert.ok(button(reviewed, "重新确认发送"));
+  assert.doesNotMatch(button(reviewed, "重新确认发送"), / disabled=""/);
+  assert.doesNotMatch(reviewed, /type="checkbox"/);
+  assert.match(button(render(checked, active, prewrite), "重新确认发送"), / disabled=""/);
+  assert.match(button(render(currentReview, active, { ...prewrite, riskLevel: "L3" }), "核验发送"), / disabled=""/);
   const clipped = render({ ...withState({ phase: "blocked", reason: "not_at_bottom" }), approvalCheck });
   assert.match(clipped, /企微当前会话.*滚动到底部.*最后一条消息.*完整/);
   assert.match(button(clipped, ">发送<"), / disabled=""/);

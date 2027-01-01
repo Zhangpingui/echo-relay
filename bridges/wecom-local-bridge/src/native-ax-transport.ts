@@ -4,11 +4,12 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { observeWindow, rejected, verifiedMessages, visibleRows, type Observation } from "./ax-observe.js";
-import { AxState, blocked, digest, nameKey, unknown, type AxBinding, type ReadJob, type SidebarRow } from "./ax-state.js";
+import { AxState, blocked, digest, nameKey, prewriteHold, unknown, type AxBinding, type ReadJob, type SidebarRow } from "./ax-state.js";
 import { anchorState, type AnchorState } from "./ax-recovery.js";
 import { resolveDefaultWeComNativeBinPath } from "./native-driver.js";
 import {
   AX_BUTTON_UNAVAILABLE,
+  AX_PREWRITE_HOLD,
   isLikelyWeComGroupName,
   isWeComSystemOrOaChat,
   type AxHealth,
@@ -766,12 +767,10 @@ export class NativeAxWeComTransport implements WeComTransport {
         // confirmed again only after the user has reopened this exact chat.
         return blocked("AX_APPROVAL_WAITING");
       }
-      if (
-        this.state.recovery.paused ||
-        this.state.recovery.offBottom ||
-        this.state.recovery.stale() ||
-        (mode === "auto_whitelist" && this.state.recovery.manualOnly(intent.binding, intent.trigger))
-      ) {
+      if (this.state.recovery.paused || this.state.recovery.offBottom || this.state.recovery.stale()) {
+        return this.state.holdBeforeReservation(intent);
+      }
+      if (mode === "auto_whitelist" && this.state.recovery.manualOnly(intent.binding, intent.trigger)) {
         return blocked();
       }
       const binding = this.state.eligible(intent);
@@ -792,7 +791,12 @@ export class NativeAxWeComTransport implements WeComTransport {
         Math.max(1, Math.min(6000, guard.deadlineMs - Date.now())),
         this.checkMacButton ? "check-button" : "lookup",
       );
-      if (!visible || !current()) return blocked();
+      if (!current()) return blocked("AX_EXPIRED");
+      if (!visible) {
+        // A scoped lookup can also retire an ambiguous identity. Only a
+        // transiently unavailable sidebar is eligible for a fresh review.
+        return this.state.eligible(intent) ? this.state.holdBeforeReservation(intent) : blocked();
+      }
       const matches = visible.rows.filter((row) => nameKey(row.name) === nameKey(binding.name));
       if (
         visible.context !== binding.context ||
@@ -840,7 +844,8 @@ export class NativeAxWeComTransport implements WeComTransport {
             res.delivery_state === "local_visible" &&
             typeof res.external_sent_id === "string" &&
             res.external_sent_id.trim() &&
-            !res.error_code &&
+            res.error_code == null &&
+            res.error_message == null &&
             current()
           ) {
             result = {
@@ -850,8 +855,13 @@ export class NativeAxWeComTransport implements WeComTransport {
               errorCode: null,
               errorMessage: null,
             };
-          } else if (res.ok === false && res.delivery_state === "not_attempted") {
-            result = blocked(res.error_code === "AX_CHECK_DRAFT" ? "AX_CHECK_DRAFT" : "AX_RECHECK_FAILED");
+          } else if (
+            res.ok === false && res.delivery_state === "not_attempted" &&
+            res.external_sent_id == null && res.error_code !== "SEND_OUTCOME_UNKNOWN" && current()
+          ) {
+            result = res.error_code === AX_PREWRITE_HOLD.code
+              ? prewriteHold()
+              : blocked(res.error_code === "AX_CHECK_DRAFT" ? "AX_CHECK_DRAFT" : "AX_RECHECK_FAILED");
           }
         }
         this.state.finish(intent, result);

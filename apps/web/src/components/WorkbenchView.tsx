@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   AX_BUTTON_UNAVAILABLE,
+  AX_PREWRITE_HOLD,
   formatReplyWithDisclosure,
   type Channel,
   type Contact,
@@ -55,6 +56,7 @@ import {
   RELATION_LABELS,
   formatTime,
   isActiveAction,
+  isWeComPrewriteHold,
   weComSendHold,
   type WeComDeliveryReport,
 } from "@/lib/labels";
@@ -104,7 +106,7 @@ interface ActionEditorState {
 export function approvalKey(action: PendingAction, contact: Contact | undefined, text: string): string {
   return JSON.stringify([
     action.id, action.updatedAt, action.contactId, contact?.externalId,
-    contact?.displayName, contact?.disambiguationHint, text.trim(),
+    contact?.displayName, contact?.disambiguationHint, action.riskLevel, isWeComPrewriteHold(action), text.trim(),
   ]);
 }
 
@@ -164,6 +166,7 @@ export function WorkbenchView({
     Record<string, PolishPreset | undefined>
   >({});
   const [submittingSendId, setSubmittingSendId] = useState<string | null>(null);
+  const approvalInFlight = useRef(new Set<string>());
   const [submittingRejectId, setSubmittingRejectId] = useState<string | null>(
     null,
   );
@@ -471,7 +474,7 @@ export function WorkbenchView({
   };
 
   const handleApprove = async (action: PendingAction) => {
-    if (!canSend || action.id !== selectedAction?.id) return;
+    if (!canSend || action.id !== selectedAction?.id || approvalInFlight.current.has(action.id)) return;
     const editor = getEditorState(action);
     const finalText = editor.text.trim();
     if (!finalText) {
@@ -488,6 +491,7 @@ export function WorkbenchView({
       editor.lastPolishTag ??
       (finalText !== originalDraft ? "manual_edit" : "");
 
+    approvalInFlight.current.add(action.id);
     setConfirmedApproval(null);
     setSubmittingSendId(action.id);
     try {
@@ -505,6 +509,7 @@ export function WorkbenchView({
       }
       const res = await approveAction(action.id, {
         finalText,
+        expectedUpdatedAt: action.channelId === "wecom-local" ? action.updatedAt : undefined,
         polishTag: polishTag || undefined,
         userInstruction: editor.lastInstruction || undefined,
         l3Confirmed:
@@ -513,6 +518,9 @@ export function WorkbenchView({
       onActionUpdated(res.action);
 
       if (!res.ok || res.action.status !== "approved") {
+        // The draft notice follows the current revision. A separate "unsent"
+        // toast could otherwise linger over the result of the next approval.
+        if (res.errorCode === AX_PREWRITE_HOLD.code && isWeComPrewriteHold(res.action)) return;
         onNotify(res.errorMessage || res.errorCode || actionOutcomeLabel(res.action), "error");
         return;
       }
@@ -578,6 +586,7 @@ export function WorkbenchView({
         onNotify(err instanceof Error ? err.message : "审批未通过，请核对后再操作。", "error");
       }
     } finally {
+      approvalInFlight.current.delete(action.id);
       setSubmittingSendId((curr) => (curr === action.id ? null : curr));
     }
   };
@@ -900,6 +909,13 @@ export function WorkbenchView({
   const isL3OrFailed =
     selectedAction.riskLevel === "L3" || selectedAction.status === "failed";
 
+  // Keep this attempt's delivery notice by the draft, independent of evidence
+  // and L3 warnings. An old hold must not describe a subsequent send attempt.
+  const prewriteHold = isWeComPrewriteHold(selectedAction);
+  const inspectorHits = selectedAction.policyHits.filter((hit) => hit.code !== AX_PREWRITE_HOLD.code);
+  const inspectorReason = selectedAction.uncertaintyReason === AX_PREWRITE_HOLD.message
+    ? "" : selectedAction.uncertaintyReason.trim();
+
   // Build one plain-language DeepSeek-style reasoning summary line
   const evidenceCount =
     selectedAction.toolTrace.length > 0
@@ -911,7 +927,7 @@ export function WorkbenchView({
       return needsSendVerification(selectedAction) ? "发送结果待核对，请查看原会话" : "发送失败，点击查看原因";
     }
     if (selectedAction.riskLevel === "L3") {
-      const firstHit = selectedAction.policyHits.find((hit) => hit.severity === "L3");
+      const firstHit = inspectorHits.find((hit) => hit.severity === "L3");
       const label = firstHit ? POLICY_HIT_LABELS[firstHit.code] ?? firstHit.reason : "触发高危安全规则";
       return `已拦截自动外发 · ${label}`;
     }
@@ -922,15 +938,16 @@ export function WorkbenchView({
     if (evidenceCount > 0) {
       return `已查证 ${evidenceCount} 项记录与规则 · 置信度 ${Math.round(selectedAction.confidence * 100)}%`;
     }
-    if (selectedAction.uncertaintyReason.trim()) {
+    if (inspectorReason) {
       return `AI 建议人工确认 · 置信度 ${Math.round(selectedAction.confidence * 100)}%`;
     }
     return `起草完成 · 置信度 ${Math.round(selectedAction.confidence * 100)}%`;
   })();
 
   const hasInspectorDetails =
-    selectedAction.uncertaintyReason.trim() !== "" ||
-    selectedAction.policyHits.length > 0 ||
+    inspectorReason !== "" ||
+    inspectorHits.length > 0 ||
+    selectedAction.riskLevel === "L3" ||
     selectedAction.citations.length > 0 ||
     selectedAction.toolTrace.length > 0;
 
@@ -1268,15 +1285,15 @@ export function WorkbenchView({
                       : "border-neutral-200 text-neutral-600"
                   }`}
                 >
-                  {selectedAction.uncertaintyReason.trim() !== "" && (
+                  {inspectorReason && (
                     <p className="text-neutral-700">
-                      {selectedAction.uncertaintyReason}
+                      {inspectorReason}
                     </p>
                   )}
 
-                  {selectedAction.policyHits.length > 0 && (
+                  {inspectorHits.length > 0 && (
                     <div className="space-y-1">
-                      {selectedAction.policyHits.map((hit, idx) => (
+                      {inspectorHits.map((hit, idx) => (
                         <div
                           key={`${hit.code}-${idx}`}
                           className="flex flex-wrap items-baseline gap-x-2 text-[12.5px]"
@@ -1375,7 +1392,7 @@ export function WorkbenchView({
               )}
               {selectedAction.status === "failed" && !needsSendVerification(selectedAction) && (
                 <p role="alert" className="mt-2 break-words text-[13px] text-rose-700">
-                  {selectedAction.uncertaintyReason || "未收到成功回执，请检查通道并核对原会话。"}
+                  {inspectorReason || "未收到成功回执，请检查通道并核对原会话。"}
                 </p>
               )}
               {selectedAction.status === "failed" && selectedEditor.text && (
@@ -1400,6 +1417,11 @@ export function WorkbenchView({
       {selectedIsEditable && (
         <div className="shrink-0 bg-white px-6 pb-5 pt-2">
           <div className="mx-auto max-w-[740px] space-y-2.5">
+            {prewriteHold && !checkingStatus && !selectedSubmittingSend && (
+              <p role="status" className="rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] leading-5 text-amber-900">
+                未发送，草稿已保留。上次未能在写入前核验窗口、输入框或发送控件。请核对企微原会话和最新来信后重新确认。
+              </p>
+            )}
             {checkingStatus ? (
               <div role="alert" className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900">
                 <span>尚未确认发送结果，请先核对原会话。查询状态不会重复发送。</span>
@@ -1517,7 +1539,7 @@ export function WorkbenchView({
                 onKeyDown={(e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !e.nativeEvent.isComposing && !e.repeat && canSend) {
                     e.preventDefault();
-                    void handleApprove(selectedAction);
+                    if (!prewriteHold) void handleApprove(selectedAction);
                   }
                 }}
                 placeholder="请填写并核对回复内容"
@@ -1615,7 +1637,10 @@ export function WorkbenchView({
                   <button
                     type="button"
                     disabled={!canSend}
-                    onClick={() => void handleApprove(selectedAction)}
+                    onClick={(event) => {
+                      if (event.detail > 1 && selectedAction.channelId === "wecom-local") return;
+                      void handleApprove(selectedAction);
+                    }}
                     className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1.5 text-[13px] font-medium text-white transition-colors disabled:cursor-not-allowed disabled:opacity-35 ${
                       selectedAction.riskLevel === "L3"
                         ? "bg-rose-600 hover:bg-rose-700"
@@ -1630,7 +1655,8 @@ export function WorkbenchView({
                       <ArrowUp className="h-3.5 w-3.5" strokeWidth={2.2} />
                     )}
                     <span>
-                      {isSimulation ? "模拟发送" : selectedAction.riskLevel === "L3" ? "核验发送" : "发送"}
+                      {isSimulation ? "模拟发送" : selectedAction.riskLevel === "L3" ? "核验发送"
+                        : prewriteHold ? "重新确认发送" : "发送"}
                     </span>
                   </button>
                 </div>

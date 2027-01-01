@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import type { AxHealth, BridgeMessageReceivedFrame } from "@echo-relay/shared";
+import { AX_PREWRITE_HOLD, type AxHealth, type BridgeMessageReceivedFrame } from "@echo-relay/shared";
 import type { WeComSendResult } from "./index.js";
 import { AxRecovery, type AnchorState } from "./ax-recovery.js";
 
@@ -64,6 +64,11 @@ export const blocked = (errorCode = "AX_RECHECK_FAILED"): WeComSendResult => ({
     errorCode === "AX_CHECK_DRAFT"
       ? "已停止操作，请在企微查看输入框中的草稿。"
       : "来信、身份或用户操作状态无法复核，未执行发送。",
+});
+
+export const prewriteHold = (): WeComSendResult => ({
+  ...blocked(AX_PREWRITE_HOLD.code),
+  errorMessage: AX_PREWRITE_HOLD.message,
 });
 
 /**
@@ -679,11 +684,42 @@ export class AxState {
     });
   }
 
-  finish(intent: Intent, receipt: WeComSendResult) {
-    // A missing receipt (crash) is an irrevocable unknown. Only an explicit
-    // pre-trigger refusal allows a fresh manual decision for the same message.
+  // The original command must remain a refusal even after the window returns.
+  // Also prevent another countdown from reclaiming this exact incoming message.
+  holdBeforeReservation(intent: Intent): WeComSendResult {
+    return this.transaction(() => {
+      const existing = this.replay(intent);
+      if (existing) return existing;
+      const receipt = prewriteHold();
+      this.db.prepare(
+        "INSERT INTO ax2_attempts(key,digest,binding,trigger,receipt,reserved) VALUES (?,?,?,?,?,0)",
+      ).run(intent.key, intent.digest, intent.binding, intent.trigger, JSON.stringify(receipt));
+      this.requireManualReview(intent);
+      return receipt;
+    });
+  }
+
+  private requireManualReview(intent: Intent) {
+    // During recovery a passive review may already have replaced the trigger.
+    // Never overwrite another message's review or grant a new send proof.
     this.db
-      .prepare("UPDATE ax2_attempts SET receipt=?,reserved=? WHERE key=? AND receipt IS NULL")
-      .run(JSON.stringify(receipt), Number(receipt.deliveryState !== "not_attempted"), intent.key);
+      .prepare(
+        `INSERT OR REPLACE INTO ax2_manual_triggers(binding,trigger)
+         SELECT id,trigger FROM ax2_bindings WHERE id=? AND trigger=? AND trigger<>''`,
+      )
+      .run(intent.binding, intent.trigger);
+  }
+
+  finish(intent: Intent, receipt: WeComSendResult) {
+    // A missing receipt (crash) is an irrevocable unknown. Once the composer
+    // may contain the draft, keep the trigger locked even if press never ran.
+    this.transaction(() => {
+      const locked = receipt.deliveryState !== "not_attempted" || receipt.errorCode === "AX_CHECK_DRAFT";
+      const row = this.db
+        .prepare("UPDATE ax2_attempts SET receipt=?,reserved=? WHERE key=? AND receipt IS NULL")
+        .run(JSON.stringify(receipt), Number(locked), intent.key);
+      if (!row.changes) throw new Error("AX_RESERVATION_MISSING");
+      if (!locked && receipt.errorCode === AX_PREWRITE_HOLD.code) this.requireManualReview(intent);
+    });
   }
 }

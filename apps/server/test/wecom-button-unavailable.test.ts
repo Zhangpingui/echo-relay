@@ -1,11 +1,21 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { it, type TestContext } from "node:test";
+import { AX_PREWRITE_HOLD } from "@echo-relay/shared";
 import { buildServer } from "../src/app.js";
 import { deferCleanup } from "./cleanup.js";
 
 const code = "AX_BUTTON_UNAVAILABLE";
 const reason = "企微当前会话未检测到可核验的发送按钮，未发送，待人工确认";
+const prewrite = { error_code: AX_PREWRITE_HOLD.code };
+const marker = { code: AX_PREWRITE_HOLD.code, severity: "L2", reason: AX_PREWRITE_HOLD.message };
+const success = {
+  ok: true,
+  delivery_state: "local_visible",
+  external_sent_id: "fixture-echo",
+  error_code: null,
+  error_message: null,
+};
 
 // Only an in-memory WebSocket peer. No TCP listener, UI helper or chat client.
 async function fixture(t: TestContext, channelId = "wecom-local") {
@@ -84,14 +94,21 @@ async function fixture(t: TestContext, channelId = "wecom-local") {
   assert.ok(action);
   const current = () => s.repo.getPendingActionById(action.id, false)!;
   const claimed = () => s.repo.hasDispatchClaim(target.id, trigger);
-  const approve = () => s.orchestrator.approveAction(action.id, { finalText: "保留人工改稿" });
+  const approve = (expectedUpdatedAt?: string) =>
+    s.orchestrator.approveAction(action.id, { finalText: "保留人工改稿", expectedUpdatedAt });
+  const post = async (payload: object) => s.app.inject({
+    method: "POST",
+    url: "/api/v1/actions/" + action.id + "/approve",
+    headers: { authorization: "Bearer desktop-fixture" },
+    payload,
+  });
   const auto = () => s.orchestrator.autoSendBufferedAction(action.id);
-  const dispatch = async <T>(operation: () => Promise<T>, patch: object = {}) => {
+  const begin = async <T>(operation: () => Promise<T>, key = action.id) => {
     const sent = next();
     const pending = operation();
     const cmd = await sent;
     assert.equal(cmd.type, "message.send");
-    assert.equal(cmd.idempotency_key, action.id);
+    assert.equal(cmd.idempotency_key, key);
     assert.equal(Boolean(cmd.request_digest), guarded);
     assert.equal(claimed(), true);
     const refusal = {
@@ -105,10 +122,26 @@ async function fixture(t: TestContext, channelId = "wecom-local") {
       error_code: code,
       error_message: "synthetic private text",
     };
-    await exchange({ ...refusal, ...patch });
-    return { pending, cmd, replay: () => exchange(refusal) };
+    return { pending, cmd, replay: (patch: object = {}) => exchange({ ...refusal, ...patch }) };
   };
-  return { ...s, current, claimed, approve, auto, dispatch };
+  const dispatch = async <T>(operation: () => Promise<T>, patch: object = {}) => {
+    const attempt = await begin(operation);
+    await attempt.replay(patch);
+    return attempt;
+  };
+  const arrive = (direction: "inbound" | "outbound") => exchange({
+    type: "message.received",
+    event_id: "evt_axm_button_2",
+    external_msg_id: "axm_button_2",
+    contact: { external_id: target.externalId, display_name: target.displayName },
+    direction,
+    sender_name: direction === "inbound" ? target.displayName : "Me",
+    content: direction === "inbound" ? "新来信" : "我已回复",
+    // Delayed capture must be ordered by local insertion, not remote time.
+    timestamp: new Date(Date.now() - 60_000).toISOString(),
+    meta: { source: "wecom_native_ax" },
+  });
+  return { ...s, current, claimed, approve, auto, dispatch, begin, post, arrive };
 }
 
 it("a verified button refusal stops the countdown and preserves the manual edit", async (t) => {
@@ -144,13 +177,7 @@ it("a verified button refusal stops the countdown and preserves the manual edit"
   assert.ok(logs.every((log) => log.detail.errorCode === code && log.detail.errorMessage === reason));
   assert.doesNotMatch(JSON.stringify(logs), /synthetic private text/);
   assert.equal((await first.replay()).ok, false);
-  const approved = await s.dispatch(s.approve, {
-    ok: true,
-    delivery_state: "local_visible",
-    external_sent_id: "fixture-echo",
-    error_code: null,
-    error_message: null,
-  });
+  const approved = await s.dispatch(s.approve, success);
   assert.equal((await approved.pending).action.status, "approved");
   assert.equal(s.current().uncertaintyReason, "");
   assert.deepEqual(s.repo.listAuditLogs({ actionId: initial.id, eventType: "bridge_error" }), logs);
@@ -164,14 +191,7 @@ it("an explicitly approved L3 edit stays manual and still needs a second confirm
   const s = await fixture(t);
   const { id } = s.current();
   s.repo.updatePendingAction(id, { status: "pending", bufferSendAt: null, riskLevel: "L3" });
-  const attempt = await s.dispatch(async () =>
-    s.app.inject({
-      method: "POST",
-      url: "/api/v1/actions/" + id + "/approve",
-      headers: { authorization: "Bearer desktop-fixture" },
-      payload: { finalText: "合成高风险改稿", l3Confirmed: true },
-    }),
-  );
+  const attempt = await s.dispatch(() => s.post({ finalText: "合成高风险改稿", l3Confirmed: true }));
   const response = await attempt.pending;
   assert.equal(response.statusCode, 200);
   assert.equal(response.json().errorCode, code);
@@ -181,6 +201,143 @@ it("an explicitly approved L3 edit stays manual and still needs a second confirm
   assert.equal(s.claimed(), false);
   await assert.rejects(s.approve(), { statusCode: 400 });
 });
+
+it("a pre-write hold requires a new versioned human decision, never reusing a reserved key", async (t) => {
+  const s = await fixture(t);
+  const initial = s.current();
+  const first = await s.dispatch(s.auto, prewrite);
+  await first.pending;
+  const held = s.current();
+  assert.equal(held.status, "pending");
+  assert.equal(held.riskLevel, "L2");
+  assert.equal(held.bufferSendAt, null);
+  assert.equal(held.selectedDraft, initial.selectedDraft);
+  assert.equal(held.uncertaintyReason, AX_PREWRITE_HOLD.message);
+  assert.deepEqual(held.policyHits, [marker]);
+  assert.equal(s.claimed(), false);
+  await s.auto();
+  const stale = async (expectedUpdatedAt?: string) => {
+    const res = await s.post({ finalText: "迟到的点击", expectedUpdatedAt });
+    assert.equal(res.statusCode, 409);
+    assert.equal(res.json().errorCode, "ACTION_STALE");
+  };
+  await stale();
+  await stale(initial.updatedAt);
+  assert.deepEqual(s.current(), held);
+  const retry = await s.begin(
+    () => s.post({ finalText: "人工改稿", expectedUpdatedAt: held.updatedAt }),
+    held.id + ":" + held.updatedAt,
+  );
+  assert.equal(retry.cmd.mode, "human_approved");
+  assert.match(retry.cmd.text, /人工改稿/);
+  await stale(held.updatedAt);
+  assert.equal((await first.replay(prewrite)).ok, false);
+  assert.equal((await retry.replay({ ...prewrite, idempotency_key: first.cmd.idempotency_key })).ok, false);
+  assert.equal(s.claimed(), true);
+  assert.equal((await retry.replay(prewrite)).ok, true);
+  const response = await retry.pending;
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.json().errorCode, AX_PREWRITE_HOLD.code);
+  const again = s.current();
+  assert.equal(again.selectedDraft, "人工改稿");
+  assert.deepEqual(again.policyHits, [marker]);
+  assert.notEqual(again.updatedAt, held.updatedAt);
+  await stale(held.updatedAt);
+  const { action: refreshed } = await s.orchestrator.refreshWorkForAction(held.id);
+  assert.deepEqual(refreshed.policyHits.filter((hit) => hit.code === marker.code), [marker]);
+  await stale(again.updatedAt);
+  const last = await s.begin(
+    () => s.post({ finalText: "再次改稿", expectedUpdatedAt: refreshed.updatedAt }),
+    held.id + ":" + refreshed.updatedAt,
+  );
+  assert.notEqual(last.cmd.idempotency_key, retry.cmd.idempotency_key);
+  assert.match(last.cmd.text, /再次改稿/);
+  assert.equal((await retry.replay(success)).ok, false);
+  assert.equal((await last.replay(success)).ok, true);
+  assert.equal((await last.pending).json().action.status, "approved");
+  assert.equal((await last.replay(prewrite)).ok, false);
+  await stale(refreshed.updatedAt);
+  assert.equal(s.claimed(), true);
+  assert.equal(s.repo.listMessages().length, 2);
+  assert.equal(s.repo.listStyleFeedback().length, 1);
+});
+
+it("a pre-write hold retains L3 and a new version cannot replace explicit L3 confirmation", async (t) => {
+  const s = await fixture(t);
+  const { id } = s.current();
+  s.repo.updatePendingAction(id, { status: "pending", bufferSendAt: null, riskLevel: "L3" });
+  const attempt = await s.dispatch(() => s.post({ finalText: "人工高风险改稿", l3Confirmed: true }), prewrite);
+  assert.equal((await attempt.pending).json().action.status, "pending");
+  const held = s.current();
+  assert.equal(held.riskLevel, "L3");
+  assert.deepEqual(held.policyHits, [marker]);
+  await assert.rejects(s.approve(), { statusCode: 409, errorCode: "ACTION_STALE" });
+  await assert.rejects(s.approve(held.updatedAt), { statusCode: 400, errorCode: "L3_CONFIRMATION_REQUIRED" });
+});
+
+for (const direction of ["inbound", "outbound"] as const) {
+  it("a delayed hold after a new " + direction + " expires only the old approval and keeps its edit", async (t) => {
+    const s = await fixture(t);
+    const attempt = await s.begin(s.approve);
+    assert.equal((await s.arrive(direction)).ok, true);
+    assert.equal(s.current().status, "sending");
+    const other = () => s.repo.listPendingActions().filter((a) => a.triggerExternalMsgId === "axm_button_2");
+    const next = other();
+    assert.equal(next.length, direction === "inbound" ? 1 : 0);
+    assert.equal((await attempt.replay(prewrite)).ok, true);
+    const result = await attempt.pending;
+    assert.equal(result.action.status, "expired");
+    assert.equal(s.current().selectedDraft, "保留人工改稿");
+    assert.match(s.current().uncertaintyReason, /失效/);
+    assert.equal(s.claimed(), false);
+    assert.deepEqual(other(), next);
+    assert.equal(s.repo.listMessages().length, 2);
+    assert.deepEqual(s.repo.listStyleFeedback(), []);
+    await assert.rejects(s.approve(s.current().updatedAt), { statusCode: 409 });
+  });
+}
+
+it("a supplied stale version stops even the first approval", async (t) => {
+  const s = await fixture(t);
+  const initial = s.current();
+  const response = await s.post({ finalText: "过期改稿", expectedUpdatedAt: "stale" });
+  assert.equal(response.statusCode, 409);
+  assert.equal(response.json().errorCode, "ACTION_STALE");
+  assert.deepEqual(s.current(), initial);
+  assert.equal(s.claimed(), false);
+});
+
+for (const refusal of ["AX_APPROVAL_WAITING", "AX_APPROVAL_BUSY"]) {
+  it(refusal + " retains edits without allocating a new key", async (t) => {
+    const s = await fixture(t);
+    const attempt = await s.dispatch(s.approve, { error_code: refusal });
+    assert.equal((await attempt.pending).action.status, "pending");
+    assert.equal(s.current().selectedDraft, "保留人工改稿");
+    assert.deepEqual(s.current().policyHits, []);
+    assert.equal(s.claimed(), false);
+    const resumed = await s.dispatch(s.approve, success);
+    assert.equal((await resumed.pending).action.status, "approved");
+    assert.equal(s.current().uncertaintyReason, "");
+  });
+
+  it(refusal + " is not valid evidence for an automatic attempt", async (t) => {
+    const s = await fixture(t);
+    const attempt = await s.dispatch(s.auto, { error_code: refusal });
+    await attempt.pending;
+    assert.equal(s.current().status, "failed");
+    assert.equal(s.claimed(), true);
+  });
+}
+
+for (const refusal of ["AX_RECHECK_FAILED", "AX_CHECK_DRAFT"]) {
+  it(refusal + " never grants a new decision", async (t) => {
+    const s = await fixture(t);
+    const attempt = await s.dispatch(s.approve, { error_code: refusal });
+    assert.equal((await attempt.pending).action.status, "failed");
+    assert.deepEqual(s.current().policyHits, []);
+    await assert.rejects(s.approve(), { statusCode: 409 });
+  });
+}
 
 it("a mismatched digest cannot restore an approval or consume the matching command", async (t) => {
   const s = await fixture(t);
@@ -193,41 +350,45 @@ it("a mismatched digest cannot restore an approval or consume the matching comma
   assert.equal(s.claimed(), false);
 });
 
-it("an automatic refusal without verified delivery evidence keeps the unknown-outcome lock", async (t) => {
-  const s = await fixture(t);
-  s.bridgeGateway.sendMessage = async () => ({
-    ok: false, errorCode: code, errorMessage: reason, externalSentId: null,
-  });
-  await s.auto();
-  assert.equal(s.current().status, "failed");
-  assert.ok(s.current().policyHits.some((hit) => hit.code === "SEND_OUTCOME_UNKNOWN"));
-  assert.equal(s.claimed(), true);
-  await assert.rejects(s.approve(), { statusCode: 409 });
-});
-
-for (const [state, patch] of Object.entries({
-  unknown: { delivery_state: "unknown" },
-  dry_run: { delivery_state: "dry_run" },
-  missing: { delivery_state: undefined },
-  conflicting: { external_sent_id: "conflicting-echo" },
-  success: { ok: true, delivery_state: "local_visible", external_sent_id: "contradictory-success" },
-})) {
-  it("button receipt with " + state + " evidence cannot release the dispatch claim", async (t) => {
+for (const refusal of [code, AX_PREWRITE_HOLD.code, "AX_APPROVAL_WAITING", "AX_APPROVAL_BUSY"]) {
+  it(refusal + " without verified delivery evidence keeps the unknown-outcome lock", async (t) => {
     const s = await fixture(t);
-    const attempt = await s.dispatch(s.approve, patch);
-    assert.equal((await attempt.replay()).ok, false);
-    const result = await attempt.pending;
-    assert.equal(result.errorCode, "SEND_OUTCOME_UNKNOWN");
+    s.bridgeGateway.sendMessage = async () => ({
+      ok: false, errorCode: refusal, errorMessage: reason, externalSentId: null,
+    });
+    await s.approve();
     assert.equal(s.current().status, "failed");
-    assert.equal(s.current().riskLevel, "L3");
+    assert.ok(s.current().policyHits.some((hit) => hit.code === "SEND_OUTCOME_UNKNOWN"));
     assert.equal(s.claimed(), true);
     await assert.rejects(s.approve(), { statusCode: 409 });
   });
-}
 
-it("a matching refusal string from another bridge cannot reopen an approval", async (t) => {
-  const s = await fixture(t, "other-bridge");
-  const attempt = await s.dispatch(s.approve);
-  assert.equal((await attempt.pending).action.status, "failed");
-  await assert.rejects(s.approve(), { statusCode: 409 });
-});
+  for (const [state, patch] of Object.entries({
+    unknown: { delivery_state: "unknown" },
+    dry_run: { delivery_state: "dry_run" },
+    missing: { delivery_state: undefined },
+    conflicting: { external_sent_id: "conflicting-echo" },
+    success: { ok: true, delivery_state: "local_visible", external_sent_id: "contradictory-success" },
+  })) {
+    it(refusal + " with " + state + " evidence cannot release the dispatch claim", async (t) => {
+      const s = await fixture(t);
+      const attempt = await s.dispatch(s.approve, { error_code: refusal, ...patch });
+      assert.equal((await attempt.replay({ error_code: refusal })).ok, false);
+      const result = await attempt.pending;
+      assert.equal(result.errorCode, "SEND_OUTCOME_UNKNOWN");
+      assert.equal(s.current().status, "failed");
+      assert.equal(s.current().riskLevel, "L3");
+      assert.ok(!s.current().policyHits.some((hit) => hit.code === marker.code));
+      assert.equal(s.claimed(), true);
+      await assert.rejects(s.approve(), { statusCode: 409 });
+    });
+  }
+
+  it(refusal + " from another bridge cannot reopen an approval", async (t) => {
+    const s = await fixture(t, "other-bridge");
+    const attempt = await s.dispatch(s.approve, { error_code: refusal });
+    assert.equal((await attempt.pending).action.status, "failed");
+    assert.deepEqual(s.current().policyHits, []);
+    await assert.rejects(s.approve(), { statusCode: 409 });
+  });
+}

@@ -261,7 +261,9 @@ fn inspect(pid: u32, hwnd: HWND) {
     let token = initial.tail_token();
     assert!(!token.is_empty());
     let send = |ui: &mut FixtureUi| guarded_send(ui, &target, &token, REPLY, false, true);
-    assert_eq!(send(&mut ui).state, "not_attempted");
+    let draft = send(&mut ui);
+    assert_eq!(draft.state, "not_attempted");
+    assert_eq!(draft.code, "AX_PREWRITE_HOLD");
     assert_eq!(ui.composer().as_deref(), Some("Fixture draft"));
     assert_eq!((ui.writes, ui.presses), (0, 0));
     ui.fixture_action("Reset fixture");
@@ -275,7 +277,9 @@ fn inspect(pid: u32, hwnd: HWND) {
     }
     let result = send(&mut ui);
     assert_eq!(result.state, "local_visible", "{}", result.code);
-    assert_eq!(send(&mut ui).state, "not_attempted");
+    let replay = send(&mut ui);
+    assert_eq!(replay.state, "not_attempted");
+    assert_eq!(replay.code, "AX_RECHECK_FAILED");
     let after = guarded_read(&mut ui, &target, true, false).unwrap();
     assert!(after.confirms(&initial, REPLY));
     assert_eq!(after.messages.len(), 3);
@@ -313,7 +317,11 @@ fn inspect(pid: u32, hwnd: HWND) {
         unsafe { IsIconic(hwnd) }.as_bool(),
         "metadata inspection restored the fixture"
     );
-    assert_eq!(send(&mut ui).state, "not_attempted");
+    let minimized = send(&mut ui);
+    assert_eq!(minimized.state, "not_attempted");
+    assert_eq!(minimized.code, "AX_PREWRITE_HOLD");
+    assert_eq!((ui.writes, ui.presses), (1, 1));
+    eprintln!("WPF pre-write holds: user draft, minimized window, stale tail rejected separately");
     // Only the test harness restores its own window, after observing that
     // neither metadata inspection nor the guard unminimized it.
     unsafe {
@@ -342,7 +350,9 @@ fn inspect(pid: u32, hwnd: HWND) {
         guarded_read(&mut ui, &target, true, false).unwrap().keys(),
         recovered.keys()
     );
-    assert_eq!(send(&mut ui).state, "not_attempted");
+    let stale = send(&mut ui);
+    assert_eq!(stale.state, "not_attempted");
+    assert_eq!(stale.code, "AX_RECHECK_FAILED");
     assert_eq!((ui.writes, ui.presses), (1, 1));
     eprintln!("WPF restore: one new incoming bubble, stable second read, no additional write");
 

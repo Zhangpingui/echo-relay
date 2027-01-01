@@ -2185,7 +2185,7 @@ mod imp {
                         &text,
                         has_flag(args, "--dry-run"),
                         has_flag(args, "--current-only"),
-                    );
+                    ).checking_deadline(until, LiveControls::now_ms());
                     if res.state == "local_visible" {
                         let sent_id = format!(
                             "uia_local_{}",

@@ -9,6 +9,7 @@ import { promisify } from "node:util";
 import WebSocket from "ws";
 import {
   AX_BUTTON_UNAVAILABLE,
+  AX_PREWRITE_HOLD,
   ServerOutboundFrameSchema,
   axRequestMaterial,
   isLikelyWeComGroupName,
@@ -813,9 +814,11 @@ export class WeComLocalBridge {
         },
       );
       if (
-        result.ok &&
+        result.ok === true &&
         result.deliveryState === "local_visible" &&
         result.externalSentId?.trim() &&
+        result.errorCode === null &&
+        result.errorMessage === null &&
         this.transport.isDryRun === false
       ) {
         return {
@@ -827,7 +830,10 @@ export class WeComLocalBridge {
           error_message: null,
         };
       }
-      if (result.deliveryState === "dry_run" || result.deliveryState === "not_attempted") {
+      if (
+        result.ok === false && result.externalSentId === null && result.errorCode !== "SEND_OUTCOME_UNKNOWN" &&
+        (result.deliveryState === "dry_run" || result.deliveryState === "not_attempted")
+      ) {
         return {
           ...failure,
           delivery_state: result.deliveryState,
@@ -1164,7 +1170,8 @@ export class WeComLocalBridge {
         };
       }
       if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
-        if (origin === this.guardedSocket && receipt.error_code === AX_BUTTON_UNAVAILABLE.code) {
+        if (origin === this.guardedSocket &&
+            (receipt.error_code === AX_BUTTON_UNAVAILABLE.code || receipt.error_code === AX_PREWRITE_HOLD.code)) {
           this.sendHeartbeat(true);
         }
         origin.send(JSON.stringify(receipt));

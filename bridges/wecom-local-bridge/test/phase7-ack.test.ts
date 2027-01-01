@@ -29,6 +29,7 @@ async function fixture(
   replies: string[],
   run: (ctx: {
     bridge: WeComLocalBridge;
+    transport: WeComTransport;
     received: string[];
     cleared: string[];
     polls: () => number;
@@ -106,7 +107,7 @@ async function fixture(
   });
   try {
     await bridge.connect();
-    await run({ bridge, received, cleared, polls: () => count, attempts: () => attempts });
+    await run({ bridge, transport, received, cleared, polls: () => count, attempts: () => attempts });
   } finally {
     await bridge.disconnect();
     for (const ws of server.clients) ws.terminate();
@@ -196,5 +197,30 @@ it("TC-712 checks the guarded payload and deadline before entering the transport
     assert.equal(ok.delivery_state, "local_visible");
     assert.equal(ok.request_digest, cmd.request_digest);
     assert.equal(attempts(), 1);
+  });
+});
+
+it("guarded receipts never erase contradictory evidence when converting a transport response", async () => {
+  await fixture(true, [], async ({ bridge, transport }) => {
+    const cmd: ServerMessageSendFrame = {
+      type: "message.send", command_id: "c", idempotency_key: "a", target: frame.contact,
+      text: "收到", mode: "human_approved", trigger_external_msg_id: "msg-A", deadline_ms: Date.now() + 5000,
+    };
+    cmd.request_digest = createHash("sha256").update(axRequestMaterial(cmd)).digest("hex");
+    const refusal = {
+      ok: false, deliveryState: "not_attempted" as const, errorCode: "AX_PREWRITE_HOLD",
+      errorMessage: "private fixture", externalSentId: null,
+    };
+    for (const conflicting of [
+      { ...refusal, ok: true },
+      { ...refusal, externalSentId: "local-receipt" },
+      { ...refusal, deliveryState: "local_visible" as const, ok: true, externalSentId: "local-receipt" },
+    ]) {
+      transport.sendText = async () => conflicting;
+      const receipt = await bridge.handleSendCommand(cmd);
+      assert.equal(receipt.delivery_state, "unknown");
+      assert.equal(receipt.error_code, "SEND_OUTCOME_UNKNOWN");
+      assert.doesNotMatch(JSON.stringify(receipt), /private fixture/);
+    }
   });
 });

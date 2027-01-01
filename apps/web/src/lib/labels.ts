@@ -1,4 +1,4 @@
-import { isWeComAxBinding } from "@echo-relay/shared";
+import { AX_PREWRITE_HOLD, isWeComAxBinding } from "@echo-relay/shared";
 import type { WeComLiveChatsResponse, WeComLocalDiagnosticsResponse } from "./api";
 import type {
   ActionStatus,
@@ -199,6 +199,7 @@ export const POLICY_HIT_LABELS: Record<PolicyHitCode, string> = {
   PROMPT_INJECTION_DETECTED: "Prompt 注入攻击拦截",
   UNSUPPORTED_MEDIA_TYPE: "未解析非文本附件",
   AMBIGUOUS_TARGET: "重名联系人目标歧义",
+  AX_PREWRITE_HOLD: "企微写入前核验中断",
   SEND_OUTCOME_UNKNOWN: "发送结果待核对，请查看原会话",
   WECOM_RECOVERED: "中断期间补读，请人工核对",
   NEGATIVE_EMOTION_RISK: "负向情绪冲突风险",
@@ -430,6 +431,13 @@ export function needsSendVerification(action: PendingAction): boolean {
   return (
     action.status === "failed" && action.policyHits.some((hit) => hit.code === "SEND_OUTCOME_UNKNOWN")
   );
+}
+
+// The marker can outlive an attempt. It says nothing about a later dispatch.
+export function isWeComPrewriteHold(action: PendingAction): boolean {
+  return action.channelId === "wecom-local" && action.status === "pending" &&
+    action.policyHits.some((hit) => hit.code === AX_PREWRITE_HOLD.code) &&
+    !action.policyHits.some((hit) => hit.code === "SEND_OUTCOME_UNKNOWN");
 }
 
 export function actionOutcomeLabel(action: PendingAction): string {

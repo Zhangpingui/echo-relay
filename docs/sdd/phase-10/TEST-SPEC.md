@@ -70,3 +70,18 @@ cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/
 让按钮在最近一次轮询后消失。发前的 `chats --check-button` 不能进入最小化被动读取。若身份及最新来信一致且缺少按钮，原生发送调用、正文写入和发送预留均应为零。只有通过认证且与原请求匹配的 `AX_BUTTON_UNAVAILABLE` 和 `not_attempted` 回执才能恢复待审批状态。保留手工编辑，停止自动倒计时，不改用 Return。回执矛盾或结果未知时不得再次派发。
 
 用例见桥的 `mac-button.test.ts`、服务端 `wecom-button-unavailable.test.ts` 及安装验收的 `scripts/test-installed-wecom.mjs`。在 Mac 安装包演练中，按钮恢复后重新批准只出现一次回显。Windows 的权限说明须区分默认只读与显式启用的受控发送。
+
+## 写入前接管和重新批准
+
+Mac AX 和 Windows UIA 在首个写入调用前后分别注入键鼠操作、窗口变化、控件缺失和对方新消息。两个原生助手、桥、服务端和工作台按下表验收。
+
+| 发生时机 | 必须观察到的结果 |
+| --- | --- |
+| 写入前无法继续核验 | 仅当原生明确返回 `AX_PREWRITE_HOLD` 和 `not_attempted`，或桥能证明在调用助手前已停止，才可按此原因退回待办。服务端须核对连接、命令、意图摘要、外发编号为空及失败状态。保留编辑、已有风险和补读标记，停止倒计时。 |
+| 已证实末条变更、身份不符或旧请求过期 | 不得将旧回复恢复为可发状态。 |
+| 待回执期间收到新来信或本人已回复 | 以本地入库顺序核对最新消息。旧审批失效，历史保留人工改稿，新来信的待办不受影响。 |
+| 人工重新批准 | 旧命令保留原回执。缺少或沿用旧 `expectedUpdatedAt` 的审批返回 409。工作台提交当前核对的版本，外发键按待办及该版本区分，绑定和来信仍须逐次核验。即使重复点击、旧命令重放或进程重启，同一来信至多产生一次实际写入。 |
+| 已调用写入，未按发送 | 写入失败也可能已有草稿。保留 `AX_CHECK_DRAFT` 和该来信的占用记录，不清空、不覆盖、不按新编号再次写入。 |
+| 按发送后无法回读、回执矛盾或超时 | 标为结果待核对，保留占用记录，不得恢复倒计时或再次派发。 |
+
+回归覆盖原生 `SafetyTests.swift` 和 `safety.rs`，桥的 `phase7-native.test.ts`、`phase7-ack.test.ts`，服务端的 `wecom-button-unavailable.test.ts` 与网页的 `workbench-flow.test.ts`。四种安装包都用内置服务和桥运行 `scripts/test-installed-wecom.mjs`。测试只替换原生控件边界与模型，分别打断一次人工确认和一次自动倒计时，检查改稿、过期请求、重复确认和后续新来信。真实客户端的对端接收情况须单独核实。

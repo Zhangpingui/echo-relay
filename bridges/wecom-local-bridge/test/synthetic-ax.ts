@@ -27,6 +27,7 @@ export class SyntheticAx {
   writes: string[] = [];
   readPatch: (name: string) => Record<string, unknown> = () => ({});
   beforeScan?: () => Promise<void>;
+  beforeWrite?: () => Record<string, unknown> | undefined;
   onSend: () => Promise<Record<string, unknown>> = async () => ({
     ok: true,
     delivery_state: "local_visible",
@@ -56,6 +57,8 @@ export class SyntheticAx {
       };
     }
     if (args[0] === "send-verified" || args[0] === "send") {
+      const refusal = this.beforeWrite?.();
+      if (refusal) return refusal;
       this.writes.push(input?.text ?? "legacy");
       return this.onSend();
     }

@@ -579,6 +579,17 @@ function nextActionVersion(previous: string): string {
   return new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
 }
 
+// Apply the same trigger test at dispatch and when a guarded refusal arrives.
+// Insertion order is authoritative even for delayed or replayed messages.
+const ACTIVE_BINDING = `NOT EXISTS (
+  SELECT 1 FROM wecom_local_profile_bindings b
+  WHERE b.contact_id=pending_actions.contact_id AND b.retired_at IS NOT NULL
+)`;
+const LATEST_INBOUND_TRIGGER = `pending_actions.trigger_external_msg_id=(
+  SELECT CASE WHEN direction='inbound' THEN external_msg_id ELSE NULL END
+  FROM messages WHERE contact_id=pending_actions.contact_id ORDER BY rowid DESC LIMIT 1
+)`;
+
 export class EchoRelayRepository implements ReadonlyDataProvider {
   private cachedEmbedderKey = "";
   private cachedEmbedder: Embedder = createEmbedder(DEFAULT_EMBEDDING_PROFILE);
@@ -1310,14 +1321,8 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       UPDATE OR IGNORE pending_actions
       SET status='sending', updated_at=?, ax_claimed=(trigger_external_msg_id IS NOT NULL)
       WHERE id=? AND status IN (${placeholders}) AND ax_claimed=0 AND updated_at=?
-        AND NOT EXISTS (
-          SELECT 1 FROM wecom_local_profile_bindings b
-          WHERE b.contact_id=pending_actions.contact_id AND b.retired_at IS NOT NULL
-        )
-        AND (?=0 OR trigger_external_msg_id=(
-          SELECT CASE WHEN direction='inbound' THEN external_msg_id ELSE NULL END
-          FROM messages WHERE contact_id=pending_actions.contact_id ORDER BY rowid DESC LIMIT 1
-        ))
+        AND ${ACTIVE_BINDING}
+        AND (?=0 OR ${LATEST_INBOUND_TRIGGER})
     `).run(
       nextActionVersion(action.updatedAt),
       id,
@@ -1326,6 +1331,18 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       Number(native),
     );
     return result.changes === 1;
+  }
+
+  // Called inside the same BEGIN IMMEDIATE transaction that settles the refusal.
+  isCurrentAxDispatch(action: PendingAction, externalId: string): boolean {
+    if (!action.triggerExternalMsgId) return false;
+    return !!this.db.prepare(`
+      SELECT 1 FROM pending_actions
+      JOIN contacts c ON c.id=pending_actions.contact_id AND c.channel_id=pending_actions.channel_id
+      WHERE pending_actions.id=? AND pending_actions.status='sending' AND ax_claimed=1
+        AND c.channel_id='wecom-local' AND c.id=? AND c.external_id=?
+        AND pending_actions.trigger_external_msg_id=? AND ${ACTIVE_BINDING} AND ${LATEST_INBOUND_TRIGGER}
+    `).get(action.id, action.contactId, externalId, action.triggerExternalMsgId);
   }
 
   isLegacyAxHistory(contactId: string): boolean {

@@ -13,6 +13,8 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     hint = "本地";
   let minimized = false,
     buttonMissing = false,
+    interruptBeforeWrite = false,
+    interruptions = 0,
     epoch = "fixture-one";
   const messages = [],
     sends = [],
@@ -67,6 +69,10 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
         args[args.indexOf("--expected-tail") + 1] === tail &&
         input?.isCurrent()
       ) {
+        if (interruptBeforeWrite) {
+          interruptions++;
+          return { ok: false, delivery_state: "not_attempted", error_code: "AX_PREWRITE_HOLD" };
+        }
         sends.push(input.text);
         add(input.text, "outbound");
         return {
@@ -151,9 +157,28 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
       assert.equal(await client.pollOnce(), 0);
       assert.equal((await check()).ready, true);
     }
-    assert.equal((await request("POST", approve, edit)).action.status, "approved");
+    // Between the last sidebar sample and a native composer write the user
+    // takes over. Replay the old HTTP click only after the controls recover.
+    interruptBeforeWrite = true;
+    const firstEdit = { finalText: "保留这次人工改稿。", expectedUpdatedAt: (await check()).updatedAt };
+    const interrupted = await request("POST", approve, firstEdit);
+    assert.equal(interrupted.errorCode, "AX_PREWRITE_HOLD");
+    const review = interrupted.action;
+    assert.equal(review.status, "pending");
+    assert.equal(review.selectedDraft, firstEdit.finalText);
+    assert.notEqual(review.updatedAt, firstEdit.expectedUpdatedAt);
+    assert.ok(review.policyHits.some((hit) => hit.code === "AX_PREWRITE_HOLD"));
+    assert.ok(review.policyHits.some((hit) => hit.code === "WECOM_RECOVERED"));
+    interruptBeforeWrite = false;
+    assert.equal((await request("POST", approve, firstEdit, 409)).errorCode, "ACTION_STALE");
+    assert.equal((await request("POST", approve, edit, 409)).errorCode, "ACTION_STALE");
+    assert.equal(interruptions, 1);
+    assert.deepEqual(sends, []);
+    assert.deepEqual(await check(), { actionId: hold.id, updatedAt: review.updatedAt, ready: true });
+    const freshEdit = { ...edit, expectedUpdatedAt: review.updatedAt };
+    assert.equal((await request("POST", approve, freshEdit)).action.status, "approved");
     assert.equal((await check()).ready, false);
-    await request("POST", approve, edit, 409);
+    await request("POST", approve, freshEdit, 409);
     await client.pollOnce();
     add("你好");
     assert.equal(await client.pollOnce(), 1);
@@ -165,6 +190,21 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.equal(sends.length, 2);
     assert.match(sends[0], /^【AI助手代回】.*已核对。$/s);
     assert.match(sends[1], /^【AI助手代回】.*收到，谢谢。$/s);
+    // The same interruption after a real automatic countdown must leave
+    // exactly one manual action, with no replacement timer.
+    interruptBeforeWrite = true;
+    add("早安");
+    assert.equal(await client.pollOnce(), 1);
+    const heldAuto = await until("manual review after interrupted countdown", () => action("pending"));
+    assert.equal(heldAuto.riskLevel, "L2");
+    assert.equal(heldAuto.bufferSendAt, null);
+    assert.ok(heldAuto.policyHits.some((hit) => hit.code === "AX_PREWRITE_HOLD"));
+    interruptBeforeWrite = false;
+    assert.equal(await client.pollOnce(), 0);
+    assert.equal(interruptions, 2);
+    assert.equal(await action("buffering"), undefined);
+    assert.equal((await action("pending")).id, heldAuto.id);
+    await request("POST", "/actions/" + heldAuto.id + "/reject", { reason: "安装演练已核对" });
     epoch = "fixture-two";
     const replacement = await list();
     assert.notEqual(replacement.externalId, first.externalId);
@@ -183,6 +223,7 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.equal(sends.length, 2);
     console.log(
       "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist" +
+        ", two pre-write holds, stale and unversioned approvals blocked" +
         (process.platform === "darwin" ? ", missing button held before write" : ""),
     );
   } finally {
