@@ -529,6 +529,14 @@ export function ambiguousRecipient(contact: Contact, peers: Contact[]): boolean 
   );
 }
 
+// A clipped message invalidates the conversation tail, not a verified
+// name, department and binding in the still-readable sidebar.
+export function weComSidebarBlocked(health: AxHealth | null): boolean {
+  const state = health?.continuity;
+  return health?.ownerMode === "conflict" || health?.status === "sidebar_unavailable" ||
+    state?.phase === "paused" || (state?.phase === "blocked" && state.reason !== "not_at_bottom");
+}
+
 export function contactBindingKind(
   contact: Contact,
   peers: Contact[],
@@ -544,13 +552,8 @@ export function contactBindingKind(
     const profile = evidence.profileIdByContactId?.[contact.id];
     const current = profile && evidence.currentContactIdByProfileId?.[profile];
     if (current && current !== contact.id) return "history";
-    const health = evidence.axHealth;
-    const state = health?.continuity;
-    // A clipped message invalidates the conversation tail, not a verified
-    // name, department and binding in the still-readable sidebar.
     if (!evidence.bridgeOnline || !evidence.ok || !evidence.activeExternalIds?.length ||
-        !evidence.chats.length || health?.ownerMode === "conflict" || health?.status === "sidebar_unavailable" ||
-        state?.phase === "paused" || (state?.phase === "blocked" && state.reason !== "not_at_bottom")) return "pending";
+        !evidence.chats.length || weComSidebarBlocked(evidence.axHealth)) return "pending";
     if (profile && !current) return "pending";
     if (evidence.activeExternalIds.includes(contact.externalId)) {
       const row = evidence.chats.find((chat) => chat.externalId === contact.externalId);

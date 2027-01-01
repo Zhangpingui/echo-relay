@@ -573,9 +573,9 @@ export interface UpsertLearningSuggestionInput {
   evidenceActionIds: string[];
 }
 
-// updated_at is also the optimistic version used by polish, refresh and
-// dispatch. Two writes can complete within one clock tick.
-function nextActionVersion(previous: string): string {
+// Contact grants and action approvals both use updated_at as their version.
+// Two writes can complete within one clock tick.
+function nextRowVersion(previous: string): string {
   return new Date(Math.max(Date.now(), Date.parse(previous) + 1)).toISOString();
 }
 
@@ -1324,7 +1324,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         AND ${ACTIVE_BINDING}
         AND (?=0 OR ${LATEST_INBOUND_TRIGGER})
     `).run(
-      nextActionVersion(action.updatedAt),
+      nextRowVersion(action.updatedAt),
       id,
       ...allowedStatuses,
       expectedUpdatedAt ?? action.updatedAt,
@@ -1710,6 +1710,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       "externalId" | "displayName" | "disambiguationHint" | "chatType" | "replyMode" | "autoWhitelist"
     >,
     rebind?: { fromContactId: string; activeIds: Set<string> },
+    expected?: { source: string | undefined; target: string | undefined },
   ) {
     const channelId = "wecom-local";
     const matches = (c: Contact) =>
@@ -1720,6 +1721,10 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const conflict = (errorCode: string, error: string) => ({ ok: false as const, errorCode, error });
     return this.transaction(() => {
       const existing = this.getContactByExternalId(channelId, target.externalId);
+      const source = rebind ? this.getContactById(rebind.fromContactId) : null;
+      if (expected && (expected.target !== existing?.updatedAt || expected.source !== source?.updatedAt)) {
+        return conflict("AX_BINDING_STALE", "核对期间联系人规则已更新，请刷新后确认当前设置。");
+      }
       if (!isWeComAxBinding(channelId, target.externalId) || (existing && !matches(existing))) {
         return conflict("AX_IDENTITY_CHANGED", "会话身份已变化，请重新核对姓名、部门和会话类型。");
       }
@@ -1728,7 +1733,6 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       }
       let previousProfileId: string | undefined;
       if (rebind) {
-        const source = this.getContactById(rebind.fromContactId);
         if (
           !source || !matches(source) || source.externalId === target.externalId ||
           rebind.activeIds.has(source.externalId) || !rebind.activeIds.has(target.externalId)
@@ -1760,7 +1764,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       // No asynchronous work occurs between the checks above and COMMIT.
       // BEGIN IMMEDIATE serializes concurrent rebinds, patches and send claims.
       const contact = existing ?? this.upsertContact({ channelId, ...target });
-      const now = new Date().toISOString();
+      const now = nextRowVersion(source && source.updatedAt > contact.updatedAt ? source.updatedAt : contact.updatedAt);
       let expired: PendingAction[] = [];
       if (rebind && previousProfileId) {
         this.db.prepare(`
@@ -1951,7 +1955,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       nextAllowedProjects = deduped;
     }
 
-    const now = new Date().toISOString();
+    const now = bound ? nextRowVersion(existing.updatedAt) : new Date().toISOString();
     this.db
       .prepare(
         `
@@ -2364,7 +2368,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const existing = this.getPendingActionById(id, false);
     if (!existing) return null;
 
-    const now = nextActionVersion(existing.updatedAt);
+    const now = nextRowVersion(existing.updatedAt);
     this.db
       .prepare(
         `
@@ -2423,7 +2427,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     }
 
     const placeholders = allowedStatuses.map(() => "?").join(", ");
-    const now = nextActionVersion(existing.updatedAt);
+    const now = nextRowVersion(existing.updatedAt);
     const versionClause = expectedUpdatedAt !== undefined ? " AND updated_at = ?" : "";
     const params: Array<string | number | null> = [
       patch.executionPath ?? existing.executionPath,

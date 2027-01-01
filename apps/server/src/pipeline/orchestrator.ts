@@ -257,10 +257,12 @@ export class EchoRelayOrchestrator {
   private readonly activeDispatches = new Map<string, Promise<void>>();
   private readonly refreshingActionIds = new Set<string>();
   private readonly contactInboundEpoch = new Map<string, number>();
+  private readonly weComRevocations = new Map<string, number>();
   private killGeneration = 0;
   private readonly batchCapture = new Map<string, {
     epoch: number;
     killGeneration: number;
+    revocation?: number;
     paused: boolean;
     autoAllowed: boolean;
   }>();
@@ -318,6 +320,28 @@ export class EchoRelayOrchestrator {
       this.clearBufferTimer(action.id);
       this.eventBus.emit({ type: "action.updated", payload: action });
     }
+  }
+
+  // A later grant covers new arrivals only. Batches and pre-handoff claims
+  // retain the generation they saw before yielding. A transport already
+  // handed a message still owns its receipt, even after a revocation.
+  revokeWeComAuto(contactId: string): void {
+    this.weComRevocations.set(contactId, (this.weComRevocations.get(contactId) ?? 0) + 1);
+    const demoted: PendingAction[] = [];
+    const reason = "该联系人已撤销自动回复权限，请人工确认。";
+    this.repo.transaction(() => {
+      for (const action of this.repo.listBufferingActions(contactId)) {
+        const updated = this.repo.updatePendingActionIfStatus(action.id, ["buffering"], {
+          status: "pending",
+          riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
+          bufferSendAt: null,
+          uncertaintyReason: reason,
+          policyHits: [...action.policyHits, { code: "NOT_WHITELISTED", severity: "L2", reason }],
+        }, action.updatedAt);
+        if (updated) demoted.push(updated);
+      }
+    });
+    this.publishDemotions(demoted);
   }
 
   /**
@@ -611,6 +635,7 @@ export class EchoRelayOrchestrator {
     this.batchCapture.set(batchId, {
       epoch: nextEpoch,
       killGeneration: capture?.killGeneration ?? this.killGeneration,
+      revocation: capture?.revocation ?? this.weComRevocations.get(contact.id) ?? 0,
       paused: Boolean(capture?.paused || this.repo.getSettings().globalKillSwitch),
       autoAllowed: capture?.autoAllowed !== false && contact.replyMode === "auto" && contact.autoWhitelist,
     });
@@ -971,6 +996,7 @@ export class EchoRelayOrchestrator {
     const capture = this.batchCapture.get(batchId);
     const capturedEpoch = capture?.epoch ?? this.contactInboundEpoch.get(contactId) ?? 0;
     const killGeneration = capture?.killGeneration ?? this.killGeneration;
+    const revocation = capture?.revocation ?? this.weComRevocations.get(contactId) ?? 0;
     this.batchCapture.delete(batchId);
 
     const channel = this.repo.getChannelById(channelId);
@@ -1056,7 +1082,7 @@ export class EchoRelayOrchestrator {
     return this.finishBatch(batch, draft, {
       capturedEpoch,
       paused: capture?.paused || killGeneration !== this.killGeneration,
-      autoAllowed: capture?.autoAllowed,
+      autoAllowed: revocation === (this.weComRevocations.get(contactId) ?? 0) ? capture?.autoAllowed : false,
       mockOnRealChannel: this.drafter === draftReply && channel.platform !== "simulator" && profile.provider === "mock",
       probedWorkItemIds,
     });
@@ -1120,7 +1146,7 @@ export class EchoRelayOrchestrator {
     else if (batch.manualReview) manualReason = "手动拟稿需要人工确认。";
     else if (!candidates.length) manualReason = "请人工填写回复。";
     else if (options.autoAllowed === false && decision.status === "buffering") {
-      manualReason = "收到来信时尚未授权自动回复，请人工确认。";
+      manualReason = "本批来信未获连续的自动回复授权，请人工确认。";
     }
     if (manualReason) {
       decision.status = "pending";
@@ -1225,6 +1251,7 @@ export class EchoRelayOrchestrator {
   ): Promise<SendMessageResult & { cancelled?: PendingAction }> {
     const epoch = this.contactInboundEpoch.get(action.contactId);
     const killGeneration = this.killGeneration;
+    const revocation = this.weComRevocations.get(action.contactId);
     const { channel, contact } = params;
     let stale = false;
     let recovered = false;
@@ -1272,6 +1299,9 @@ export class EchoRelayOrchestrator {
         }
         if (params.mode === "auto_whitelist") {
           if (killGeneration !== this.killGeneration) return cancel("已触发全局熔断，改为人工确认。");
+          if (revocation !== this.weComRevocations.get(action.contactId)) {
+            return cancel("该联系人已撤销自动回复权限，请人工确认。");
+          }
           const holds = autoSendHolds({
             settings: latest,
             contact: current,

@@ -1073,9 +1073,42 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .code(400)
         .send({ error: "Invalid contact update payload", details: parsed.error.issues });
     }
-    const contact = repo.updateContact(req.params.id, parsed.data);
+    const prior = repo.getContactById(req.params.id);
+    const patch = parsed.data;
+    // An editor can stay open while the native window, account or visible
+    // rows change. Only increases in automation authority require a fresh
+    // sidebar. Removing a permission must still work with the bridge down.
+    if (
+      prior && isWeComAxBinding(prior.channelId, prior.externalId) &&
+      ((patch.autoWhitelist === true && !prior.autoWhitelist) ||
+        (patch.replyMode === "auto" && prior.replyMode !== "auto" && (patch.autoWhitelist ?? prior.autoWhitelist)))
+    ) {
+      const snapshot = await bridgeGateway.listWeComLiveContacts(true);
+      const target = bridgeGateway.getVerifiedLiveBinding(prior.externalId, snapshot);
+      if (!target || target.displayName !== prior.displayName ||
+          target.disambiguationHint !== prior.disambiguationHint || target.chatType !== prior.chatType) {
+        return reply.code(409).send({
+          errorCode: "AX_BINDING_STALE", error: "无法核对当前企微会话，未开启托管。请刷新并重新核对绑定。",
+        });
+      }
+      // A revocation that landed during the round trip must win, even if it
+      // simply reaffirmed the previous draft-only settings.
+      const contact = repo.transaction(() => {
+        const current = repo.getContactById(prior.id);
+        return current?.updatedAt === prior.updatedAt ? repo.updateContact(prior.id, patch) : null;
+      });
+      if (!contact) return reply.code(409).send({
+        errorCode: "AX_BINDING_STALE", error: "核对期间联系人规则已更新，请刷新后确认当前设置。",
+      });
+      return { contact };
+    }
+    const contact = repo.updateContact(req.params.id, patch);
     if (!contact) {
       return reply.code(404).send({ error: `Contact '${req.params.id}' not found` });
+    }
+    if (prior?.autoWhitelist && prior.replyMode === "auto" && isWeComAxBinding(prior.channelId, prior.externalId) &&
+        (!contact.autoWhitelist || contact.replyMode !== "auto")) {
+      orchestrator.revokeWeComAuto(contact.id);
     }
     return { contact };
   });
@@ -1549,6 +1582,12 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     }
     const { rebindFromContactId, replyMode, autoWhitelist } = parsed.data;
     const externalId = parsed.data.externalId.trim();
+    // A fresh native lookup is asynchronous. Do not let an earlier grant
+    // replace a more recent revocation on either side of a rebind.
+    const expected = autoWhitelist ? {
+      target: repo.getContactByExternalId("wecom-local", externalId)?.updatedAt,
+      source: rebindFromContactId ? repo.getContactById(rebindFromContactId)?.updatedAt : undefined,
+    } : undefined;
     // New peers must re-attest even a first bind. Old guarded v1 peers can
     // still use their current picker proof for a non-migrating bind only.
     const previous = bridgeGateway.getVerifiedLiveBinding(externalId);
@@ -1573,13 +1612,20 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       });
     }
 
+    const prior = repo.getContactByExternalId("wecom-local", externalId);
     const result = repo.bindWeComLocalContact(
       { ...live, replyMode, autoWhitelist },
       rebindFromContactId && snapshot
         ? { fromContactId: rebindFromContactId, activeIds: new Set(snapshot.contacts.map((c) => c.externalId)) }
         : undefined,
+      expected,
     );
     if (!result.ok) return reply.code(409).send(result);
+    if (prior?.autoWhitelist && prior.replyMode === "auto" &&
+        (!result.contact.autoWhitelist || result.contact.replyMode !== "auto")) {
+      orchestrator.revokeWeComAuto(result.contact.id);
+    }
+    if (rebindFromContactId) orchestrator.revokeWeComAuto(rebindFromContactId);
     for (const action of result.expired) eventBus.emit({ type: "action.updated", payload: action });
     return reply.code(200).send({ ok: true, contact: result.contact, profileId: result.profileId });
   });

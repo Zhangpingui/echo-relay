@@ -3,11 +3,14 @@ import { it } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AxContinuity, AxHealth, Contact } from "@echo-relay/shared";
-import { bindWeComContact, type WeComLiveChatsResponse } from "../src/lib/api";
+import { bindWeComContact, getWeComLiveChats, type WeComLiveChatsResponse } from "../src/lib/api";
 import {
   axDiagnosticLabels, contactBindingKind, weComMacButtonHint, WECOM_WINDOWS_BRIDGE_GUIDE, weComSendHold,
 } from "../src/lib/labels";
-import { ContactsView, discardWeComRows } from "../src/components/ContactsView";
+import {
+  ContactsView, discardWeComRows, nextWeComListRead, reconcileSavedWeComContacts, unverifiedWeComRules, verifiedWeComRows,
+} from "../src/components/ContactsView";
+import { mergeContactUpdates } from "../src/components/EchoRelayApp";
 import { notifyWeComWindow, observeWeComWindow, WeComContinuity } from "../src/components/WeComContinuity";
 import {
   alertReviewTarget,
@@ -370,6 +373,7 @@ it("the contacts view does not retire a namesake or advertise automatic replies 
   );
   assert.doesNotMatch(html, /历史记录|绑定已失效|已授权白名单/);
   assert.match(html, /绑定待核对/);
+  assert.equal(html.match(/移出白名单/g)?.length, 1);
   assert.match(html, /原规则.*仅供参考/);
 });
 
@@ -603,6 +607,105 @@ it("restoring a picker while another chat is offscreen does not wait for all rea
   notifyWeComWindow("recovering", target);
   assert.equal(retries, 1);
   stop();
+});
+
+it("a list first read during a suspension is replaced once on a real recovery, even with identical IDs", async (t) => {
+  const requests: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    requests.push(new URL(url).search);
+    return Response.json(fresh);
+  });
+  for (const [blocked, recovery] of [
+    [health("blocked", "user_draft"), "watching"],
+    [health("paused", "minimized"), "recovering"],
+    [health("paused", "unavailable"), "reconnected"],
+  ] as const) {
+    const events = new EventTarget();
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    const wakes: string[] = [];
+    const stop = observeWeComWindow((why) => wakes.push(why), "contacts", events, page);
+    // Restoration races the initial response. A later focus must not replace it.
+    page.hidden = true;
+    notifyWeComWindow(recovery, events);
+    assert.deepEqual(wakes, []);
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    events.dispatchEvent(new Event("focus"));
+    assert.deepEqual(wakes, ["observation", "visible"]);
+    const list = verifiedWeComRows({ ...fresh, axHealth: blocked });
+    assert.equal(contactBindingKind(other, [], list), "pending");
+    assert.deepEqual(list.chats, []);
+    const pageState = { online: true, pickerOpen: false, interrupted: false, refreshIntake: false };
+    assert.equal(nextWeComListRead(list, "visible", pageState), null);
+    assert.equal(nextWeComListRead(list, "observation", { ...pageState, online: false }), null);
+    assert.equal(nextWeComListRead(list, "observation", { ...pageState, pickerOpen: true }), "refresh");
+    const decision = nextWeComListRead(list, "observation", pageState);
+    assert.ok(decision);
+    const restored = verifiedWeComRows(await getWeComLiveChats(decision === "refresh"));
+    assert.equal(decision, "cached");
+    assert.equal(contactBindingKind(other, [], restored), "bound");
+    assert.equal(nextWeComListRead(restored, "observation", pageState), null);
+    assert.equal(nextWeComListRead(restored, "visible", pageState), null);
+    stop();
+  }
+  assert.deepEqual(requests, Array(3).fill("?refresh=false"));
+});
+
+it("invalid list responses do not expose old candidates or retire saved profiles, while a clipped tail keeps the sidebar", () => {
+  for (const bad of [
+    { ok: false }, { bridgeOnline: false }, { activeExternalIds: null }, { activeExternalIds: ["ax2_other"] },
+    { axHealth: { ...health("watching", "none"), status: "sidebar_unavailable" as const } },
+    { axHealth: { ...health("watching", "none"), ownerMode: "conflict" as const } },
+  ]) {
+    const list = verifiedWeComRows({ ...snapshot, ...bad });
+    assert.equal(list.ok, false);
+    assert.deepEqual(list.chats, []);
+    assert.equal(contactBindingKind(source, [], list), "pending");
+    assert.deepEqual(list.currentContactIdByProfileId, snapshot.currentContactIdByProfileId);
+  }
+  const clipped = { ...fresh, axHealth: health("blocked", "not_at_bottom") };
+  assert.equal(verifiedWeComRows(clipped), clipped);
+});
+
+it("late saves reconcile only persisted contact rows without a visible page or another sidebar read", async (t) => {
+  const saved = { ...other, replyMode: "auto" as const, autoWhitelist: true, updatedAt: "2026-01-03T00:00:00Z" };
+  const retired = { ...source, replyMode: "draft" as const, autoWhitelist: false, updatedAt: saved.updatedAt };
+  const unrelated = { ...other, id: "unrelated" };
+  const paths: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    paths.push(new URL(url).pathname);
+    return Response.json({ contacts: [saved, unrelated, retired] });
+  });
+  let rows = [source, other];
+  const publish = (row: Contact) => { rows = mergeContactUpdates(rows, [row]); };
+  await reconcileSavedWeComContacts([other.id], publish);
+  assert.equal(rows.find((c) => c.id === other.id)?.autoWhitelist, true);
+  assert.equal(rows.find((c) => c.id === source.id), source);
+  const newer = { ...other, updatedAt: "2026-01-04T00:00:00Z", customInstructions: "最新修改" };
+  publish(newer);
+  await reconcileSavedWeComContacts([source.id, other.id], publish);
+  assert.equal(rows.find((c) => c.id === source.id)?.autoWhitelist, false);
+  assert.equal(rows.find((c) => c.id === other.id), newer);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(paths, ["/api/v1/contacts", "/api/v1/contacts"]);
+});
+
+it("a late workspace refresh cannot restore old privileges or drop a binding saved during the read", () => {
+  const newer = { ...source, autoWhitelist: false, updatedAt: "2026-01-03T00:00:00Z" };
+  const removed = { ...source, id: "removed" };
+  const rows = mergeContactUpdates([newer, other, removed], [source], [source, removed]);
+  assert.deepEqual(rows, [newer, other]);
+});
+
+it("saved rule changes in either direction stay pending until the corresponding contact version is readable", () => {
+  const grant = { ...other, replyMode: "auto" as const, autoWhitelist: true };
+  const grantedList = { ...fresh, chats: [{ ...selectedChat, replyMode: grant.replyMode, autoWhitelist: true }] };
+  assert.deepEqual(unverifiedWeComRules(fresh, [grant]), [other.id]);
+  assert.deepEqual(unverifiedWeComRules(grantedList, [other]), [other.id]);
+  assert.deepEqual(unverifiedWeComRules(grantedList, [{ ...grant, autoWhitelist: false }]), [other.id]);
+  assert.deepEqual(unverifiedWeComRules(grantedList, [grant]), []);
+  assert.deepEqual(unverifiedWeComRules(fresh, [other]), []);
+  assert.deepEqual(unverifiedWeComRules(snapshot, [source]), []);
 });
 
 it("a same-phase identity change retires both contact and picker evidence before the next read", () => {

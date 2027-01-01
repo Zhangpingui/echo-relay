@@ -122,10 +122,13 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     const identity = { displayName: name, disambiguationHint: hint, externalId: first.externalId };
     const bound = await request("POST", api + "/bind", {
       ...identity,
-      replyMode: "auto",
-      autoWhitelist: true,
+      replyMode: "draft",
+      autoWhitelist: false,
     });
     assert.ok(bound.profileId);
+    const grant = { replyMode: "auto", autoWhitelist: true };
+    const enabled = await request("PATCH", "/contacts/" + bound.contact.id, grant);
+    assert.equal(enabled.contact.autoWhitelist, true);
     assert.equal(await client.pollOnce(), 0);
     minimized = true;
     add("早上好");
@@ -236,11 +239,17 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.equal(renewed.profileId, bound.profileId);
     assert.equal(renewed.contact.autoWhitelist, false);
     assert.equal(renewed.contact.replyMode, "draft");
+    // No intervening poll. The server must verify new grants against the
+    // actual current sidebar, even when an old editor is still visible.
+    epoch = "fixture-three";
+    const contactPath = "/contacts/" + renewed.contact.id;
+    assert.equal((await request("PATCH", contactPath, grant, 409)).errorCode, "AX_BINDING_STALE");
+    assert.equal((await request("GET", contactPath)).contact.autoWhitelist, false);
     assert.deepEqual(violations, []);
     assert.equal(sends.length, 2);
     console.log(
       "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist" +
-        ", two pre-write holds, stale and unversioned approvals blocked, anonymous roster change via SSE" +
+        ", two pre-write holds, stale and unversioned approvals blocked, anonymous roster change via SSE, stale grant blocked" +
         (process.platform === "darwin" ? ", missing button held before write" : ""),
     );
   } finally {

@@ -110,10 +110,15 @@ function assertManual(action: PendingAction) {
 for (const reason of ["disconnect", "replacement"]) {
   it(reason + " revokes a prior AX countdown even without an outbox replay", async (t) => {
     const s = await fixture(t);
+    const states: unknown[] = [];
+    t.after(s.eventBus.subscribe((e) => {
+      if (e.type === "wecom.observation.changed") states.push(e.payload);
+    }));
     await s.receive(1, false);
     const [original] = s.repo.listBufferingActions();
     assert.ok(original);
     await s.reconnect(reason === "disconnect");
+    assert.deepEqual(states, [{ phase: null }], "old picker consent must be withdrawn on the old socket");
     assertManual(s.repo.getPendingActionById(original.id)!);
     await s.orchestrator.autoSendBufferedAction(original.id);
     assertManual(s.repo.getPendingActionById(original.id)!);
@@ -175,6 +180,47 @@ it("service restart preserves the old trigger as manual across a missing-ACK rep
   await restarted.receive(2, false);
   assert.equal(restarted.repo.listBufferingActions().length, 1);
 });
+
+for (const stage of ["inference", "handoff"] as const) {
+  it("a revoked grant during " + stage + " cannot be revived by an immediate new grant", async (t) => {
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const s = await fixture(t, async () => {
+      if (stage === "inference") {
+        started.resolve();
+        await finish.promise;
+      }
+      return draft;
+    });
+    deferCleanup(t, () => finish.resolve());
+    let dispatched = false;
+    s.bridgeGateway.sendMessage = async (request) => {
+      started.resolve();
+      await finish.promise;
+      const cancelled = request.beforeDispatch?.();
+      if (cancelled) return cancelled;
+      dispatched = true;
+      return { ok: true, externalSentId: "simulated", errorCode: null, errorMessage: null };
+    };
+    const pending = (async () => {
+      await s.receive(1, false);
+      if (stage === "handoff") await s.orchestrator.autoSendBufferedAction(s.repo.listBufferingActions()[0].id);
+    })();
+    await started.promise;
+    const revoke = await s.app.inject({
+      method: "PATCH", url: "/api/v1/contacts/" + s.contact.id, payload: { autoWhitelist: false },
+    });
+    assert.equal(revoke.statusCode, 200);
+    // Simulate a second, newly verified grant before the original awaits settle.
+    s.repo.updateContact(s.contact.id, { autoWhitelist: true });
+    finish.resolve();
+    await pending;
+    assert.equal(dispatched, false);
+    const [action] = s.repo.listPendingActions();
+    assert.equal(action.status, "pending");
+    assert.equal(s.repo.hasDispatchClaim(s.contact.id, "axm_replay_1"), false);
+  });
+}
 
 it("a disconnect during inference keeps the unfinished batch manual after reconnection", async (t) => {
   const started = Promise.withResolvers<void>();

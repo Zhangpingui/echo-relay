@@ -113,6 +113,20 @@ export function mergeActionList(
   ];
 }
 
+// A delayed mutation, action hydration or full refresh can follow a newer
+// saved rule. A full snapshot may omit a contact created during its read.
+export function mergeContactUpdates(previous: Contact[], incoming: Contact[], beforeRequest?: Contact[]) {
+  const rows = new Map(incoming.map((row) => [row.id, row]));
+  const replaced = beforeRequest && new Set(beforeRequest);
+  for (const row of previous) {
+    const fetched = rows.get(row.id);
+    if (fetched ? Date.parse(row.updatedAt) > Date.parse(fetched.updatedAt) : !replaced?.has(row)) {
+      rows.set(row.id, row);
+    }
+  }
+  return [...rows.values()];
+}
+
 function isLocalNowInQuietHours(startHHMM: string, endHHMM: string): boolean {
   const parseMin = (hhmm: string): number | null => {
     const m = hhmm.match(/^(\d{2}):(\d{2})$/);
@@ -214,6 +228,7 @@ export function EchoRelayApp() {
   const loadAllData = useCallback(async () => {
     const request = ++loadSequence.current;
     const beforeRequest = actionsRef.current;
+    const beforeContacts = contactsRef.current;
     setRefreshing(true);
     try {
       const [
@@ -246,10 +261,9 @@ export function EchoRelayApp() {
       ]);
 
       if (request !== loadSequence.current) return actionsRef.current;
-      contactsRef.current = contactsRes.contacts;
       settingsRef.current = settingsRes.settings;
       replaceActions(actionsRes.actions, beforeRequest);
-      setContacts(contactsRes.contacts);
+      setContacts((prev) => mergeContactUpdates(prev, contactsRes.contacts, beforeContacts));
       setMemories(memoriesRes.memories);
       setFeedback(feedbackRes.feedback);
       setSuggestions(suggestionsRes.suggestions);
@@ -324,12 +338,13 @@ export function EchoRelayApp() {
   }, []);
 
   const refreshContactsAndAudit = useCallback(async () => {
+    const before = contactsRef.current;
     try {
       const [contactsRes, logRes] = await Promise.all([
         getContacts(),
         getAuditLogs(),
       ]);
-      setContacts(contactsRes.contacts);
+      setContacts((prev) => mergeContactUpdates(prev, contactsRes.contacts, before));
       setAuditLogs(logRes.logs);
     } catch {
       // ignore transient background refresh error
@@ -351,15 +366,7 @@ export function EchoRelayApp() {
   }, []);
 
   const upsertContact = useCallback((incoming: Contact) => {
-    setContacts((prev) => {
-      const idx = prev.findIndex((c) => c.id === incoming.id);
-      if (idx === -1) {
-        return [incoming, ...prev];
-      }
-      const next = [...prev];
-      next[idx] = incoming;
-      return next;
-    });
+    setContacts((prev) => mergeContactUpdates(prev, [incoming]));
   }, []);
 
   const upsertMemory = useCallback((incoming: Memory) => {
@@ -449,8 +456,9 @@ export function EchoRelayApp() {
       );
       if (!knownContact) {
         try {
+          const before = contactsRef.current;
           const { contacts: fresh } = await getContacts();
-          setContacts(fresh);
+          setContacts((prev) => mergeContactUpdates(prev, fresh, before));
         } catch {
           // ignore
         }

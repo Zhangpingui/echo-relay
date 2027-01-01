@@ -196,6 +196,13 @@ export class BridgeGateway implements ChannelAdapter {
     if (!conn || !conn.bridgeName || conn.socket.readyState !== 1 || conn.capabilities.ax_guard !== true) {
       return null;
     }
+    const health = this.getAxHealth();
+    const state = health?.continuity;
+    if (
+      (conn.continuityAware && !state) || health?.ownerMode === "conflict" ||
+      health?.status === "sidebar_unavailable" || state?.phase === "paused" ||
+      (state?.phase === "blocked" && state.reason !== "not_at_bottom")
+    ) return null;
     const live = conn.liveBindings.get(externalId);
     if (!live) return null;
     if (snapshot) {
@@ -535,7 +542,7 @@ export class BridgeGateway implements ChannelAdapter {
       this.connections.set(channelId, current);
       if (previous && previous.socket !== socket) {
         this.failPending(previous.socket);
-        if (previous.capabilities.ax_guard === true) this.options.onAxInterruption?.();
+        this.retireObservation(previous);
         previous.socket.close(1000, "Replaced by newer bridge connection");
       }
 
@@ -986,6 +993,14 @@ export class BridgeGateway implements ChannelAdapter {
     }
   }
 
+  private retireObservation(conn: ConnectedBridge): void {
+    if (conn.capabilities.ax_guard !== true) return;
+    this.options.onAxInterruption?.();
+    // A replacement socket may skip the offline channel state entirely.
+    // Its first healthy heartbeat must not keep the previous picker consent.
+    this.eventBus.emit({ type: "wecom.observation.changed", payload: { phase: null } });
+  }
+
   private handleDisconnect(channelId: string, socket: WebSocket): void {
     const active = this.connections.get(channelId);
     if (!active || active.socket !== socket) {
@@ -995,7 +1010,7 @@ export class BridgeGateway implements ChannelAdapter {
     this.connections.delete(channelId);
 
     this.failPending(socket);
-    if (active.capabilities.ax_guard === true) this.options.onAxInterruption?.();
+    this.retireObservation(active);
 
     const updated = this.repo.updateChannelStatus(channelId, "offline");
     if (updated) {

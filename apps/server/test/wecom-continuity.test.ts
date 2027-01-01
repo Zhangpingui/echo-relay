@@ -85,9 +85,9 @@ async function fixture(t: TestContext, approvalIdle?: () => boolean) {
     await srv.close();
   });
   await ws.connect();
-  const api = async (path: string, payload?: unknown, expected = 200) => {
+  const api = async (path: string, payload?: unknown, expected = 200, method = payload ? "POST" : "GET") => {
     const res = await fetch(base + "/api/v1/" + path, {
-      method: payload ? "POST" : "GET",
+      method,
       headers: {
         Authorization: "Bearer " + token,
         ...(payload ? { "Content-Type": "application/json" } : {}),
@@ -139,6 +139,66 @@ it("a same-size roster replacement invalidates stale binding evidence once, befo
   assert.deepEqual(updates, [{ phase: "watching", bindingsChanged: true }]);
   assert.deepEqual(ax.writes, []);
 });
+
+it("new automation grants require a verified sidebar while viewing history still permits binding", async (t) => {
+  const { api, ax, view, initial, srv, ws } = await fixture(t);
+  ax.chats[0].selected = true;
+  const id = initial.contact.id;
+  const rules = (enable: boolean, expected = 200) => api(
+    "contacts/" + id,
+    { replyMode: enable ? "auto" : "draft", autoWhitelist: enable },
+    expected,
+    "PATCH",
+  );
+  await rules(false);
+  view.paused = true;
+  assert.equal((await rules(true, 409)).errorCode, "AX_BINDING_STALE");
+  view.paused = false;
+  view.anchor = "draft";
+  await ws.pollOnce();
+  assert.equal((await rules(true, 409)).errorCode, "AX_BINDING_STALE");
+  assert.equal(srv.repo.getContactById(id)?.autoWhitelist, false);
+  view.anchor = "not_at_bottom";
+  await ws.pollOnce();
+  assert.equal((await rules(true)).contact.autoWhitelist, true);
+  await ws.disconnect();
+  assert.equal((await rules(false)).contact.autoWhitelist, false);
+  assert.equal((await rules(true, 409)).errorCode, "AX_BINDING_STALE");
+  assert.deepEqual(ax.writes, []);
+});
+
+for (const via of ["PATCH", "bind"] as const) {
+  it("revoking via " + via + " then re-enabling never revives a previous WeCom countdown", async (t) => {
+    const { srv, ws, ax, api, initial, bind } = await fixture(t);
+    const { id, externalId, displayName, disambiguationHint } = initial.contact;
+    ax.chats[0].selected = true;
+    await ws.pollOnce();
+    ax.arrive("你好");
+    assert.equal(await ws.pollOnce(), 1);
+    const [action] = srv.repo.listBufferingActions(id);
+    assert.ok(action);
+    if (via === "PATCH") {
+      const result = await api("contacts/" + id, { autoWhitelist: false }, 200, "PATCH");
+      assert.equal(result.contact.autoWhitelist, false);
+      assert.equal(result.contact.replyMode, "auto");
+    } else {
+      await api("channels/wecom-local/bind", {
+        externalId, displayName, disambiguationHint, replyMode: "draft", autoWhitelist: false,
+      });
+    }
+    const held = srv.repo.getPendingActionById(action.id)!;
+    assert.equal(held.status, "pending");
+    assert.equal(held.bufferSendAt, null);
+    assert.match(held.uncertaintyReason, /撤销/);
+    assert.equal((await bind(externalId)).contact.autoWhitelist, true);
+    await srv.orchestrator.autoSendBufferedAction(action.id);
+    assert.deepEqual(ax.writes, []);
+    assert.equal(srv.repo.getPendingActionById(action.id)?.status, "pending");
+    ax.arrive("早上好");
+    assert.equal(await ws.pollOnce(), 1);
+    assert.equal(srv.repo.listBufferingActions(id).length, 1);
+  });
+}
 
 it("the picker and approval refusal reflect a fresh selected-chat button probe without another poll", async (t) => {
   const { srv, ws, ax, api, initial, view, list } = await fixture(t);

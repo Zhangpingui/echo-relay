@@ -94,6 +94,67 @@ async function fixture(t: TestContext, dbPath = ":memory:") {
   return { ...server, ws, snapshot, list, bind, rebind, initial };
 }
 
+it("an open contact editor cannot enable automation on a vanished or changed binding", async (t) => {
+  const s = await fixture(t);
+  const current = await s.initial();
+  const patch = (payload: object) =>
+    s.app.inject({ method: "PATCH", url: "/api/v1/contacts/" + current.id, payload });
+  const off = { replyMode: "draft", autoWhitelist: false };
+  s.snapshot.contacts = [row("ax2_new")];
+  // Revocation stays available even when the old ID has left the sidebar.
+  assert.equal((await patch(off)).statusCode, 200);
+  const baseline = s.repo.getContactById(current.id);
+  for (const candidate of [
+    row("ax2_new"),
+    row(current.externalId, { disambiguation_hint: "其他组" }),
+    row(current.externalId, { chat_type: "group" }),
+  ]) {
+    s.snapshot.contacts = [candidate];
+    const denied = await patch({ ...auto, customInstructions: "不可部分生效" });
+    assert.equal(denied.statusCode, 409);
+    assert.equal(denied.json().errorCode, "AX_BINDING_STALE");
+    assert.deepEqual(s.repo.getContactById(current.id), baseline);
+  }
+  s.snapshot.contacts = [row(current.externalId)];
+  assert.equal((await patch(auto)).statusCode, 200);
+  assert.equal(s.repo.getContactById(current.id)?.autoWhitelist, true);
+  s.snapshot.ok = false;
+  assert.equal((await patch(off)).statusCode, 200);
+  assert.equal((await patch({ autoWhitelist: true })).statusCode, 409);
+  assert.equal(s.repo.getContactById(current.id)?.autoWhitelist, false);
+});
+
+it("an explicit revocation during a pending grant wins over the delayed sidebar reply", async (t) => {
+  const s = await fixture(t);
+  const current = await s.initial();
+  const revoke = () => s.repo.updateContact(current.id, { replyMode: "draft", autoWhitelist: false })!;
+  const previous = revoke();
+  let revoked: Contact | undefined;
+  s.ws.prependListener("message", (data) => {
+    if (JSON.parse(String(data)).type === "contacts.list") revoked = revoke();
+  });
+  const delayed = await s.app.inject({ method: "PATCH", url: "/api/v1/contacts/" + current.id, payload: auto });
+  assert.equal(delayed.statusCode, 409);
+  assert.ok(revoked && revoked.updatedAt > previous.updatedAt);
+  assert.deepEqual(s.repo.getContactById(current.id), revoked);
+});
+
+it("a revocation while verifying an automatic rebind keeps the profile and new chat separate", async (t) => {
+  const s = await fixture(t);
+  const current = await s.initial();
+  const profile = (await s.list()).profileIdByContactId[current.id];
+  s.snapshot.contacts = [row("ax2_new")];
+  s.ws.prependOnceListener("message", () => {
+    s.repo.updateContact(current.id, { replyMode: "draft", autoWhitelist: false });
+  });
+  const delayed = await s.rebind(current, "ax2_new", auto);
+  assert.equal(delayed.statusCode, 409);
+  assert.equal(delayed.json().errorCode, "AX_BINDING_STALE");
+  assert.equal(s.repo.getContactById(current.id)?.autoWhitelist, false);
+  assert.equal(s.repo.getContactByExternalId(channelId, "ax2_new"), null);
+  assert.equal((await s.list()).currentContactIdByProfileId[profile], current.id);
+});
+
 it("explicit rebind keeps a durable profile across restarts without transferring history or grants", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "ax-profile-"));
   deferCleanup(t, () => rmSync(dir, { recursive: true, force: true }));

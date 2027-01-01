@@ -11,6 +11,7 @@ const observationChanged = "echorelay:wecom-observation";
 // reason to ask the bridge again, never a claim that its window is ready.
 type WindowSignal = AxContinuity["phase"] | "reconnected" | null;
 type WindowChange = { phase: WindowSignal; reason?: AxContinuity["reason"]; bindingsChanged?: true };
+export type WeComWake = "observation" | "visible";
 
 export function notifyWeComWindow(change: WindowSignal | WindowChange, target: EventTarget = window) {
   const detail = change && typeof change === "object" ? change : { phase: change };
@@ -18,7 +19,7 @@ export function notifyWeComWindow(change: WindowSignal | WindowChange, target: E
 }
 
 export function observeWeComWindow(
-  refresh: () => void,
+  refresh: (why: WeComWake) => void,
   surface: "diagnostics" | "contacts" | "picker",
   target: EventTarget = window,
   page: EventTarget & { readonly hidden: boolean } = document,
@@ -26,8 +27,12 @@ export function observeWeComWindow(
   onScrollBlock?: (blocked: boolean) => void,
 ) {
   let suspended = false;
+  let observed = false;
   const visible = () => {
-    if (!page.hidden && !suspended) refresh();
+    if (page.hidden || suspended) return;
+    // Retain an observation received while hidden until the first visible read.
+    refresh(observed ? "observation" : "visible");
+    observed = false;
   };
   const changed = (event: Event) => {
     const { phase, reason, bindingsChanged } = (event as CustomEvent<WindowChange>).detail;
@@ -37,6 +42,7 @@ export function observeWeComWindow(
     // returns. Invalidate old consent immediately, including in a hidden tab.
     suspended = surface !== "diagnostics" && !scrollOnly && phase !== "watching" && phase !== "review"
       && phase !== "recovering" && phase !== "reconnected";
+    observed = !suspended;
     if (suspended) invalidate?.(phase === "paused" || phase === "blocked" ? phase : null);
     else {
       // A switch can replace every binding without changing phase or count.
