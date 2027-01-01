@@ -142,7 +142,10 @@ async function withSidecar(run, dbPath = database) {
       assert.equal(res.status, status, method + " " + path + " HTTP " + res.status + " " + (json.errorCode || ""));
       return json;
     };
-    await run(request, base);
+    const subscribe = () => fetch(base + "/api/v1/events/stream", {
+      headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(12000),
+    });
+    await run(request, base, subscribe);
   } finally {
     await stop(child, base, true);
   }
@@ -216,8 +219,8 @@ async function exercise() {
   assert.match(runtime[0], /^24\./);
   model.listen(0, local);
   await Promise.all([listening, once(model, "listening")]);
-  await withSidecar((request, base) => exerciseInstalledWeCom({
-    request, base, bridge, bridgeKey, until, dir,
+  await withSidecar((request, base, subscribe) => exerciseInstalledWeCom({
+    request, base, bridge, bridgeKey, until, dir, subscribe,
     modelUrl: "http://" + local + ":" + model.address().port + "/v1",
   }), join(dir, "wecom-install.db"));
   if (process.argv[3] === "--wecom-only") return;

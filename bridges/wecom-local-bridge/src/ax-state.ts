@@ -142,6 +142,7 @@ export class AxState {
   }
 
   private lastPollAt = 0;
+  private roster?: { ids: string; revision: string };
 
   getAxHealth(): AxHealth {
     const row = this.db
@@ -202,6 +203,17 @@ export class AxState {
          ORDER BY selected DESC, name ASC`,
       )
       .all() as unknown as Array<AxBinding & { selected: number }>;
+  }
+
+  // This random revision lives for one observed set of binding IDs. Do not
+  // derive it from contact data or refresh it on sorting, selection or unread.
+  bindingRevision(): string | undefined {
+    if (this.recovery.paused || !this.hasRecentSidebar()) return undefined;
+    const ids = this.db
+      .prepare("SELECT id FROM ax2_bindings WHERE observed=(SELECT tick FROM ax2_clock) ORDER BY id")
+      .all().map((row) => row.id).join("\n");
+    if (this.roster?.ids !== ids) this.roster = { ids, revision: randomUUID() };
+    return this.roster.revision;
   }
 
   lastConflictCount(): number {

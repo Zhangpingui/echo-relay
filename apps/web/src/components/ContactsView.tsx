@@ -241,7 +241,9 @@ export function ContactsView({
   const [liveChats, setLiveChats] = useState<WeComLiveChatsResponse | null>(null);
   const liveChatRequest = useRef(0);
   const interruptedThrough = useRef(0);
-  const [pickerWake, setPickerWake] = useState(false);
+  const [listWake, setListWake] = useState(false);
+  const [listSuspended, setListSuspended] = useState(false);
+  const contactsToReconcile = useRef(new Set<string>());
   const [pickerScrollBlock, setPickerScrollBlock] = useState<boolean | null>(null);
   const [freshListRevision, setFreshListRevision] = useState<number | null>(null);
   const [liveChatsLoading, setLiveChatsLoading] = useState<boolean>(false);
@@ -280,7 +282,11 @@ export function ContactsView({
   const bindingById = useMemo(() => {
     const evidence = liveChats && { ...liveChats, bridgeOnline: bridgeOnline && liveChats.bridgeOnline, axHealth };
     return new Map(contacts.map((contact) => {
-      const kind = contactBindingKind(contact, [], evidence);
+      // A fresh diagnostic may restrict a snapshot, never rehabilitate one
+      // whose own window or identity checks failed.
+      const original = contactBindingKind(contact, [], liveChats);
+      const kind = original === "bound" || original === "stale"
+        ? contactBindingKind(contact, [], evidence) : original;
       return [contact.id, !evidence && kind === "bound" ? "pending" : kind] as const;
     }));
   }, [bridgeOnline, axHealth, liveChats, contacts]);
@@ -290,18 +296,26 @@ export function ContactsView({
     : autoReplyHold(wecomLocalChannel, settings);
 
   const loadWeComLiveChats = useCallback(async (refresh = true) => {
+    if (document.hidden || listSuspended) return;
     const request = ++liveChatRequest.current;
-    setPickerWake(false);
+    setListWake(false);
     setPickerScrollBlock(null);
     setFreshListRevision(null);
     setLiveChatsLoading(true);
     setLiveChatsError(null);
     try {
       const res = await getWeComLiveChats(refresh);
-      if (request === liveChatRequest.current && request > interruptedThrough.current) {
-        setLiveChats(res);
-        if (refresh && res.ok) setFreshListRevision(request);
+      if (request !== liveChatRequest.current || request <= interruptedThrough.current) return;
+      // A write can finish after its sidebar was retired. Reconcile only
+      // those saved records, without applying the obsolete mutation result.
+      if (contactsToReconcile.current.size && !document.hidden) {
+        const { contacts: saved } = await getContacts();
+        if (request !== liveChatRequest.current || request <= interruptedThrough.current) return;
+        for (const row of saved) if (contactsToReconcile.current.has(row.id)) onContactUpdated(row);
+        contactsToReconcile.current.clear();
       }
+      setLiveChats(res);
+      if (refresh && res.ok) setFreshListRevision(request);
     } catch (err) {
       if (request !== liveChatRequest.current || request <= interruptedThrough.current) return;
       setLiveChats(discardWeComRows);
@@ -309,45 +323,60 @@ export function ContactsView({
     } finally {
       if (request === liveChatRequest.current) setLiveChatsLoading(false);
     }
-  }, []);
+  }, [listSuspended, onContactUpdated]);
 
   useEffect(() => {
+    interruptedThrough.current = liveChatRequest.current;
+    setFreshListRevision(null);
     if (!hasLocal) {
       liveChatRequest.current += 1;
       setLiveChatsLoading(false);
       setLiveChats(null);
+      setListSuspended(false);
+      setListWake(false);
       return;
     }
-    void loadWeComLiveChats(false);
-  }, [wecomLocalOnline, hasLocal, loadWeComLiveChats]);
+    setLiveChats(discardWeComRows);
+    setListWake(true);
+  }, [wecomLocalOnline, hasLocal]);
 
   const pickerIssue = liveChats?.bridgeOnline && !liveChats.ok ? weComPickerIssue(liveChats.errorCode) : null;
   const listState = liveChats?.axHealth?.continuity;
   const clipped = listState?.phase === "blocked" && listState.reason === "not_at_bottom";
   const readingHistory = pickerScrollBlock ?? clipped;
   useEffect(() => {
-    if (!pickerOpen) return;
-    const interrupt = (reason: "paused" | "blocked" | null) => {
+    if (!hasLocal) return;
+    const interrupt = (reason: "paused" | "blocked" | "bindings" | null) => {
       interruptedThrough.current = liveChatRequest.current;
-      setPickerWake(false);
+      setListWake(false);
+      setListSuspended(reason !== "bindings");
       setFreshListRevision(null);
       setLiveChats(discardWeComRows);
       setLiveChatsError(
-        reason === "paused"
-          ? "企微窗口已最小化或暂时不可读。请还原窗口并切到「消息」页，恢复后会自动刷新。"
-          : reason === "blocked"
-            ? "暂时无法核对当前会话。请先处理企微草稿或退出搜索，恢复后再核对目标。"
-            : "暂时失去企微窗口状态。重新连接后会刷新列表，请再次核对目标。",
+        reason === "bindings"
+          ? "企微会话列表已变化，请按最新列表重新核对绑定。"
+          : reason === "paused"
+            ? "企微窗口已最小化或暂时不可读。请还原窗口并切到「消息」页，恢复后会自动刷新。"
+            : reason === "blocked"
+              ? "暂时无法核对当前会话。请先处理企微草稿或退出搜索，恢复后再核对目标。"
+              : "暂时失去企微窗口状态。重新连接后会刷新列表，请再次核对目标。",
       );
     };
-    const scrollChanged = (blocked: boolean) => {
-      setPickerScrollBlock(blocked);
-      // Rebinding checks sidebar identities. Only the latest-message dialog
-      // needs a new list before it can ask for confirmation again.
-      if (blocked && !rebindFromId) setFreshListRevision(null);
+    const wake = () => {
+      setListSuspended(false);
+      setListWake(true);
     };
-    return observeWeComWindow(() => setPickerWake(true), "picker", window, document, interrupt, scrollChanged);
-  }, [pickerOpen, rebindFromId]);
+    const stop = observeWeComWindow(wake, "contacts", window, document, interrupt, setPickerScrollBlock);
+    return () => {
+      stop();
+      interruptedThrough.current = liveChatRequest.current;
+    };
+  }, [hasLocal]);
+
+  // Reading history invalidates intake consent, not a verified sidebar pair.
+  useEffect(() => {
+    if (pickerScrollBlock && !rebindFromId) setFreshListRevision(null);
+  }, [pickerScrollBlock, rebindFromId]);
 
   const refreshIntake = !readingHistory && !rebindFromId && liveChats?.ok && (!freshListRevision || clipped) &&
     liveChats.chats.some((item) => item.selected && item.chatType === "direct" && item.boundContactId && item.hasMessages === false);
@@ -355,19 +384,24 @@ export function ContactsView({
   // Coalesce focus, visibility and restore events. An in-flight read or bind
   // settles first, but can never reinstate the invalidated list.
   useEffect(() => {
-    if (!pickerWake || liveChatsLoading || bindingExternalId) return;
-    setPickerWake(false);
-    if (!pickerOpen || !wecomLocalOnline || document.hidden) return;
-    if (refreshIntake || pickerIssue?.retryOnFocus || liveChatRequest.current === interruptedThrough.current) {
-      void loadWeComLiveChats(true);
+    if (!listWake || listSuspended || liveChatsLoading || bindingExternalId || savingId || (!showLocal && !pickerOpen)) return;
+    setListWake(false);
+    if (document.hidden) return;
+    if (liveChatRequest.current === interruptedThrough.current ||
+        (pickerOpen && wecomLocalOnline && (refreshIntake || pickerIssue?.retryOnFocus))) {
+      void loadWeComLiveChats(pickerOpen && wecomLocalOnline);
     }
-  }, [pickerWake, pickerOpen, pickerIssue?.retryOnFocus, refreshIntake, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
+  }, [listWake, listSuspended, showLocal, pickerOpen, pickerIssue?.retryOnFocus, refreshIntake,
+    wecomLocalOnline, liveChatsLoading, bindingExternalId, savingId, loadWeComLiveChats]);
 
   const openWeComPicker = (source?: Contact) => {
     setRebindFromId(source?.id ?? null);
     setPickerQuery(source?.displayName ?? "");
     setPickerOpen(true);
-    void loadWeComLiveChats(true);
+    interruptedThrough.current = liveChatRequest.current;
+    setFreshListRevision(null);
+    setLiveChats(discardWeComRows);
+    setListWake(true);
   };
 
   const handleBindLiveChat = (item: WeComLiveChatItem, replyMode: ReplyMode, autoWhitelist: boolean) =>
@@ -378,10 +412,16 @@ export function ContactsView({
 
   const bindContact = async (request: BindWeComContactRequest) => {
     const revision = liveChatRequest.current;
-    if (revision <= interruptedThrough.current || !wecomLocalOnline) return;
+    if (revision <= interruptedThrough.current || !wecomLocalOnline || !liveChats?.ok ||
+        (request.rebindFromContactId && revision !== freshListRevision)) return;
     setBindingExternalId(request.externalId);
     try {
       const { contact, profileId } = await bindWeComContact(request);
+      if (revision <= interruptedThrough.current || revision !== liveChatRequest.current) {
+        contactsToReconcile.current.add(contact.id);
+        if (request.rebindFromContactId) contactsToReconcile.current.add(request.rebindFromContactId);
+        return;
+      }
       onContactUpdated(contact);
       resetRowDraft(contact.id);
       if (request.rebindFromContactId) {
@@ -429,6 +469,7 @@ export function ContactsView({
         "success",
       );
     } catch (err) {
+      if (revision <= interruptedThrough.current || revision !== liveChatRequest.current) return;
       const msg = err instanceof Error ? err.message : "绑定企微联系人失败";
       onNotify(msg, "error");
       if (revision > interruptedThrough.current) void loadWeComLiveChats(true);
@@ -635,7 +676,8 @@ export function ContactsView({
   const handleSaveRow = async (contact: Contact) => {
     const draft = getRowDraft(contact);
     const binding = bindingById.get(contact.id);
-    if (binding && binding !== "bound") return;
+    const revision = liveChatRequest.current;
+    if (binding && (binding !== "bound" || revision <= interruptedThrough.current)) return;
     const modeChanged = draft.replyMode !== contact.replyMode || draft.autoWhitelist !== contact.autoWhitelist;
     const body: UpdateContactRequest = {
       relationTag: draft.relationTag,
@@ -648,6 +690,10 @@ export function ContactsView({
     setSavingId(contact.id);
     try {
       const { contact: updated } = await updateContact(contact.id, body);
+      if (binding && revision <= interruptedThrough.current) {
+        contactsToReconcile.current.add(contact.id);
+        return;
+      }
       onContactUpdated(updated);
       if (binding === "bound") {
         const profile = liveChats?.profileIdByContactId?.[updated.id];
@@ -813,9 +859,10 @@ export function ContactsView({
             </p>
           )}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-neutral-500">
-            <span>{liveChatsError || pickerIssue?.title || "档案与绑定分开保存。会话暂时不可见时，原规则保留待核对。"}</span>
+            <span>{liveChatsError || (liveChatsLoading ? "正在核对企微会话列表…" : pickerIssue?.title)
+              || "档案与绑定分开保存。会话暂时不可见时，原规则保留待核对。"}</span>
             <button type="button" className="btn-ghost py-1 text-[12px]"
-              disabled={liveChatsLoading || !!bindingExternalId || !!savingId}
+              disabled={listSuspended || liveChatsLoading || !!bindingExternalId || !!savingId}
               onClick={() => void loadWeComLiveChats(true)}>
               <RefreshCw className={`h-3 w-3 ${liveChatsLoading ? "animate-spin" : ""}`} /> 刷新绑定
             </button>
@@ -1398,7 +1445,7 @@ export function ContactsView({
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={liveChatsLoading || bindingExternalId !== null}
+                  disabled={listSuspended || liveChatsLoading || bindingExternalId !== null}
                   onClick={() => void loadWeComLiveChats(true)}
                   className="btn-secondary py-1 text-[12px]"
                 >

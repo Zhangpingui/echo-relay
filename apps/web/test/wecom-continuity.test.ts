@@ -605,6 +605,59 @@ it("restoring a picker while another chat is offscreen does not wait for all rea
   stop();
 });
 
+it("a same-phase identity change retires both contact and picker evidence before the next read", () => {
+  for (const surface of ["contacts", "picker"] as const) {
+    const events = new EventTarget();
+    const page = Object.assign(new EventTarget(), { hidden: false });
+    const active = { ...snapshot, chats: [{ ...target, externalId: source.externalId, boundContactId: source.id }],
+      activeExternalIds: [source.externalId], staleBoundContactIds: [] };
+    let evidence: WeComLiveChatsResponse | null = active;
+    const calls: string[] = [];
+    const stop = observeWeComWindow(
+      () => calls.push(contactBindingKind(source, [], evidence) ?? "missing"),
+      surface, events, page, (reason) => {
+        calls.push(reason ?? "offline");
+        evidence = discardWeComRows(evidence);
+      },
+    );
+    notifyWeComWindow({ phase: "watching" }, events);
+    notifyWeComWindow({ phase: "watching", bindingsChanged: true }, events);
+    assert.deepEqual(calls, ["bound", "bindings", "pending"]);
+    assert.deepEqual(evidence?.profileIdByContactId, active.profileIdByContactId);
+    assert.equal(contactBindingKind(source, [], snapshot), "stale");
+    stop();
+  }
+});
+
+it("changed bindings discard consent while hidden, suspended or clipped, with no early reads", () => {
+  for (const surface of ["contacts", "picker"] as const) {
+    const events = new EventTarget();
+    const page = Object.assign(new EventTarget(), { hidden: true });
+    let evidence: WeComLiveChatsResponse | null = snapshot;
+    const calls: string[] = [];
+    const stop = observeWeComWindow(() => calls.push("read"), surface, events, page, (reason) => {
+      evidence = discardWeComRows(evidence);
+      calls.push(reason ?? "offline");
+    });
+    notifyWeComWindow({ phase: "recovering", bindingsChanged: true }, events);
+    assert.equal(weComRebindRequest(source, evidence!, weComRebindKey(source, target)), null);
+    assert.deepEqual(calls, ["bindings"]);
+    page.hidden = false;
+    page.dispatchEvent(new Event("visibilitychange"));
+    notifyWeComWindow({ phase: "paused", bindingsChanged: true }, events);
+    events.dispatchEvent(new Event("focus"));
+    notifyWeComWindow({ phase: "blocked", reason: "user_draft", bindingsChanged: true }, events);
+    page.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(calls, ["bindings", "read", "paused", "blocked"]);
+    notifyWeComWindow({ phase: "blocked", reason: "not_at_bottom", bindingsChanged: true }, events);
+    assert.deepEqual(calls.slice(-2), ["bindings", "read"]);
+    stop();
+    const count = calls.length;
+    notifyWeComWindow({ phase: "watching", bindingsChanged: true }, events);
+    assert.equal(calls.length, count);
+  }
+});
+
 it("a scroll-only block wakes a failed picker without treating the sidebar as unavailable", () => {
   const target = new EventTarget();
   const page = Object.assign(new EventTarget(), { hidden: false });

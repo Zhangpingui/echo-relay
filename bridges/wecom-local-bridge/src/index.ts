@@ -81,6 +81,7 @@ export interface WeComSendResult {
 export interface WeComTransport {
   readonly axGuard?: boolean;
   getAxHealth?(): AxHealth;
+  getBindingRevision?(): string | undefined;
   pendingInbound?(): BridgeMessageReceivedFrame[];
   confirmInbound?(eventId: string): void;
   interruptConnection?(): void;
@@ -1246,12 +1247,15 @@ export class WeComLocalBridge {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     try {
       const health = this.ws === this.guardedSocket ? this.transport.getAxHealth?.() : undefined;
-      const key = JSON.stringify(health);
+      const revision = health?.continuity ? this.transport.getBindingRevision?.() : undefined;
+      const key = JSON.stringify([health, revision]);
       if (onlyChanged && key === this.lastHealth) return;
       const hb: BridgeHeartbeatFrame = {
         type: "bridge.heartbeat",
         ts: new Date().toISOString(),
-        stats: health ? { ax_health: health } : { idempotencyCacheSize: this.idempotencyStore.size },
+        stats: health
+          ? { ax_health: health, ax_bindings_revision: revision }
+          : { idempotencyCacheSize: this.idempotencyStore.size },
       };
       this.ws.send(JSON.stringify(hb));
       this.lastHealth = key;

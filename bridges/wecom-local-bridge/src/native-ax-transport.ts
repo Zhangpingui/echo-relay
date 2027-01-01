@@ -351,6 +351,9 @@ export class NativeAxWeComTransport implements WeComTransport {
   async drain(): Promise<void> {
     await this.axLock;
   }
+  getBindingRevision(): string | undefined {
+    return this.conflict() ? undefined : this.state.bindingRevision();
+  }
   getAxHealth(): AxHealth {
     const health = this.state.getAxHealth();
     if (!this.ownerMode) return health;

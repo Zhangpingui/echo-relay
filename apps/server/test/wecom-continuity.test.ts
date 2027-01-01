@@ -113,6 +113,33 @@ async function fixture(t: TestContext, approvalIdle?: () => boolean) {
   return { srv, ws, ax, view, api, list, bind, initial, transport };
 }
 
+it("a same-size roster replacement invalidates stale binding evidence once, before the next picker request", async (t) => {
+  const { srv, ws, ax, list, initial, api } = await fixture(t);
+  const old = initial.contact.externalId;
+  assert.ok(srv.bridgeGateway.getVerifiedLiveBinding(old));
+  const updates: unknown[] = [];
+  t.after(srv.eventBus.subscribe((e) => {
+    if (e.type === "wecom.observation.changed") updates.push(e.payload);
+  }));
+  ax.context = "replacement-with-private-identity";
+  await ws.pollOnce();
+  for (let i = 0; i < 100 && !updates.length; i++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(updates, [{ phase: "watching", bindingsChanged: true }]);
+  assert.equal(srv.bridgeGateway.getVerifiedLiveBinding(old), null);
+  const diagnostics = await api("channels/wecom-local/diagnostics");
+  assert.doesNotMatch(JSON.stringify(diagnostics.axHealth), /revision|ax2_|private-identity|小甲/i);
+  const fresh = (await list()).chats[0];
+  assert.notEqual(fresh.externalId, old);
+  assert.ok(srv.bridgeGateway.getVerifiedLiveBinding(fresh.externalId));
+  ax.chats[0].selected = true;
+  await ws.pollOnce();
+  await ws.pollOnce();
+  await list();
+  assert.deepEqual(updates, [{ phase: "watching", bindingsChanged: true }]);
+  assert.deepEqual(ax.writes, []);
+});
+
 it("the picker and approval refusal reflect a fresh selected-chat button probe without another poll", async (t) => {
   const { srv, ws, ax, api, initial, view, list } = await fixture(t);
   ax.chats[0].selected = true;

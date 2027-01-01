@@ -22,6 +22,35 @@ function rig(t: TestContext, dryRun = true) {
   return { ax, tr };
 }
 
+it("the roster revision tracks visible binding identities without exposing the roster or watching previews", async (t) => {
+  const { ax, tr } = rig(t);
+  assert.equal(tr.getBindingRevision(), undefined);
+  ax.chats = [chat("甲", 0, true), chat("乙")];
+  const initial = await tr.listLiveBindings();
+  const rev = tr.getBindingRevision()!;
+  assert.match(rev, /^[a-f0-9-]{36}$/);
+  assert.ok(initial.contacts.every((item) => !item.external_id.includes(rev)));
+  const before = ax.calls.length;
+  assert.equal(tr.getBindingRevision(), rev);
+  assert.equal(ax.calls.length, before);
+  ax.chats[0].selected = false;
+  ax.chats[1].selected = true;
+  ax.chats[1].preview = "private-preview";
+  ax.chats[1].unread_count = 3;
+  ax.chats.reverse();
+  await tr.listLiveBindings();
+  assert.equal(tr.getBindingRevision(), rev);
+  ax.chats[0].subtitle = "新部门";
+  await tr.listLiveBindings();
+  const changed = tr.getBindingRevision()!;
+  assert.notEqual(changed, rev);
+  ax.chats.pop();
+  await tr.listLiveBindings();
+  assert.notEqual(tr.getBindingRevision(), changed);
+  assert.deepEqual(ax.writes, []);
+  assert.ok(ax.calls.every(([op]) => op === "chats"));
+});
+
 it("proactive live bindings list visible unambiguous chats without switching UI or consuming unreads", async (t) => {
   const { ax, tr } = rig(t, false);
   ax.chats = [

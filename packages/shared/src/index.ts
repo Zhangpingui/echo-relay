@@ -940,7 +940,8 @@ export type ServerSseEvent =
   | { type: "channel.updated"; payload: Channel }
   | {
       type: "wecom.observation.changed";
-      payload: { phase: AxContinuity["phase"] | null; reason?: AxContinuity["reason"] };
+      // Invalidate a rendered roster without publishing names or identifiers.
+      payload: { phase: AxContinuity["phase"] | null; reason?: AxContinuity["reason"]; bindingsChanged?: true };
     }
   | { type: "settings.updated"; payload: SystemSettings }
   | { type: "work.updated"; payload: { workItemId?: string; reason: string; ts: string } }

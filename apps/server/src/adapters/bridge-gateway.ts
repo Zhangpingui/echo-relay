@@ -122,6 +122,7 @@ interface ConnectedBridge {
   genericTargets: Map<string, string>;
   // Live ax2_* bindings attested by the current authenticated ax_guard bridge socket.
   liveBindings: Map<string, LiveWeComBinding>;
+  bindingRevision?: string;
   // The bridge can acknowledge durable capture before the first event arrives.
   awaitingReviewInput: Set<string>;
   continuityAware?: boolean;
@@ -602,6 +603,18 @@ export class BridgeGateway implements ChannelAdapter {
           : undefined;
         const observation = current.axHealth?.value.continuity;
         const phase = observation?.phase;
+        // The anonymous revision travels on this socket only. Never include
+        // it in public health, event payloads, logs or persistent config.
+        const revision = frame.stats?.ax_bindings_revision;
+        let bindingsChanged = false;
+        if (
+          observation && phase !== "paused" &&
+          typeof revision === "string" &&
+          /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(revision)
+        ) {
+          bindingsChanged = current.bindingRevision !== undefined && current.bindingRevision !== revision;
+          current.bindingRevision = revision;
+        }
         if (
           (previousPhase !== phase && (phase === "paused" || phase === "blocked")) ||
           parsedHealth.data?.ownerMode === "conflict"
@@ -610,6 +623,7 @@ export class BridgeGateway implements ChannelAdapter {
         }
         if (
           !current.axHealth ||
+          bindingsChanged ||
           phase === "paused" ||
           parsedHealth.data?.status === "sidebar_unavailable" ||
           parsedHealth.data?.status === "identity_conflict" ||
@@ -621,7 +635,8 @@ export class BridgeGateway implements ChannelAdapter {
         // timestamp alone must not trigger another diagnostics round trip.
         if (
           channelId === "wecom-local" &&
-          (previousPhase !== phase ||
+          (bindingsChanged ||
+            previousPhase !== phase ||
             previous?.reason !== observation?.reason ||
             !!previous?.passiveVerifiedAt !== !!observation?.passiveVerifiedAt)
         ) {
@@ -630,7 +645,10 @@ export class BridgeGateway implements ChannelAdapter {
           const payload = phase === "blocked" && observation?.reason === "not_at_bottom"
             ? { phase, reason: observation.reason }
             : { phase: phase ?? null };
-          this.eventBus.emit({ type: "wecom.observation.changed", payload });
+          this.eventBus.emit({
+            type: "wecom.observation.changed",
+            payload: bindingsChanged ? { ...payload, bindingsChanged: true } : payload,
+          });
         }
       }
       const channel = this.repo.updateChannelStatus(channelId, "online", frame.ts || now);

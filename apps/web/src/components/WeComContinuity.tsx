@@ -10,7 +10,7 @@ const observationChanged = "echorelay:wecom-observation";
 // The browser can miss a transition while SSE is down. A reconnect is a
 // reason to ask the bridge again, never a claim that its window is ready.
 type WindowSignal = AxContinuity["phase"] | "reconnected" | null;
-type WindowChange = { phase: WindowSignal; reason?: AxContinuity["reason"] };
+type WindowChange = { phase: WindowSignal; reason?: AxContinuity["reason"]; bindingsChanged?: true };
 
 export function notifyWeComWindow(change: WindowSignal | WindowChange, target: EventTarget = window) {
   const detail = change && typeof change === "object" ? change : { phase: change };
@@ -19,10 +19,10 @@ export function notifyWeComWindow(change: WindowSignal | WindowChange, target: E
 
 export function observeWeComWindow(
   refresh: () => void,
-  surface: "diagnostics" | "picker",
+  surface: "diagnostics" | "contacts" | "picker",
   target: EventTarget = window,
   page: EventTarget & { readonly hidden: boolean } = document,
-  invalidate?: (reason: "paused" | "blocked" | null) => void,
+  invalidate?: (reason: "paused" | "blocked" | "bindings" | null) => void,
   onScrollBlock?: (blocked: boolean) => void,
 ) {
   let suspended = false;
@@ -30,15 +30,20 @@ export function observeWeComWindow(
     if (!page.hidden && !suspended) refresh();
   };
   const changed = (event: Event) => {
-    const { phase, reason } = (event as CustomEvent<WindowChange>).detail;
+    const { phase, reason, bindingsChanged } = (event as CustomEvent<WindowChange>).detail;
     const scrollOnly = phase === "blocked" && reason === "not_at_bottom";
     onScrollBlock?.(scrollOnly);
     // Other conversations may still need a read even after the sidebar
     // returns. Invalidate old consent immediately, including in a hidden tab.
-    suspended = surface === "picker" && !scrollOnly && phase !== "watching" && phase !== "review"
+    suspended = surface !== "diagnostics" && !scrollOnly && phase !== "watching" && phase !== "review"
       && phase !== "recovering" && phase !== "reconnected";
     if (suspended) invalidate?.(phase === "paused" || phase === "blocked" ? phase : null);
-    else visible();
+    else {
+      // A switch can replace every binding without changing phase or count.
+      // Retire evidence even if this window won't be visible until later.
+      if (bindingsChanged) invalidate?.("bindings");
+      visible();
+    }
   };
   target.addEventListener(observationChanged, changed);
   target.addEventListener("focus", visible);
@@ -84,13 +89,22 @@ export function useWeComDiagnostics(enabled: boolean, selected?: PendingAction) 
       setLoading(false);
       return;
     }
+    // A native window wake can deliver focus, visibility and an observation
+    // together. Keep manual approval checks separate from these passive reads.
+    let queued = false;
     const readVisible = () => {
-      if (!document.hidden) void refresh();
+      if (document.hidden || queued) return;
+      queued = true;
+      queueMicrotask(() => {
+        if (queued && !document.hidden) void refresh();
+        queued = false;
+      });
     };
     readVisible();
     const timer = window.setInterval(readVisible, 30_000);
     const stop = observeWeComWindow(readVisible, "diagnostics");
     return () => {
+      queued = false;
       sequence.current += 1;
       window.clearInterval(timer);
       stop();

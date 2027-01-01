@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey, until, dir, modelUrl }) {
+export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey, until, dir, modelUrl, subscribe }) {
   assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.notEqual(process.env.ECHORELAY_RUN_WECOM_BRIDGE_CLI, "true");
   const { NativeAxWeComTransport, WeComLocalBridge } = await import(pathToFileURL(bridge).href);
@@ -205,7 +205,24 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.equal(await action("buffering"), undefined);
     assert.equal((await action("pending")).id, heldAuto.id);
     await request("POST", "/actions/" + heldAuto.id + "/reject", { reason: "安装演练已核对" });
+    // No unread, phase or row count change. A picker with an open confirmation
+    // must receive the invalidation before making its next list request.
+    const events = await subscribe();
+    assert.equal(events.status, 200);
     epoch = "fixture-two";
+    assert.equal(await client.pollOnce(), 0);
+    let partial = "", changed;
+    for await (const chunk of events.body.pipeThrough(new TextDecoderStream())) {
+      const frames = (partial + chunk).split("\n\n");
+      partial = frames.pop();
+      for (const frame of frames) {
+        if (!frame.startsWith("data: ")) continue;
+        const event = JSON.parse(frame.slice(6));
+        if (event.type === "wecom.observation.changed" && event.payload.bindingsChanged) changed = event.payload;
+      }
+      if (changed) break;
+    }
+    assert.deepEqual(changed, { phase: "watching", bindingsChanged: true });
     const replacement = await list();
     assert.notEqual(replacement.externalId, first.externalId);
     const renewed = await request("POST", api + "/bind", {
@@ -223,7 +240,7 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.equal(sends.length, 2);
     console.log(
       "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist" +
-        ", two pre-write holds, stale and unversioned approvals blocked" +
+        ", two pre-write holds, stale and unversioned approvals blocked, anonymous roster change via SSE" +
         (process.platform === "darwin" ? ", missing button held before write" : ""),
     );
   } finally {
