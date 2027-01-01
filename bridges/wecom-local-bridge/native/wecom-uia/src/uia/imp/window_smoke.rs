@@ -6,7 +6,10 @@ use std::sync::mpsc;
 use std::time::Instant;
 use windows::core::VARIANT;
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_NamePropertyId};
+use windows::Win32::UI::Accessibility::{
+    IUIAutomationWindowPattern, TreeScope_Descendants, UIA_NamePropertyId, UIA_WindowPatternId,
+    WindowVisualState_Normal,
+};
 
 struct Fixture(Child);
 impl Drop for Fixture {
@@ -48,6 +51,161 @@ fn check_rows(rows: &[WatchRow]) {
     );
 }
 
+// The fixture supplies its own identity check, so this test never enumerates
+// desktop applications, opens WXWork or obtains a production send capability.
+// The real guard, UIA field discovery, bubble parser and echo proof are used.
+struct FixtureUi<'a> {
+    pid: u32,
+    hwnd: HWND,
+    uia: &'a IUIAutomation,
+    root: &'a IUIAutomationElement,
+    list: &'a PaneContainer,
+    frame: Rect,
+    bottom: BottomCheck,
+    writes: u32,
+    presses: u32,
+}
+
+const REPLY: &str = "Echo sample";
+
+impl FixtureUi<'_> {
+    fn field(&self) -> IUIAutomationElement {
+        find_composer(
+            self.uia,
+            self.root,
+            self.frame,
+            Some(self.list),
+            ComposerMode::Write,
+        )
+        .expect("fixture field")
+    }
+
+    fn send_button(&self) -> IUIAutomationElement {
+        find_send_button(
+            self.uia,
+            self.root,
+            self.frame,
+            rect_of(&self.field()).unwrap(),
+        )
+        .expect("unique fixture button")
+    }
+
+    fn invoke(&self, button: &IUIAutomationElement) {
+        assert_eq!(control_type_of(button), UIA_ButtonControlTypeId.0);
+        assert_eq!(is_enabled_of(button), Some(true));
+        unsafe {
+            assert_eq!(button.CurrentProcessId().unwrap() as u32, self.pid);
+            let action: IUIAutomationInvokePattern =
+                button.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
+            check_owner(self.hwnd, self.pid);
+            assert!(!IsIconic(self.hwnd).as_bool());
+            action.Invoke().unwrap();
+        }
+    }
+
+    fn fixture_action(&self, label: &str) {
+        let button = unsafe {
+            let cond = self
+                .uia
+                .CreatePropertyCondition(UIA_NamePropertyId, &VARIANT::from(label))
+                .unwrap();
+            self.root.FindFirst(TreeScope_Descendants, &cond).unwrap()
+        };
+        self.invoke(&button);
+    }
+}
+
+impl AxControls for FixtureUi<'_> {
+    fn may_act(&mut self) -> bool {
+        check_owner(self.hwnd, self.pid);
+        !unsafe { IsIconic(self.hwnd) }.as_bool() && rect_of(self.root) == Some(self.frame)
+    }
+
+    fn selected(&mut self) -> Option<AxTarget> {
+        let rows = sidebar_metadata(self.uia, self.list, self.frame, 3, true)?;
+        check_rows(&rows);
+        Some(AxTarget {
+            context: "fixture".into(),
+            name: rows[0].name.clone(),
+            subtitle: rows[0].subtitle.clone(),
+        })
+    }
+
+    fn select(&mut self, _: &AxTarget) -> bool {
+        panic!("a fixture must never switch chats")
+    }
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_millis(75));
+    }
+    fn composer(&mut self) -> Option<String> {
+        value_of(&self.field())
+    }
+    fn has_button(&mut self) -> bool {
+        // Like production, permit a disabled button while the composer is empty.
+        self.send_button();
+        true
+    }
+
+    fn sample(&mut self, target: &AxTarget) -> Option<AxObservation> {
+        let header = read_chat_header(self.uia, self.root, self.frame, Some(self.list), true);
+        let pane = message_pane(self.uia, self.root, self.frame, Some(self.list), true)
+            .expect("unique message list");
+        let (messages, partial) = parse_messages(
+            self.uia,
+            &pane,
+            self.frame,
+            &target.name,
+            20,
+            false,
+            true,
+            &mut self.bottom,
+        )
+        .unwrap_or_else(|| panic!("message proof failed: {:?}", self.bottom.issue));
+        let at_bottom = self
+            .bottom
+            .confirm(self.uia, self.root, self.frame, self.list);
+        assert!(!partial && at_bottom, "bottom: {:?}", self.bottom.issue);
+        Some(AxObservation {
+            target: target.clone(),
+            header,
+            at_bottom,
+            messages,
+            partial,
+            scope: ObservationScope::Full,
+        })
+    }
+
+    fn write(&mut self, text: &str) -> bool {
+        assert_eq!(text, REPLY);
+        assert_eq!(self.writes, 0);
+        let field = self.field();
+        assert_eq!(value_of(&field).as_deref(), Some(""));
+        assert!(self
+            .bottom
+            .confirm(self.uia, self.root, self.frame, self.list));
+        unsafe {
+            assert_eq!(field.CurrentProcessId().unwrap() as u32, self.pid);
+            let value: IUIAutomationValuePattern =
+                field.GetCurrentPatternAs(UIA_ValuePatternId).unwrap();
+            assert!(self.may_act());
+            value.SetValue(&BSTR::from(text)).unwrap();
+        }
+        self.writes += 1;
+        true
+    }
+
+    fn press(&mut self) -> bool {
+        assert_eq!(self.presses, 0);
+        assert_eq!(self.composer().as_deref(), Some(REPLY));
+        assert!(self
+            .bottom
+            .confirm(self.uia, self.root, self.frame, self.list));
+        self.invoke(&self.send_button());
+        self.presses += 1;
+        true
+    }
+}
+
 fn inspect(pid: u32, hwnd: HWND) {
     check_owner(hwnd, pid);
     let _com = ComGuard::init().unwrap();
@@ -81,36 +239,50 @@ fn inspect(pid: u32, hwnd: HWND) {
         "Alpha"
     );
     assert!(watch_composer(&uia, &root, frame, &list) == WatchComposer::Draft);
-    let pane = message_pane(&uia, &root, frame, Some(&list), true).expect("unique message list");
-    let mut bottom = BottomCheck::default();
-    let (messages, partial) =
-        parse_messages(&uia, &pane, frame, "Alpha", 20, false, true, &mut bottom)
-            .unwrap_or_else(|| panic!("message proof failed: {:?}", bottom.issue));
-    assert!(
-        !partial && bottom.confirm(&uia, &root, frame, &list),
-        "bottom: {:?}",
-        bottom.issue
-    );
-    let bubbles: Vec<_> = messages
+    let mut ui = FixtureUi {
+        pid,
+        hwnd,
+        uia: &uia,
+        root: &root,
+        list: &list,
+        frame,
+        bottom: BottomCheck::default(),
+        writes: 0,
+        presses: 0,
+    };
+    let target = ui.selected().unwrap();
+    let initial = guarded_read(&mut ui, &target, true, false).unwrap();
+    let bubbles: Vec<_> = initial
+        .messages
         .iter()
         .map(|m| (m.direction.as_str(), m.text.as_str()))
         .collect();
-    assert_eq!(bubbles, [("inbound", "Incoming"), ("outbound", "Outgoing")]);
-
-    // Invoke only the fixture's own minimize control. Never switch focus or send input.
-    unsafe {
-        let label = VARIANT::from("Minimize fixture");
-        let condition = uia
-            .CreatePropertyCondition(UIA_NamePropertyId, &label)
-            .unwrap();
-        let button = root.FindFirst(TreeScope_Descendants, &condition).unwrap();
-        assert_eq!(button.CurrentProcessId().unwrap() as u32, pid);
-        assert_eq!(control_type_of(&button), UIA_ButtonControlTypeId.0);
-        let invoke: IUIAutomationInvokePattern =
-            button.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
-        check_owner(hwnd, pid);
-        invoke.Invoke().unwrap();
+    assert_eq!(bubbles, [("outbound", "Outgoing"), ("inbound", "Incoming")]);
+    let token = initial.tail_token();
+    assert!(!token.is_empty());
+    let send = |ui: &mut FixtureUi| guarded_send(ui, &target, &token, REPLY, false, true);
+    assert_eq!(send(&mut ui).state, "not_attempted");
+    assert_eq!(ui.composer().as_deref(), Some("Fixture draft"));
+    assert_eq!((ui.writes, ui.presses), (0, 0));
+    ui.fixture_action("Reset fixture");
+    let reset = Instant::now() + Duration::from_secs(3);
+    while ui.composer().as_deref() != Some("") {
+        assert!(
+            Instant::now() < reset,
+            "fixture did not clear its own draft"
+        );
+        ui.pause();
     }
+    let result = send(&mut ui);
+    assert_eq!(result.state, "local_visible", "{}", result.code);
+    assert_eq!(send(&mut ui).state, "not_attempted");
+    let after = guarded_read(&mut ui, &target, true, false).unwrap();
+    assert!(after.confirms(&initial, REPLY));
+    assert_eq!(after.messages.len(), 3);
+    assert_eq!((ui.writes, ui.presses), (1, 1));
+    assert_eq!(ui.composer().as_deref(), Some(""));
+    eprintln!("WPF fixture: draft preserved, one UIA write, one invoke, one local echo, stale replay blocked");
+    ui.fixture_action("Minimize fixture");
     let deadline = Instant::now() + Duration::from_secs(3);
     while !unsafe { IsIconic(hwnd) }.as_bool() {
         assert!(Instant::now() < deadline, "fixture failed to minimize");
@@ -141,6 +313,38 @@ fn inspect(pid: u32, hwnd: HWND) {
         unsafe { IsIconic(hwnd) }.as_bool(),
         "metadata inspection restored the fixture"
     );
+    assert_eq!(send(&mut ui).state, "not_attempted");
+    // Only the test harness restores its own window, after observing that
+    // neither metadata inspection nor the guard unminimized it.
+    unsafe {
+        let window: IUIAutomationWindowPattern =
+            root.GetCurrentPatternAs(UIA_WindowPatternId).unwrap();
+        check_owner(hwnd, pid);
+        assert!(IsIconic(hwnd).as_bool());
+        window
+            .SetWindowVisualState(WindowVisualState_Normal)
+            .unwrap();
+    }
+    let normal_deadline = Instant::now() + Duration::from_secs(4);
+    while !ui.may_act()
+        || message_pane(&uia, &root, frame, Some(&list), true).is_none_or(|p| p.row_count != 4)
+    {
+        assert!(Instant::now() < normal_deadline, "fixture did not restore");
+        ui.pause();
+    }
+    let recovered = guarded_read(&mut ui, &target, true, false).unwrap();
+    assert_eq!(recovered.messages.len(), 4);
+    assert_eq!(&recovered.keys()[..3], after.keys().as_slice());
+    assert_eq!(recovered.messages[3].direction, "inbound");
+    assert_eq!(recovered.messages[3].text, "While minimized");
+    assert_ne!(recovered.tail_token(), token);
+    assert_eq!(
+        guarded_read(&mut ui, &target, true, false).unwrap().keys(),
+        recovered.keys()
+    );
+    assert_eq!(send(&mut ui).state, "not_attempted");
+    assert_eq!((ui.writes, ui.presses), (1, 1));
+    eprintln!("WPF restore: one new incoming bubble, stable second read, no additional write");
 }
 
 #[test]
@@ -180,8 +384,8 @@ fn wpf_window_smoke() {
         inspect(pid, HWND(address as *mut _));
         let _ = done.send(());
     });
-    if wait.recv_timeout(Duration::from_secs(20)) == Err(mpsc::RecvTimeoutError::Timeout) {
-        panic!("isolated WPF smoke test exceeded 20 seconds");
+    if wait.recv_timeout(Duration::from_secs(45)) == Err(mpsc::RecvTimeoutError::Timeout) {
+        panic!("isolated WPF smoke test exceeded 45 seconds");
     }
     worker.join().unwrap();
 }

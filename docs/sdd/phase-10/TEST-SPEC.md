@@ -49,7 +49,9 @@ cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/
 
 Mac 和 Windows 的原生用例分别检查窄数字预览、独立角标和无标题红点。第二行的「1」不能创建未读。上行缺失时，第二行文本、重复预览、仅含数字或姓名留空的行描述都不能作为绑定依据。头像、缺失坐标或混合描述不能推断为未读数，无法排除未读时禁止归档切换。
 
-在有桌面会话的 Windows 环境中，可另外运行以下验收。它会打开并最小化一个自建 WPF 窗口，按进程和窗口句柄限定 UI Automation 的读取范围。检查列表、选中行、未读提示、消息方向和草稿识别，最小化后不得唤醒窗口或暴露预览。该用例不登录企业微信，也不验证特定企微版本是否提供相同的控件。
+在有桌面会话的 Windows 环境中，可另外运行以下验收。它会打开并最小化一个自建 WPF 窗口，按子进程和窗口句柄限定 UI Automation 的操作范围。先检查列表、选中行、未读提示、消息方向和草稿保护。测试窗口清空自己的示例草稿后，用真实的 ValuePattern 和 InvokePattern 完成一次本地写入与点击。按钮只在本窗口添加一个气泡，发前复核和回读走原生助手的 guarded_send。重放原请求应被拒绝，最小化后不得唤醒窗口或暴露预览。该用例用子窗口归属检查隔离测试环境，不登录企业微信，不验证真实企微进程发现、系统权限或特定版本的控件兼容性。
+
+在窗口最小化时由测试窗口自己添加一条入站消息。观察阶段不得拉起窗口或写入内容。随后由测试程序模拟用户还原此窗口，确认连续两次读到相同的新气泡，旧发送凭据仍被拒绝。
 
 ```powershell
 cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml wpf_window_smoke -- --ignored --show-output --test-threads=1

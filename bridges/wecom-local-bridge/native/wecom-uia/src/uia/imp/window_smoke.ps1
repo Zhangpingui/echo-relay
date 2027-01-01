@@ -48,26 +48,64 @@ $layout = @'
       </ListBoxItem>
     </ListBox>
     <TextBlock Canvas.Left="290" Canvas.Top="4" Width="110" Height="19" Text="Alpha"/>
-    <ListBox Canvas.Left="280" Canvas.Top="42" Width="420" Height="200">
-      <ListBoxItem Width="410" Height="78" AutomationProperties.PositionInSet="1" AutomationProperties.SizeOfSet="2">
-        <Canvas><TextBlock Canvas.Left="15" Canvas.Top="20" Width="125" Text="Incoming"/></Canvas>
+    <ListBox Name="Thread" Canvas.Left="280" Canvas.Top="42" Width="420" Height="200">
+      <ListBoxItem Width="410" Height="46" AutomationProperties.PositionInSet="1" AutomationProperties.SizeOfSet="2">
+        <Canvas><TextBlock Canvas.Left="280" Canvas.Top="14" Width="125" Text="Outgoing"/></Canvas>
       </ListBoxItem>
-      <ListBoxItem Width="410" Height="78" AutomationProperties.PositionInSet="2" AutomationProperties.SizeOfSet="2">
-        <Canvas><TextBlock Canvas.Left="280" Canvas.Top="20" Width="125" Text="Outgoing"/></Canvas>
+      <ListBoxItem Width="410" Height="46" AutomationProperties.PositionInSet="2" AutomationProperties.SizeOfSet="2">
+        <Canvas><TextBlock Canvas.Left="15" Canvas.Top="14" Width="125" Text="Incoming"/></Canvas>
       </ListBoxItem>
     </ListBox>
-    <TextBox Canvas.Left="280" Canvas.Top="264" Width="420" Height="55" Text="Fixture draft"/>
+    <TextBox Name="Draft" Canvas.Left="280" Canvas.Top="264" Width="420" Height="55" Text="Fixture draft"/>
+    <Button Name="ResetFixture" Canvas.Left="442" Canvas.Top="340" Width="135" Height="28"
+            AutomationProperties.Name="Reset fixture" Content="Reset fixture" Focusable="False"/>
+    <Button Name="SendFixture" Canvas.Left="584" Canvas.Top="340" Width="115" Height="28"
+            IsEnabled="False" AutomationProperties.Name="Send" Content="Send" Focusable="False"/>
     <Button Name="MinimizeFixture" Canvas.Left="280" Canvas.Top="340" Width="145" Height="28"
             AutomationProperties.Name="Minimize fixture" Content="Minimize fixture" Focusable="False"/>
   </Canvas>
 </Window>
 '@
 $window = [Windows.Markup.XamlReader]::Parse($layout)
-$window.FindName('MinimizeFixture').Add_Click({ $window.WindowState = 'Minimized' })
+# Simulate the operator clearing the initial example draft. The only effect
+# of the button labelled Send is to append one item in this local list.
+$thread = $window.FindName('Thread')
+$draft = $window.FindName('Draft')
+$send = $window.FindName('SendFixture')
+function Add-FixtureRow([string]$text, [int]$left) {
+    $row = [Windows.Markup.XamlReader]::Parse('<ListBoxItem xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Width="410" Height="46"><Canvas><TextBlock Canvas.Top="14" Width="125"/></Canvas></ListBoxItem>')
+    $label = $row.Content.Children[0]
+    [Windows.Controls.Canvas]::SetLeft($label, $left)
+    $label.Text = $text
+    $size = $thread.Items.Count + 1
+    [Windows.Automation.AutomationProperties]::SetPositionInSet($row, $size)
+    [Windows.Automation.AutomationProperties]::SetSizeOfSet($row, $size)
+    foreach ($prior in $thread.Items) {
+        [Windows.Automation.AutomationProperties]::SetSizeOfSet($prior, $size)
+    }
+    [void]$thread.Items.Add($row)
+    $window.UpdateLayout()
+}
+$window.FindName('ResetFixture').Add_Click({
+    $draft.Clear()
+    $send.IsEnabled = $true
+})
+$send.Add_Click({
+    if ($thread.Items.Count -ne 2 -or $draft.Text -ne 'Echo sample') { return }
+    $send.IsEnabled = $false
+    Add-FixtureRow $draft.Text 280
+    $draft.Clear()
+})
+$window.FindName('MinimizeFixture').Add_Click({
+    $window.WindowState = 'Minimized'
+    if ($window.WindowState -eq 'Minimized' -and $thread.Items.Count -eq 3) {
+        Add-FixtureRow 'While minimized' 15
+    }
+})
 $window.Add_Closed({ $window.Dispatcher.InvokeShutdown() })
 # Backstop for a terminated test host. The Rust owner also enforces its own deadline.
 $timer = New-Object Windows.Threading.DispatcherTimer
-$timer.Interval = [TimeSpan]::FromSeconds(25)
+$timer.Interval = [TimeSpan]::FromSeconds(55)
 $timer.Add_Tick({ $timer.Stop(); $window.Close() })
 $timer.Start()
 $window.Show()
