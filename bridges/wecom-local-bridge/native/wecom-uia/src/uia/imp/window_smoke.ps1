@@ -63,6 +63,8 @@ $layout = @'
             IsEnabled="False" AutomationProperties.Name="Send" Content="Send" Focusable="False"/>
     <Button Name="MinimizeFixture" Canvas.Left="280" Canvas.Top="340" Width="145" Height="28"
             AutomationProperties.Name="Minimize fixture" Content="Minimize fixture" Focusable="False"/>
+    <Button Name="ClipFixture" Canvas.Left="8" Canvas.Top="340" Width="154" Height="28"
+            AutomationProperties.Name="Toggle viewport" Content="Toggle viewport" Focusable="False"/>
   </Canvas>
 </Window>
 '@
@@ -70,6 +72,10 @@ $window = [Windows.Markup.XamlReader]::Parse($layout)
 # Simulate the operator clearing the initial example draft. The only effect
 # of the button labelled Send is to append one item in this local list.
 $thread = $window.FindName('Thread')
+$window.FindName('ClipFixture').Add_Click({
+    if ($thread.Height -eq 200) { $thread.Height = 168 } else { $thread.Height = 200 }
+    $window.UpdateLayout()
+})
 $draft = $window.FindName('Draft')
 $send = $window.FindName('SendFixture')
 function Add-FixtureRow([string]$text, [int]$left) {

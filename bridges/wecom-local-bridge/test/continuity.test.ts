@@ -341,6 +341,66 @@ it("delayed jobs survive offscreen and restart but never inherit send approval",
   assert.equal(f.health()?.offscreen, 0);
 });
 
+it("reading history leaves the picker live, holds the current and background queues, and resumes immediately", async (t) => {
+  const f = setup(t);
+  f.ax.chats[0].selected = true;
+  f.ax.chats.push(chat("小乙"));
+  const id = await f.first();
+  await f.poll();
+  const readCount = () => f.calls.filter(([cmd]) => cmd === "read-verified").length;
+  const before = readCount();
+  f.view.anchor = "not_at_bottom";
+  f.ax.arrive("新");
+  f.ax.chats[1] = chat("小乙", 1);
+  for (let i = 0; i < 4; i++) assert.deepEqual(await f.poll(), []);
+  assert.equal(f.health()?.phase, "blocked");
+  assert.equal(f.health()?.reason, "not_at_bottom");
+  assert.equal(await f.first(), id);
+  assert.equal(f.health()?.pendingHints, 1);
+  assert.equal(readCount(), before);
+  f.ax.chats[1].unread_count = 0;
+  f.restart();
+  assert.deepEqual(await f.poll(), []);
+  assert.equal(readCount(), before);
+  f.view.anchor = "ready";
+  // A picker refresh can see the restored position before the next poll.
+  assert.equal(await f.first(), id);
+  assert.equal(readCount(), before);
+  const resumed = await f.poll();
+  assert.deepEqual(resumed.map((m) => m.contact.display_name).sort(), ["小乙", "小甲"]);
+  assert.ok(resumed.every((m) => m.meta.wecom_recovered));
+  assert.deepEqual(await f.poll(), []);
+  assert.equal(f.health()?.pendingHints, 0);
+  assert.equal(f.health()?.phase, "watching");
+  assert.deepEqual(f.ax.writes, []);
+});
+
+it("returning to the bottom clears a long selected retry delay without restoring an automatic grant", async (t) => {
+  const f = setup(t);
+  f.ax.chats[0].selected = true;
+  const id = await f.first();
+  await f.poll();
+  f.ax.arrive("需要审批");
+  const [row] = await f.poll();
+  assert.equal(f.active().canApprove(id, row.external_msg_id), true);
+  f.ax.readPatch = () => ({ verified: false });
+  for (let i = 0; i < 32; i++) await f.poll();
+  const start = f.calls.length;
+  f.view.anchor = "not_at_bottom";
+  await f.poll();
+  assert.equal(f.active().canApprove(id, row.external_msg_id), false);
+  assert.equal((await f.send(id, row.external_msg_id, "human_approved")).deliveryState, "not_attempted");
+  f.ax.readPatch = () => ({});
+  f.view.anchor = "ready";
+  assert.deepEqual(await f.poll(), []);
+  const calls = f.calls.slice(start);
+  assert.equal(calls.filter(([cmd]) => cmd === "read-verified").length, 2);
+  assert.equal(f.active().canApprove(id, row.external_msg_id), true);
+  assert.equal((await f.send(id, row.external_msg_id, "auto_whitelist")).deliveryState, "not_attempted");
+  assert.equal((await f.send(id, row.external_msg_id, "human_approved")).deliveryState, "local_visible");
+  assert.equal(f.ax.writes.length, 1);
+});
+
 it("blocked anchor defers non-current polling, selected is read safely without a switch", async (t) => {
   const f = setup(t);
   await f.first();
@@ -624,7 +684,7 @@ it("alert acknowledgment rejects a changed snapshot and never clears a queued or
   assert.deepEqual(f.ax.writes, []);
 });
 
-for (const cause of ["owner-restart", "mini", "lost-socket", "unreadable"]) {
+for (const cause of ["owner-restart", "mini", "lost-socket", "unreadable", "not-at-bottom"]) {
   it("picker refresh cannot authorize a same-preview arrival after " + cause, async (t) => {
     const f = setup(t);
     f.ax.chats[0].selected = true;
@@ -636,6 +696,11 @@ for (const cause of ["owner-restart", "mini", "lost-socket", "unreadable"]) {
       f.view.paused = false;
     }
     if (cause === "lost-socket") f.active().interruptConnection();
+    if (cause === "not-at-bottom") {
+      f.view.anchor = "not_at_bottom";
+      await f.first();
+      f.view.anchor = "ready";
+    }
     if (cause === "unreadable") {
       f.view.available = false;
       await f.poll();

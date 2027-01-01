@@ -3,16 +3,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AxContinuity, AxHealth, PendingAction } from "@echo-relay/shared";
 import { getWeComLocalDiagnostics, type WeComLocalDiagnosticsResponse } from "@/lib/api";
-import { axObservation, formatDateTime, isActiveAction } from "@/lib/labels";
+import { axObservation, formatDateTime, isActiveAction, WECOM_SCROLL_HINT } from "@/lib/labels";
 import { alertReviewTarget, WeComReviewAction } from "./WeComReview";
 
 const observationChanged = "echorelay:wecom-observation";
 // The browser can miss a transition while SSE is down. A reconnect is a
 // reason to ask the bridge again, never a claim that its window is ready.
 type WindowSignal = AxContinuity["phase"] | "reconnected" | null;
+type WindowChange = { phase: WindowSignal; reason?: AxContinuity["reason"] };
 
-export function notifyWeComWindow(phase: WindowSignal, target: EventTarget = window) {
-  target.dispatchEvent(new CustomEvent(observationChanged, { detail: phase }));
+export function notifyWeComWindow(change: WindowSignal | WindowChange, target: EventTarget = window) {
+  const detail = change && typeof change === "object" ? change : { phase: change };
+  target.dispatchEvent(new CustomEvent(observationChanged, { detail }));
 }
 
 export function observeWeComWindow(
@@ -21,16 +23,19 @@ export function observeWeComWindow(
   target: EventTarget = window,
   page: EventTarget & { readonly hidden: boolean } = document,
   invalidate?: (reason: "paused" | "blocked" | null) => void,
+  onScrollBlock?: (blocked: boolean) => void,
 ) {
   let suspended = false;
   const visible = () => {
     if (!page.hidden && !suspended) refresh();
   };
   const changed = (event: Event) => {
-    const phase = (event as CustomEvent<WindowSignal>).detail;
+    const { phase, reason } = (event as CustomEvent<WindowChange>).detail;
+    const scrollOnly = phase === "blocked" && reason === "not_at_bottom";
+    onScrollBlock?.(scrollOnly);
     // Other conversations may still need a read even after the sidebar
     // returns. Invalidate old consent immediately, including in a hidden tab.
-    suspended = surface === "picker" && phase !== "watching" && phase !== "review"
+    suspended = surface === "picker" && !scrollOnly && phase !== "watching" && phase !== "review"
       && phase !== "recovering" && phase !== "reconnected";
     if (suspended) invalidate?.(phase === "paused" || phase === "blocked" ? phase : null);
     else visible();
@@ -104,6 +109,7 @@ const instructions: Record<AxContinuity["reason"], string> = {
   window_gap: "请在企微中核对这段时间的聊天记录。",
   offscreen: "请将待补读会话滚回企微列表。",
   unverified_anchor: "请在企微中打开一个可核对的会话，保持输入框为空。",
+  not_at_bottom: `${WECOM_SCROLL_HINT}。恢复可读后，系统会尝试补读。`,
   none: "",
 };
 

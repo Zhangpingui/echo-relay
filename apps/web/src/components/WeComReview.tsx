@@ -39,7 +39,7 @@ export function latestReviewTarget(
   contacts: Contact[],
   revision: number | null,
 ): ReviewTarget | null {
-  if (!list || !revision) return null;
+  if (!list || !revision || list.axHealth?.continuity?.phase === "blocked") return null;
   const selected = list.chats.filter((item) => item.selected);
   const row = selected[0];
   if (

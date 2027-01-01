@@ -119,7 +119,21 @@ func minimizedWatchSnapshot(probe: String, rows: [WatchRow]?) -> [String: Any] {
 // original message table, draft, user activity and successful restoration.
 enum WatchComposer { case missing, unknown, draft, empty }
 
-func watchAnchorState(_ rows: [(String, Bool)], header: String, composer: WatchComposer, hasMessages: Bool) -> String {
+// A tail below the viewport can be partially visible or entirely offscreen.
+// Missing geometry is inconclusive. Leave the strict read to verify the tail.
+func watchTailBelowViewport(_ tail: CGRect?, in clip: CGRect) -> Bool {
+    func usable(_ box: CGRect) -> Bool {
+        !box.isNull && !box.isInfinite && box.size.width > 0 && box.size.height > 0 &&
+            box.minX.isFinite && box.minY.isFinite && box.maxX.isFinite && box.maxY.isFinite
+    }
+    guard let tail, usable(tail), usable(clip), tail.minX < clip.maxX, tail.maxX > clip.minX else {
+        return false
+    }
+    return tail.maxY > clip.maxY + 2
+}
+
+func watchAnchorState(_ rows: [(String, Bool)], header: String, composer: WatchComposer, hasMessages: Bool,
+                      tailBelowViewport: () -> Bool) -> String {
     let selected = rows.filter { $0.1 }
     guard let name = selected.first?.0 else { return "no_selection" }
     guard selected.count == 1, rows.filter({ $0.0.lowercased() == name.lowercased() }).count == 1
@@ -128,7 +142,8 @@ func watchAnchorState(_ rows: [(String, Bool)], header: String, composer: WatchC
     guard headerMatchesTarget(header, name) else { return "unverified" }
     if composer == .draft { return "draft" }
     guard hasMessages else { return "no_messages" }
-    return composer == .empty ? "ready" : "unverified"
+    guard composer == .empty else { return "unverified" }
+    return tailBelowViewport() ? "not_at_bottom" : "ready"
 }
 
 func isTimeLikeText(_ s: String) -> Bool {

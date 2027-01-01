@@ -346,6 +346,40 @@ it("a paused window cancels pending countdowns and declines approval without con
   assert.equal(ax.writes.length, 1);
 });
 
+it("a clipped last bubble keeps contacts visible but holds approval and invalidates the countdown", async (t) => {
+  const { srv, ws, ax, view, api, initial, list } = await fixture(t);
+  ax.chats[0].selected = true;
+  await ws.pollOnce();
+  ax.arrive("你好");
+  await ws.pollOnce();
+  const [action] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(action);
+  const updates: unknown[] = [];
+  const unsubscribe = srv.eventBus.subscribe((e) => {
+    if (e.type === "wecom.observation.changed") updates.push(e.payload);
+  });
+  t.after(unsubscribe);
+  const path = "actions/" + action.id + "/approve";
+  view.anchor = "not_at_bottom";
+  await ws.pollOnce();
+  await ws.pollOnce();
+  const snap = await list();
+  assert.equal(snap.chats[0].externalId, initial.contact.externalId);
+  assert.deepEqual(updates, [{ phase: "blocked", reason: "not_at_bottom" }]);
+  const held = await api(path, { finalText: "等待核验" }, 409);
+  assert.equal(held.errorCode, "AX_ANCHOR_UNAVAILABLE");
+  assert.match(held.error, /底部/);
+  assert.doesNotMatch(held.error, /草稿/);
+  assert.equal(srv.repo.getPendingActionById(action.id, false)?.status, "pending");
+  view.anchor = "ready";
+  await ws.pollOnce();
+  await list();
+  await srv.orchestrator.autoSendBufferedAction(action.id);
+  assert.deepEqual(ax.writes, []);
+  assert.equal((await api(path, { finalText: "已复核" })).action.status, "approved");
+  assert.equal(ax.writes.length, 1);
+});
+
 it("window transitions invalidate the open workbench without exposing the chat or flooding it on every poll", async (t) => {
   const { srv, ws, ax, view, api } = await fixture(t);
   ax.chats[0].selected = true;

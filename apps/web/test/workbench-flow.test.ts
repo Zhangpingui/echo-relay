@@ -313,6 +313,14 @@ it("local WeCom approvals require live recovery evidence, independent of old dra
   // never a pause, loss of the owner, or a prior revision of this action.
   const approvalCheck = { actionId: realPending.id, updatedAt: realPending.updatedAt, ready: true };
   const checked = { ...live, approvalCheck };
+  const clipped = render({ ...withState({ phase: "blocked", reason: "not_at_bottom" }), approvalCheck });
+  assert.match(clipped, /企微当前会话.*滚动到底部.*最后一条消息.*完整/);
+  assert.match(button(clipped, ">发送<"), / disabled=""/);
+  assert.doesNotMatch(button(clipped, "复制草稿"), / disabled=""/);
+  assert.doesNotMatch(button(clipped, "委婉"), / disabled=""/);
+  assert.match(clipped, /<textarea[^>]*aria-label="回复草稿"/);
+  assert.doesNotMatch(clipped, /<textarea[^>]*readonly/i);
+  assert.doesNotMatch(render(checked), /滚动到底部/);
   const otherGap: AxContinuity = { ...state, phase: "review", reason: "window_gap", unresolved: 3 };
   const otherPending: AxContinuity = { ...state, phase: "recovering", reason: "offscreen", pendingHints: 5, offscreen: 1 };
   for (const partial of [

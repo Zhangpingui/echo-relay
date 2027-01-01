@@ -951,7 +951,9 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       if (health?.continuity?.phase === "blocked") {
         return reply.code(409).send({
           errorCode: "AX_ANCHOR_UNAVAILABLE",
-          error: "请在企微中核对当前会话并处理未发送的草稿。审批已保留，未发送。",
+          error: health.continuity.reason === "not_at_bottom"
+            ? "请将企微当前会话滚动到底部，完整显示最后一条消息。审批已保留，未发送。"
+            : "请在企微中核对当前会话并处理未发送的草稿。审批已保留，未发送。",
         });
       }
       if (health?.continuity?.phase === "paused" || health?.ownerMode === "conflict") {

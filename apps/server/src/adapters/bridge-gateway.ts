@@ -620,7 +620,12 @@ export class BridgeGateway implements ChannelAdapter {
             previous?.reason !== observation?.reason ||
             !!previous?.passiveVerifiedAt !== !!observation?.passiveVerifiedAt)
         ) {
-          this.eventBus.emit({ type: "wecom.observation.changed", payload: { phase: phase ?? null } });
+          // This one hold still permits a live roster. Publish no native
+          // identifiers, counts, permissions or message context.
+          const payload = phase === "blocked" && observation?.reason === "not_at_bottom"
+            ? { phase, reason: observation.reason }
+            : { phase: phase ?? null };
+          this.eventBus.emit({ type: "wecom.observation.changed", payload });
         }
       }
       const channel = this.repo.updateChannelStatus(channelId, "online", frame.ts || now);

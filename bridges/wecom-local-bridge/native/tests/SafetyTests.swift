@@ -392,8 +392,14 @@ struct SafetyTests {
         precondition(rows[0]["name"] as? String == "甲" && rows[0]["unread_count"] as? Int == 2)
         precondition(JSONSerialization.isValidJSONObject(result))
 
-        func state(_ rows: [(String, Bool)], _ header: String = "甲", _ input: WatchComposer = .empty, _ messages: Bool = true) -> String {
-            watchAnchorState(rows, header: header, composer: input, hasMessages: messages)
+        let clip = CGRect(x: 100, y: 60, width: 500, height: 300)
+        var probes = 0
+        func state(_ rows: [(String, Bool)], _ header: String = "甲", _ input: WatchComposer = .empty,
+                   _ messages: Bool = true, tail: CGRect? = nil) -> String {
+            watchAnchorState(rows, header: header, composer: input, hasMessages: messages) {
+                probes += 1
+                return watchTailBelowViewport(tail, in: clip)
+            }
         }
         let active = [("甲", true)]
         precondition(state([("甲", false)]) == "no_selection")
@@ -404,7 +410,27 @@ struct SafetyTests {
         precondition(state(active, "甲", .draft) == "draft")
         precondition(state(active, "甲", .unknown) == "unverified")
         precondition(state(active, "甲", .empty, false) == "no_messages")
+        precondition(probes == 0)
         precondition(state(active) == "ready")
+        precondition(probes == 1)
+        let last = CGRect(x: 100, y: 300, width: 500, height: 60)
+        precondition(state(active, tail: last) == "ready")
+        precondition(state(active, tail: last.offsetBy(dx: 0, dy: 2)) == "ready")
+        precondition(state(active, tail: last.offsetBy(dx: 0, dy: 2.5)) == "not_at_bottom")
+        precondition(state(active, tail: last.offsetBy(dx: 0, dy: 170)) == "not_at_bottom")
+        // A clipped top, horizontal mismatch or missing/invalid geometry does not prove a hidden tail.
+        for unknown in [CGRect(x: 100, y: 20, width: 500, height: 340),
+                        last.offsetBy(dx: 500, dy: 170), last.offsetBy(dx: -500, dy: 170),
+                        CGRect(x: 100, y: 500, width: -5, height: 20),
+                        CGRect(x: 100, y: 500, width: 20, height: 0),
+                        CGRect(x: 100, y: CGFloat.infinity, width: 20, height: 20),
+                        CGRect(x: 100, y: 500, width: CGFloat.nan, height: 20),
+                        .zero, .infinite, .null] {
+            precondition(state(active, tail: unknown) == "ready")
+        }
+        for unknown in [CGRect.zero, .null, .infinite, CGRect(x: 100, y: 100, width: 60, height: -1)] {
+            precondition(!watchTailBelowViewport(last, in: unknown))
+        }
         for draft in [nil, "合成草稿"] as [String?] {
             let f = Fixture()
             f.draft = draft

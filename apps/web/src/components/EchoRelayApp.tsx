@@ -684,7 +684,7 @@ export function EchoRelayApp() {
             break;
           }
           case "wecom.observation.changed": {
-            notifyWeComWindow(event.payload.phase);
+            notifyWeComWindow(event.payload);
             break;
           }
           case "settings.updated": {

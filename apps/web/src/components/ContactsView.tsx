@@ -50,6 +50,7 @@ import {
   REPLY_MODE_SHORT,
   TONE_LABELS,
   weComPickerIssue,
+  WECOM_SCROLL_HINT,
 } from "@/lib/labels";
 
 interface ContactsViewProps {
@@ -240,6 +241,7 @@ export function ContactsView({
   const liveChatRequest = useRef(0);
   const interruptedThrough = useRef(0);
   const [pickerWake, setPickerWake] = useState(false);
+  const [pickerScrollBlock, setPickerScrollBlock] = useState<boolean | null>(null);
   const [freshListRevision, setFreshListRevision] = useState<number | null>(null);
   const [liveChatsLoading, setLiveChatsLoading] = useState<boolean>(false);
   const [liveChatsError, setLiveChatsError] = useState<string | null>(null);
@@ -286,6 +288,7 @@ export function ContactsView({
   const loadWeComLiveChats = useCallback(async (refresh = true) => {
     const request = ++liveChatRequest.current;
     setPickerWake(false);
+    setPickerScrollBlock(null);
     setFreshListRevision(null);
     setLiveChatsLoading(true);
     setLiveChatsError(null);
@@ -315,6 +318,9 @@ export function ContactsView({
   }, [wecomLocalOnline, hasLocal, loadWeComLiveChats]);
 
   const pickerIssue = liveChats?.bridgeOnline && !liveChats.ok ? weComPickerIssue(liveChats.errorCode) : null;
+  const listState = liveChats?.axHealth?.continuity;
+  const clipped = listState?.phase === "blocked" && listState.reason === "not_at_bottom";
+  const readingHistory = pickerScrollBlock ?? clipped;
   useEffect(() => {
     if (!pickerOpen) return;
     const interrupt = (reason: "paused" | "blocked" | null) => {
@@ -330,8 +336,17 @@ export function ContactsView({
             : "暂时失去企微窗口状态。重新连接后会刷新列表，请再次核对目标。",
       );
     };
-    return observeWeComWindow(() => setPickerWake(true), "picker", window, document, interrupt);
-  }, [pickerOpen]);
+    const scrollChanged = (blocked: boolean) => {
+      setPickerScrollBlock(blocked);
+      // Rebinding checks sidebar identities. Only the latest-message dialog
+      // needs a new list before it can ask for confirmation again.
+      if (blocked && !rebindFromId) setFreshListRevision(null);
+    };
+    return observeWeComWindow(() => setPickerWake(true), "picker", window, document, interrupt, scrollChanged);
+  }, [pickerOpen, rebindFromId]);
+
+  const refreshIntake = !readingHistory && !rebindFromId && liveChats?.ok && (!freshListRevision || clipped) &&
+    liveChats.chats.some((item) => item.selected && item.chatType === "direct" && item.boundContactId && item.hasMessages === false);
 
   // Coalesce focus, visibility and restore events. An in-flight read or bind
   // settles first, but can never reinstate the invalidated list.
@@ -339,10 +354,10 @@ export function ContactsView({
     if (!pickerWake || liveChatsLoading || bindingExternalId) return;
     setPickerWake(false);
     if (!pickerOpen || !wecomLocalOnline || document.hidden) return;
-    if (pickerIssue?.retryOnFocus || liveChatRequest.current === interruptedThrough.current) {
+    if (refreshIntake || pickerIssue?.retryOnFocus || liveChatRequest.current === interruptedThrough.current) {
       void loadWeComLiveChats(true);
     }
-  }, [pickerWake, pickerOpen, pickerIssue?.retryOnFocus, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
+  }, [pickerWake, pickerOpen, pickerIssue?.retryOnFocus, refreshIntake, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
 
   const openWeComPicker = (source?: Contact) => {
     setRebindFromId(source?.id ?? null);
@@ -429,7 +444,7 @@ export function ContactsView({
     );
   }, [liveChats, pickerQuery]);
 
-  const intake = wecomLocalOnline && pickerOpen && !rebindFromId && !bindingExternalId && !liveChatsLoading
+  const intake = wecomLocalOnline && pickerOpen && !readingHistory && !rebindFromId && !bindingExternalId && !liveChatsLoading
     ? latestReviewTarget(liveChats, contacts, freshListRevision) : null;
 
   const resolvePlatform = (contact: Contact): Platform =>
@@ -1412,6 +1427,11 @@ export function ContactsView({
               <p className="text-[11.5px] leading-relaxed text-neutral-500">
                 仅显示企微列表中可见、无同名冲突的会话。找不到时，请先在企微中打开目标会话，再点「刷新列表」。
               </p>
+              {readingHistory && wecomLocalOnline && liveChats?.ok && liveChats.bridgeOnline && (
+                <p role="status" className="text-[11.5px] leading-relaxed text-amber-900">
+                  仍可查找和绑定联系人。{WECOM_SCROLL_HINT}，再核对来信。
+                </p>
+              )}
               {liveChats?.bridgeOnline && liveChats.bridgeDryRun && (
                 <div className="flex items-center gap-1.5 rounded-lg border border-amber-200/80 bg-amber-50 px-3 py-1.5 text-[11.5px] text-amber-900">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />

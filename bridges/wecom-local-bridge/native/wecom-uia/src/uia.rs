@@ -11,7 +11,7 @@ mod imp {
         is_unread_dot, local_digest, readable_composer, readable_wecom_index, sidebar_row_visible,
         sidebar_badge, sidebar_fallback, unread_count_label, SidebarBadge, SidebarRole,
         standalone_image_allowed, status_reads_window, unique_main_window_index, AxControls,
-        is_minimized_watch, minimized_watch_snapshot, sidebar_index, watch_anchor_state,
+        is_minimized_watch, minimized_watch_snapshot, sidebar_index, watch_anchor_state, watch_off_bottom,
         watch_header_frame, AxObservation, AxTarget, MessageTail, ParsedMessage, Rect,
         inline_attachment_marker, recent_window_requested, ObservationScope, SidebarEvidence,
         valid_send_arguments, verified_option_index, BottomIssue, BottomProof, PassiveReadRequest,
@@ -751,6 +751,42 @@ mod imp {
         }
     }
 
+    fn watch_chat_anchor(
+        uia: &IUIAutomation,
+        root: &IUIAutomationElement,
+        frame: Rect,
+        list: &PaneContainer,
+        names: &[(&str, bool)],
+        header: &str,
+    ) -> &'static str {
+        let messages = find_message_list_container(uia, root, frame, Some(list))
+            .filter(|p| p.row_count > 0);
+        let composer = watch_composer(uia, root, frame, list);
+        watch_anchor_state(names, header, composer, messages.is_some(), || {
+            let Some(pane) = messages else { return false };
+            if rect_of(&pane.element) != Some(pane.frame) {
+                return false;
+            }
+            // Watch never needs a complete-set proof. Only inspect the scroll
+            // pattern and, if still needed, the last child's bounding box.
+            let scroll = if pattern_available(&pane.element, UIA_IsScrollPatternAvailablePropertyId) == Some(true) {
+                scroll_proof(&pane.element, pane.row_count)
+            } else {
+                Err(BottomIssue::PatternUnavailable)
+            };
+            watch_off_bottom(pane.frame.intersection(frame), scroll, || {
+                let condition = unsafe { uia.CreateTrueCondition() }.ok()?;
+                let rows = unsafe { pane.element.FindAll(TreeScope_Children, &condition) }.ok()?;
+                let count = unsafe { rows.Length() }.ok()?;
+                if count <= 0 || count as usize != pane.row_count {
+                    return None;
+                }
+                let last = unsafe { rows.GetElement(count - 1) }.ok()?;
+                rect_of(&last)
+            })
+        })
+    }
+
     fn find_send_button(
         uia: &IUIAutomation,
         root: &IUIAutomationElement,
@@ -1126,18 +1162,20 @@ mod imp {
         (raw.vt == windows::core::imp::VT_I4).then(|| unsafe { raw.Anonymous.lVal })
     }
 
+    fn scroll_proof(pane: &IUIAutomationElement, rows: usize) -> Result<BottomProof, BottomIssue> {
+        use BottomIssue::{InvalidScroll, PatternUnavailable};
+        let scroll: IUIAutomationScrollPattern = unsafe { pane.GetCurrentPatternAs(UIA_ScrollPatternId) }
+            .map_err(|_| PatternUnavailable)?;
+        let vertical = unsafe { scroll.CurrentVerticallyScrollable() }.map_err(|_| InvalidScroll)?;
+        let position = unsafe { scroll.CurrentVerticalScrollPercent() }.map_err(|_| InvalidScroll)?;
+        let view = unsafe { scroll.CurrentVerticalViewSize() }.map_err(|_| InvalidScroll)?;
+        BottomProof::scroll(rows, vertical.0, position, view)
+    }
+
     fn bottom_proof(
         pane: &IUIAutomationElement, rows: &[IUIAutomationElement],
     ) -> Result<BottomProof, BottomIssue> {
-        use BottomIssue::{CountUnverified, InvalidScroll, PatternUnavailable};
-        let scroll_proof = || {
-            let scroll: IUIAutomationScrollPattern = unsafe { pane.GetCurrentPatternAs(UIA_ScrollPatternId) }
-                .map_err(|_| PatternUnavailable)?;
-            let vertical = unsafe { scroll.CurrentVerticallyScrollable() }.map_err(|_| InvalidScroll)?;
-            let position = unsafe { scroll.CurrentVerticalScrollPercent() }.map_err(|_| InvalidScroll)?;
-            let view = unsafe { scroll.CurrentVerticalViewSize() }.map_err(|_| InvalidScroll)?;
-            BottomProof::scroll(rows.len(), vertical.0, position, view)
-        };
+        use BottomIssue::{CountUnverified, PatternUnavailable};
         // Only a definitive absence of ScrollPattern can take this path.
         // Do not fetch or realize an offscreen cell to discover its position.
         let set_proof = || {
@@ -1155,7 +1193,8 @@ mod imp {
             BottomProof::complete_set(rows.len(), grid_count, positions)
         };
         BottomProof::from_provider(
-            pattern_available(pane, UIA_IsScrollPatternAvailablePropertyId), scroll_proof, set_proof,
+            pattern_available(pane, UIA_IsScrollPatternAvailablePropertyId),
+            || scroll_proof(pane, rows.len()), set_proof,
         )
     }
 
@@ -2069,10 +2108,9 @@ mod imp {
                 });
                 if watch {
                     let names: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.selected)).collect();
-                    let messages = find_message_list_container(&uia, &root_el, win.frame, Some(&chat_list))
-                        .is_some_and(|p| p.row_count > 0);
-                    let composer = watch_composer(&uia, &root_el, win.frame, &chat_list);
-                    payload["anchor_state"] = json!(watch_anchor_state(&names, &active_chat, composer, messages));
+                    payload["anchor_state"] = json!(watch_chat_anchor(
+                        &uia, &root_el, win.frame, &chat_list, &names, &active_chat,
+                    ));
                     if !watch_window_unchanged(&win, &context) {
                         return fail("AX_CONTEXT_CHANGED", "企微窗口状态已变化。", false);
                     }

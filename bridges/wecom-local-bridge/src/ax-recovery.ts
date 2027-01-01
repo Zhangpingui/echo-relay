@@ -8,6 +8,7 @@ export type AnchorState =
   | "ambiguous"
   | "no_composer"
   | "no_messages"
+  | "not_at_bottom"
   | "draft"
   | "unverified";
 
@@ -20,6 +21,7 @@ export function anchorState(value: unknown): AnchorState | undefined {
     case "ambiguous":
     case "no_composer":
     case "no_messages":
+    case "not_at_bottom":
     case "draft":
       return value;
     default:
@@ -85,6 +87,10 @@ export class AxRecovery {
     return !!this.value("capture_paused");
   }
 
+  get offBottom(): boolean {
+    return this.value("capture_anchor") === "not_at_bottom";
+  }
+
   stale(): boolean {
     const stamp = this.db
       .prepare("SELECT updated_at FROM runtime_meta WHERE key='last_ax_poll_status'")
@@ -98,12 +104,18 @@ export class AxRecovery {
     const prior = this.value("capture_paused");
     if (reason !== "minimized") this.passiveVerifiedAt = undefined;
     if (!prior) {
-      this.interruption++;
       const since = new Date().toISOString();
       this.put("capture_since", since);
-      // Keep delivery reservations and unacknowledged event IDs. The former
-      // tail must not become an authority again by simply showing the window.
-      this.db.exec(`
+      this.suspendReplies(since);
+    }
+    if (prior !== reason) this.put("capture_paused", reason);
+  }
+
+  // A visible sidebar can coexist with an unobservable conversation end.
+  // Keep delivery reservations and event IDs but invalidate old send proofs.
+  suspendReplies(since = new Date().toISOString()) {
+    this.interruption++;
+    this.db.exec(`
         INSERT OR IGNORE INTO ax2_passive_review(binding,event_message)
         SELECT b.id,b.trigger FROM ax2_bindings b
         WHERE b.trigger<>'' AND b.tail<>'' AND NOT EXISTS (
@@ -113,15 +125,13 @@ export class AxRecovery {
         DELETE FROM ax2_manual_triggers;
         UPDATE ax2_outbox SET payload=json_set(payload,'$.meta.wecom_recovered',json('true'));
       `);
-      this.db
-        .prepare(
-          `INSERT INTO ax2_checkpoints(binding,hints,since)
+    this.db
+      .prepare(
+        `INSERT INTO ax2_checkpoints(binding,hints,since)
         SELECT binding,pending,? FROM ax2_due WHERE 1
         ON CONFLICT(binding) DO UPDATE SET hints=MAX(hints,excluded.hints)`,
-        )
-        .run(since);
-    }
-    if (prior !== reason) this.put("capture_paused", reason);
+      )
+      .run(since);
   }
 
   resume(anchor?: AnchorState) {
@@ -270,7 +280,7 @@ export class AxRecovery {
       reason = paused === "minimized" ? "minimized" : "unavailable";
     } else if (anchor && anchor !== "ready") {
       phase = "blocked";
-      reason = anchor === "draft" ? "user_draft" : "unverified_anchor";
+      reason = anchor === "draft" ? "user_draft" : anchor === "not_at_bottom" ? "not_at_bottom" : "unverified_anchor";
     } else if (r.unresolved) {
       phase = "review";
       reason = r.changed ? "context_changed" : "window_gap";

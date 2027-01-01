@@ -470,7 +470,8 @@ export class NativeAxWeComTransport implements WeComTransport {
     };
     const first = await sample();
     if (generation !== this.connectionGeneration || !first) return null;
-    if (!this.state.recovery.paused) return first;
+    if (!this.state.recovery.paused && (!this.state.recovery.offBottom || first.anchor === "not_at_bottom"))
+      return first;
     // Either sample may disprove an old identity. A transient duplicate or
     // process change must survive even if the following sample looks normal.
     const second = await sample();
@@ -740,6 +741,7 @@ export class NativeAxWeComTransport implements WeComTransport {
       }
       if (
         this.state.recovery.paused ||
+        this.state.recovery.offBottom ||
         this.state.recovery.stale() ||
         (mode === "auto_whitelist" && this.state.recovery.manualOnly(intent.binding, intent.trigger))
       ) {

@@ -354,6 +354,38 @@ const fresh = {
 };
 const alert = { ...health("review", "window_gap").continuity!, reviewId: "a".repeat(64) };
 
+it("a clipped last message explains how to resume verification and clears after recovery", () => {
+  const clipped = health("blocked", "not_at_bottom");
+  const normal = health("watching", "none");
+  for (const surface of ["settings", "contacts", "inbox"] as const) {
+    const render = (axHealth: AxHealth, bridgeOnline = true) =>
+      renderToStaticMarkup(createElement(WeComContinuity, { surface, bridgeOnline, axHealth }));
+    const html = render(clipped);
+    assert.match(html, /企微当前会话.*滚动到底部.*最后一条消息.*完整/);
+    assert.match(html, /尝试补读/);
+    assert.doesNotMatch(html, /处理未发送的草稿|最小化|自动发送|已补读/);
+    assert.doesNotMatch(render(normal), /滚动到底部/);
+    assert.doesNotMatch(render(clipped, false), /滚动到底部/);
+    assert.doesNotMatch(render({ ...clipped, ownerMode: "conflict" }), /滚动到底部/);
+  }
+});
+
+it("reading history leaves the verified sidebar usable but cannot import an unverified latest message", () => {
+  const axHealth = health("blocked", "not_at_bottom");
+  const list = { ...snapshot, axHealth };
+  assert.equal(contactBindingKind(source, [], list), "stale");
+  assert.equal(contactBindingKind(other, [], { ...fresh, axHealth }), "bound");
+  assert.equal(latestReviewTarget({ ...fresh, axHealth }, [other], 1), null);
+  const pair = weComRebindKey(source, target);
+  assert.equal(weComRebindRequest(source, list, null), null);
+  assert.equal(weComRebindRequest(source, list, pair)?.replyMode, "draft");
+  assert.equal(weComRebindRequest(source, { ...list, bridgeOnline: false }, pair), null);
+  for (const blocked of [health("blocked", "user_draft"), health("blocked", "unverified_anchor"),
+    { ...axHealth, ownerMode: "conflict" as const }, { ...axHealth, status: "sidebar_unavailable" as const }]) {
+    assert.equal(weComRebindRequest(source, { ...list, axHealth: blocked }, pair), null);
+  }
+});
+
 it("verified passive reads describe only the selected conversation and keep other chats pending", () => {
   const passiveVerifiedAt = "2026-08-15T00:10:11.000Z";
   const paused = health("paused", "minimized");
@@ -519,6 +551,23 @@ it("restoring a picker while another chat is offscreen does not wait for all rea
   notifyWeComWindow("paused", target);
   notifyWeComWindow("recovering", target);
   assert.equal(retries, 1);
+  stop();
+});
+
+it("a scroll-only block wakes a failed picker without treating the sidebar as unavailable", () => {
+  const target = new EventTarget();
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  const events: string[] = [];
+  const stop = observeWeComWindow(() => events.push("visible"), "picker", target, page,
+    (phase) => events.push(phase ?? "offline"));
+  notifyWeComWindow("paused", target);
+  notifyWeComWindow({ phase: "blocked", reason: "not_at_bottom" }, target);
+  notifyWeComWindow({ phase: "blocked", reason: "user_draft" }, target);
+  notifyWeComWindow({ phase: "paused", reason: "not_at_bottom" }, target);
+  notifyWeComWindow({ phase: "blocked" }, target);
+  notifyWeComWindow({ phase: null }, target);
+  notifyWeComWindow({ phase: "watching" }, target);
+  assert.deepEqual(events, ["paused", "visible", "blocked", "paused", "blocked", "offline", "visible"]);
   stop();
 });
 

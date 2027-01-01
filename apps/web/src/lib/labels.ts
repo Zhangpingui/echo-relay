@@ -473,6 +473,8 @@ export function channelSendHold(channel: Channel): string | null {
 export type WeComDeliveryReport = Pick<WeComLocalDiagnosticsResponse,
   "bridgeOnline" | "bridgeDryRun" | "axGuardNegotiated" | "axHealth" | "approvalCheck">;
 
+export const WECOM_SCROLL_HINT = "请将企微当前会话滚动到底部，让最后一条消息完整显示";
+
 export function weComSendHold(
   report: WeComDeliveryReport | null,
   action: Pick<PendingAction, "id" | "updatedAt">,
@@ -484,6 +486,7 @@ export function weComSendHold(
   }
   if (state?.reason === "minimized") return "企微已最小化，请还原窗口并重新核对原会话";
   if (report.bridgeDryRun !== false || report.axGuardNegotiated !== true) return "本机桥暂不可发送，请恢复发送条件后重新核对";
+  if (state?.reason === "not_at_bottom") return `${WECOM_SCROLL_HINT}，然后重新核对`;
   const waiting = "企微正文尚未重新核验，请在窗口恢复后打开原会话，等待重新核对";
   if (!state || !state.visible || state.passiveVerifiedAt || state.phase === "paused" || state.phase === "blocked" ||
       state.reason === "unavailable" || state.reason === "user_draft" || state.reason === "unverified_anchor" ||
@@ -534,9 +537,12 @@ export function contactBindingKind(
     const current = profile && evidence.currentContactIdByProfileId?.[profile];
     if (current && current !== contact.id) return "history";
     const health = evidence.axHealth;
+    const state = health?.continuity;
+    // A clipped message invalidates the conversation tail, not a verified
+    // name, department and binding in the still-readable sidebar.
     if (!evidence.bridgeOnline || !evidence.ok || !evidence.activeExternalIds?.length ||
         !evidence.chats.length || health?.ownerMode === "conflict" || health?.status === "sidebar_unavailable" ||
-        health?.continuity?.phase === "paused" || health?.continuity?.phase === "blocked") return "pending";
+        state?.phase === "paused" || (state?.phase === "blocked" && state.reason !== "not_at_bottom")) return "pending";
     if (profile && !current) return "pending";
     if (evidence.activeExternalIds.includes(contact.externalId)) {
       const row = evidence.chats.find((chat) => chat.externalId === contact.externalId);
@@ -771,6 +777,7 @@ export function axObservation(bridgeOnline: boolean, health: AxHealth | null) {
   if (!state) return AX_OBSERVATIONS[health.status];
   if (state.reason === "minimized") return state.phase === "paused" && state.passiveVerifiedAt
     ? "窗口已最小化，已核验当前会话正文" : "窗口已最小化，仅观察提示";
+  if (state.reason === "not_at_bottom") return "最新消息未完整显示，正文核验暂停";
   if (state.phase === "paused" || state.phase === "blocked") {
     return state.reason === "user_draft" ? "有未发送的草稿，暂停读取" : "正文读取暂停";
   }

@@ -272,7 +272,10 @@ export class AxState {
       const previous = this.db.prepare("SELECT context,tick FROM ax2_clock").get();
       const cold = previous?.context !== context;
       const tick = Number(previous?.tick ?? 0) + 1;
-      const resumed = this.recovery.paused;
+      const offBottom = anchor === "not_at_bottom";
+      const wasOffBottom = this.recovery.offBottom;
+      const resumed = this.recovery.paused || (wasOffBottom && !offBottom);
+      if (offBottom && !wasOffBottom && !resumed) this.recovery.suspendReplies();
       if (cold) {
         if (previous) this.recovery.changeContext();
         this.db.exec("DELETE FROM ax2_bindings");
@@ -388,7 +391,7 @@ export class AxState {
             id,
             Math.max(increase, same ? (watch ?? 0) : 0),
             "pending",
-            dot || !!(resumed && changed && !increase && !wasPending && old?.window === "[]"),
+            dot || !!((resumed || offBottom) && changed && !increase && !wasPending && old?.window === "[]"),
           );
         // Only fresh evidence renews a failed background attempt. retry()
         // keeps its checkpoint, so success still requires manual review.
@@ -402,8 +405,11 @@ export class AxState {
           )
           .run(id, Math.min(10000, increase), Number(fresh), Number(resumed || fresh || newlySelected));
       }
-      this.recovery.resume(anchor);
+      this.recovery.resume(anchor ?? (wasOffBottom ? "unverified" : undefined));
       this.diagnostic("last_ax_poll_status", conflicts ? "AX_AMBIGUOUS:" + conflicts : "ok:" + rows.length);
+      // Keep observing badges and identity while the user reads history.
+      // Neither the selected chat nor a background switch can prove its tail.
+      if (offBottom) return [];
       // Park failed zero-count work before LIMIT so it cannot monopolize
       // window switches. A badge cleared on another client stays in d.pending.
       const jobs = this.db

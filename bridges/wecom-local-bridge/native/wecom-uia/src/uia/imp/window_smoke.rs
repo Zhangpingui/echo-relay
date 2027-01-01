@@ -345,6 +345,34 @@ fn inspect(pid: u32, hwnd: HWND) {
     assert_eq!(send(&mut ui).state, "not_attempted");
     assert_eq!((ui.writes, ui.presses), (1, 1));
     eprintln!("WPF restore: one new incoming bubble, stable second read, no additional write");
+
+    // Crop the last of the four rows, keeping the roster visible. The
+    // watch path must notice the height change without reading a bubble.
+    let names: Vec<_> = watch
+        .iter()
+        .map(|r| (r.name.as_str(), r.selected))
+        .collect();
+    let anchor = || watch_chat_anchor(&uia, &root, frame, &list, &names, "Alpha");
+    assert_eq!(anchor(), "ready");
+    for expected in ["not_at_bottom", "ready"] {
+        ui.fixture_action("Toggle viewport");
+        let until = Instant::now() + Duration::from_secs(3);
+        while anchor() != expected {
+            assert!(
+                Instant::now() < until,
+                "expected {expected}, saw {}",
+                anchor()
+            );
+            ui.pause();
+        }
+        check_rows(&watch_sidebar_rows(&uia, &list, frame, 3));
+    }
+    assert_eq!(
+        guarded_read(&mut ui, &target, true, false).unwrap().keys(),
+        recovered.keys()
+    );
+    assert_eq!((ui.writes, ui.presses), (1, 1));
+    eprintln!("WPF viewport: clipped end detected, roster preserved, full end restored");
 }
 
 #[test]

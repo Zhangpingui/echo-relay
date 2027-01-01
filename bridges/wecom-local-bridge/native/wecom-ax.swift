@@ -63,6 +63,13 @@ func axRows(_ element: AXUIElement) -> [AXUIElement] {
     return axChildren(element)
 }
 
+func axAttributeCount(_ element: AXUIElement, _ attribute: String) -> Int? {
+    var count: CFIndex = 0
+    guard AXUIElementGetAttributeValueCount(element, attribute as CFString, &count) == .success,
+          count >= 0 else { return nil }
+    return count
+}
+
 func axFrame(_ element: AXUIElement) -> CGRect? {
     var posRef: CFTypeRef?
     var sizeRef: CFTypeRef?
@@ -205,7 +212,13 @@ struct PaneContainer {
     let element: AXUIElement
     let role: String
     let frame: CGRect
-    let rowCount: Int
+    // Discovery only needs geometry. Query row counts on demand, preserving
+    // the visible-rows preference and the fallback for older AX providers.
+    var rowCount: Int {
+        axAttributeCount(element, kAXVisibleRowsAttribute as String)
+            ?? axAttributeCount(element, kAXRowsAttribute as String)
+            ?? axRows(element).count
+    }
 }
 
 func collectListContainers(_ root: AXUIElement, maxDepth: Int = 10, depth: Int = 0, out: inout [PaneContainer]) {
@@ -213,8 +226,7 @@ func collectListContainers(_ root: AXUIElement, maxDepth: Int = 10, depth: Int =
     let role = axRole(root)
     if role == (kAXTableRole as String) || role == (kAXOutlineRole as String) || role == (kAXListRole as String) {
         if let f = axFrame(root), f.width >= 140 && f.height >= 160 {
-            let rows = axRows(root)
-            out.append(PaneContainer(element: root, role: role, frame: f, rowCount: rows.count))
+            out.append(PaneContainer(element: root, role: role, frame: f))
             // Do not treat embedded message cards as peer conversation panes.
             return
         }
@@ -533,6 +545,19 @@ func viewport(_ list: PaneContainer, window: WindowInfo, requireScroll: Bool = f
         }
     }
     return requireScroll ? .null : clip
+}
+
+// A negative hint for a restored window. Only request the table's final
+// element, never its descendants, text, or the entire AXRows array.
+func watchTailObstructed(_ list: PaneContainer, window: WindowInfo) -> Bool {
+    let attribute = kAXRowsAttribute as String
+    guard !window.minimized, let count = axAttributeCount(list.element, attribute), count > 0 else { return false }
+    var slice: CFArray?
+    guard AXUIElementCopyAttributeValues(list.element, attribute as CFString, count - 1, 1, &slice) == .success,
+          let rows = slice as? [AXUIElement], rows.count == 1,
+          watchTailBelowViewport(axFrame(rows[0]), in: viewport(list, window: window)) else { return false }
+    // A resize or an arriving message can invalidate the one-row sample.
+    return axAttributeCount(list.element, attribute) == count && axFrame(list.element) == list.frame
 }
 
 func messageViewport(messageList: PaneContainer, window: WindowInfo, trace: ReadDiagnostics?, requireSuffix: Bool = false)
@@ -1340,9 +1365,12 @@ struct WeComAx {
                 "chats": items,
             ]
             if watch {
-                let count = findMessageListContainer(win: win, chatList: chatList)?.rowCount ?? 0
+                let pane = findMessageListContainer(win: win, chatList: chatList)
                 payload["anchor_state"] = watchAnchorState(rows.map { ($0.name, $0.selected) }, header: header,
-                    composer: watchComposer(win: win, list: chatList), hasMessages: count > 0)
+                    composer: watchComposer(win: win, list: chatList), hasMessages: (pane?.rowCount ?? 0) > 0) {
+                    guard let pane else { return false }
+                    return watchTailObstructed(pane, window: win)
+                }
                 guard watchWindowUnchanged(app, win, context) else { failJSON("AX_CONTEXT_CHANGED", "企微窗口状态已变化。") }
             }
             writeJSON(payload)

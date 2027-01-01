@@ -358,6 +358,7 @@ pub fn watch_anchor_state(
     header: &str,
     composer: WatchComposer,
     has_messages: bool,
+    off_bottom: impl FnOnce() -> bool,
 ) -> &'static str {
     let mut selected = rows.iter().filter(|row| row.1);
     let Some((name, _)) = selected.next() else { return "no_selection" };
@@ -377,7 +378,30 @@ pub fn watch_anchor_state(
     if !has_messages {
         return "no_messages";
     }
-    if composer == WatchComposer::Empty { "ready" } else { "unverified" }
+    if composer != WatchComposer::Empty {
+        return "unverified";
+    }
+    if off_bottom() { "not_at_bottom" } else { "ready" }
+}
+
+/// Only a negative hint. Missing metadata still requires the usual guarded bottom proof.
+pub fn watch_off_bottom(
+    viewport: Rect,
+    scroll: Result<BottomProof, BottomIssue>,
+    last_row: impl FnOnce() -> Option<Rect>,
+) -> bool {
+    if viewport.is_null_or_empty() {
+        return false;
+    }
+    if matches!(scroll, Err(BottomIssue::ScrolledUp)) {
+        return true;
+    }
+    last_row().is_some_and(|r| {
+        !r.is_null_or_empty()
+            && r.min_x() < viewport.max_x()
+            && r.max_x() > viewport.min_x()
+            && r.max_y() > viewport.max_y()
+    })
 }
 
 fn is_hh_mm(s: &str) -> bool {
@@ -1647,7 +1671,7 @@ mod tests {
     fn watch_diagnostics_never_authorize_a_switch() {
         use WatchComposer::*;
         let state = |rows: &[(&str, bool)], header: &str, input, messages| {
-            watch_anchor_state(rows, header, input, messages)
+            watch_anchor_state(rows, header, input, messages, || panic!("not a ready anchor"))
         };
         let active = &[("甲", true)];
         assert_eq!(state(&[("甲", false)], "甲", Empty, true), "no_selection");
@@ -1658,7 +1682,8 @@ mod tests {
         assert_eq!(state(active, "甲", Draft, true), "draft");
         assert_eq!(state(active, "甲", Unknown, true), "unverified");
         assert_eq!(state(active, "甲", Empty, false), "no_messages");
-        assert_eq!(state(active, "甲", Empty, true), "ready");
+        assert_eq!(watch_anchor_state(active, "甲", Empty, true, || false), "ready");
+        assert_eq!(watch_anchor_state(active, "甲", Empty, true, || true), "not_at_bottom");
 
         for draft in [None, Some("合成草稿".into())] {
             let mut f = Fixture::new();
@@ -1666,6 +1691,39 @@ mod tests {
             assert!(guarded_read(&mut f, &target_second(), false, true).is_none());
             assert!(guarded_read(&mut f, &target_first(), true, false).is_some());
             assert!(f.log.is_empty());
+        }
+    }
+
+    #[test]
+    fn watch_only_flags_known_scroll_or_clipping() {
+        use BottomIssue::*;
+        let clip = Rect::new(30.0, 10.0, 400.0, 200.0);
+        let end = Rect::new(30.0, 170.0, 400.0, 40.0);
+        let clipped = Rect::new(30.0, 171.0, 400.0, 40.0);
+        let bottom = BottomProof::scroll(3, 1, 100.0, 25.0);
+        let higher = BottomProof::scroll(3, 1, 99.99, 25.0);
+        assert!(watch_off_bottom(clip, higher, || panic!("scroll already conclusive")));
+        assert!(watch_off_bottom(clip, bottom, || Some(clipped)));
+        assert!(watch_off_bottom(clip, Err(PatternUnavailable), || Some(clipped)));
+        assert!(watch_off_bottom(clip, bottom, || Some(Rect::new(429.0, 220.0, 80.0, 40.0))));
+        assert!(!watch_off_bottom(Rect::NULL, bottom, || Some(end)));
+        // A wide row, a clipped top or a different column do not imply scrolling up.
+        for row in [
+            Rect::new(29.0, 170.0, 420.0, 40.0),
+            Rect::new(30.0, 5.0, 400.0, 205.0),
+            Rect::new(430.0, 171.0, 30.0, 40.0),
+            Rect::new(0.0, 171.0, 30.0, 40.0),
+            Rect::new(50.0, 210.0, 0.0, 10.0),
+        ] {
+            assert!(!watch_off_bottom(clip, bottom, || Some(row)), "{row:?}");
+        }
+        for scroll in [
+            bottom, BottomProof::scroll(3, 0, -1.0, 100.0), BottomProof::scroll(3, 1, 50.0, 100.0),
+            Err(PatternUnavailable), Err(CountUnverified), Err(RowsUnavailable),
+        ] {
+            for row in [None, Some(Rect::NULL), Some(end)] {
+                assert!(!watch_off_bottom(clip, scroll, || row));
+            }
         }
     }
 

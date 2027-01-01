@@ -935,7 +935,10 @@ export type ServerSseEvent =
   | { type: "action.updated"; payload: PendingAction }
   | { type: "message.created"; payload: Message }
   | { type: "channel.updated"; payload: Channel }
-  | { type: "wecom.observation.changed"; payload: { phase: AxContinuity["phase"] | null } }
+  | {
+      type: "wecom.observation.changed";
+      payload: { phase: AxContinuity["phase"] | null; reason?: AxContinuity["reason"] };
+    }
   | { type: "settings.updated"; payload: SystemSettings }
   | { type: "work.updated"; payload: { workItemId?: string; reason: string; ts: string } }
   | { type: "kill_switch.updated"; payload: { enabled: boolean; cancelledBufferingCount: number } }
@@ -971,6 +974,7 @@ export const AxContinuitySchema = z.object({
     "window_gap",
     "offscreen",
     "unverified_anchor",
+    "not_at_bottom",
     "user_draft",
     "none",
   ]),
