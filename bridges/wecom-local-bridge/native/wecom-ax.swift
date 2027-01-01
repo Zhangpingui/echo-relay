@@ -166,7 +166,8 @@ struct TextNode {
     let element: AXUIElement
 }
 
-func collectTextNodes(_ root: AXUIElement, maxDepth: Int = 10, depth: Int = 0, out: inout [TextNode]) {
+func collectTextNodes(_ root: AXUIElement, maxDepth: Int = 10, depth: Int = 0, out: inout [TextNode],
+                      sidebarIcon: ((SidebarPart) -> Void)? = nil) {
     if depth > maxDepth { return }
     let role = axRole(root)
     let frame = axFrame(root) ?? .zero
@@ -183,29 +184,19 @@ func collectTextNodes(_ root: AXUIElement, maxDepth: Int = 10, depth: Int = 0, o
         let title = axString(root, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
         let desc = axString(root, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
         let text = !title.isEmpty ? title : desc
-        if !text.isEmpty && (text.count <= 40) {
+        if let sidebarIcon {
+            // Empty buttons can be nested below a cell or an avatar. Keep
+            // their own bounds and do not use their descriptions as labels.
+            let untitled = role == (kAXButtonRole as String) && title.isEmpty
+            sidebarIcon(SidebarPart(untitled ? .untitledButton : .icon, text, frame))
+        } else if !text.isEmpty && (text.count <= 40) {
             out.append(TextNode(text: text, role: role, frame: frame, element: root))
         }
     }
 
     for child in axChildren(root) {
-        collectTextNodes(child, maxDepth: maxDepth, depth: depth + 1, out: &out)
+        collectTextNodes(child, maxDepth: maxDepth, depth: depth + 1, out: &out, sidebarIcon: sidebarIcon)
     }
-}
-
-func parseUnreadBadge(_ s: String) -> Int? {
-    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let n = Int(trimmed), n > 0 && n <= 9999 {
-        return n
-    }
-    if trimmed.hasSuffix("+"), let n = Int(trimmed.dropLast()), n > 0 {
-        return n
-    }
-    if let r = trimmed.range(of: #"(\d+)\s*条未读"#, options: .regularExpression) {
-        let digits = trimmed[r].filter { $0.isNumber }
-        if let n = Int(digits), n > 0 { return n }
-    }
-    return nil
 }
 
 // MARK: - Pane Discovery (Geometry + Role Based)
@@ -406,6 +397,7 @@ struct ChatRowInfo {
     let timeText: String
     let unreadCount: Int
     let hasUnreadDot: Bool
+    let archiveUnreadUncertain: Bool
     let selected: Bool
     let frame: CGRect
 }
@@ -478,86 +470,23 @@ func parseChatRows(chatList: PaneContainer, window: WindowInfo, limit: Int) -> [
         guard sidebarRowVisible(rowFrame, in: clip) else { continue }
 
         var nodes: [TextNode] = []
-        collectTextNodes(row, maxDepth: 8, out: &nodes)
-
-        // Also check row's own AXDescription / AXTitle as fallback
-        let rowDesc = axString(row, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
-        let rowTitle = axString(row, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        var parts: [SidebarPart] = []
+        collectTextNodes(row, maxDepth: 8, out: &nodes, sidebarIcon: { parts.append($0) })
+        parts.append(contentsOf: nodes.map { SidebarPart(.text, $0.text, $0.frame) })
+        let fields = parseSidebarRow(parts, row: rowFrame,
+            title: axString(row, kAXTitleAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines),
+            description: axString(row, kAXDescriptionAttribute as String).trimmingCharacters(in: .whitespacesAndNewlines))
         let selected = axBool(row, kAXSelectedAttribute as String) ?? false
-
-        var name = ""
-        var subtitle = ""
-        var preview = ""
-        var timeText = ""
-        var unreadCount = 0
-
-        let sortedNodes = nodes.sorted { a, b in
-            if abs(a.frame.minY - b.frame.minY) > 8 { return a.frame.minY < b.frame.minY }
-            return a.frame.minX < b.frame.minX
-        }
-
-        // Extract numeric unread badges from any role (including badges inside buttons/images)
-        for node in sortedNodes {
-            if let badge = parseUnreadBadge(node.text), node.frame.width < 46 {
-                unreadCount = max(unreadCount, badge)
-            }
-        }
-
-        // Strictly use real text roles for chat name/subtitle/preview — never AXImage descriptions
-        // such as "avatar face chat" or "icon conversation phone"!
-        let textNodes = sortedNodes.filter { node in
-            node.role == (kAXStaticTextRole as String)
-                || node.role == (kAXTextFieldRole as String)
-                || node.role == (kAXTextAreaRole as String)
-        }
-
-        var nameY: CGFloat? = nil
-        for node in textNodes {
-            let t = node.text
-            if let badge = parseUnreadBadge(t), node.frame.width < 46 {
-                unreadCount = max(unreadCount, badge)
-                continue
-            }
-            if isTimeLikeText(t) && node.frame.maxX > rowFrame.minX + rowFrame.width * 0.55 {
-                if timeText.isEmpty { timeText = t }
-                continue
-            }
-            if name.isEmpty {
-                name = t
-                nameY = node.frame.minY
-            } else if let ny = nameY, abs(node.frame.minY - ny) <= 8 && subtitle.isEmpty && t.count <= 24 {
-                subtitle = t
-            } else if preview.isEmpty {
-                preview = t
-            }
-        }
-
-        if name.isEmpty && !rowTitle.isEmpty {
-            name = rowTitle
-        } else if name.isEmpty && !rowDesc.isEmpty {
-            let parts = rowDesc.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            name = parts.first ?? rowDesc
-            if parts.count > 1 { preview = parts.dropFirst().joined(separator: " ") }
-        }
-
-        if unreadCount == 0, let badgeFromDesc = parseUnreadBadge(rowDesc) {
-            unreadCount = badgeFromDesc
-        }
-
-        if !name.isEmpty {
-            let hasUnreadDot = axChildren(row).contains { child in
-                guard axRole(child) == (kAXButtonRole as String), let box = axFrame(child) else { return false }
-                return isUnreadDot(xOffset: box.minX - rowFrame.minX, size: box.size,
-                                   title: axString(child, kAXTitleAttribute as String))
-            }
+        if !fields.name.isEmpty {
             result.append(ChatRowInfo(
                 element: row,
-                name: name,
-                subtitle: subtitle,
-                preview: preview,
-                timeText: timeText,
-                unreadCount: unreadCount,
-                hasUnreadDot: hasUnreadDot,
+                name: fields.name,
+                subtitle: fields.subtitle,
+                preview: fields.preview,
+                timeText: fields.timeText,
+                unreadCount: fields.unreadCount,
+                hasUnreadDot: fields.hasUnreadDot,
+                archiveUnreadUncertain: fields.archiveUnreadUncertain,
                 selected: selected,
                 frame: rowFrame
             ))
@@ -903,7 +832,8 @@ final class LiveControls: AxControls {
         let candidates = rows().filter { $0.name.lowercased() == target.name.lowercased() }
         guard target.context == context, candidates.count == 1, let row = candidates.first,
               row.name == target.name, row.subtitle == target.subtitle, !row.selected else { return false }
-        guard !archive || archiveMaySelect(unread: row.unreadCount, hasDot: row.hasUnreadDot) else {
+        guard !archive || archiveMaySelect(unread: row.unreadCount, hasDot: row.hasUnreadDot,
+                                          uncertain: row.archiveUnreadUncertain) else {
             trace?.failure.reason = .archive_unread
             return false
         }

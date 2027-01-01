@@ -190,12 +190,130 @@ struct MessageTail {
 
 // A silent conversation may have a small, unlabelled badge instead of a number.
 func isUnreadDot(xOffset: CGFloat, size: CGSize, title: String) -> Bool {
-    xOffset >= 0 && xOffset < 85 && size.width >= 6 && size.height >= 6 &&
+    xOffset >= 0 && xOffset < 85 && (6...24).contains(size.width) && (6...24).contains(size.height) &&
         title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 }
 
-func archiveMaySelect(unread: Int, hasDot: Bool) -> Bool {
-    unread == 0 && !hasDot
+func archiveMaySelect(unread: Int, hasDot: Bool, uncertain: Bool = false) -> Bool {
+    unread == 0 && !hasDot && !uncertain
+}
+
+func parseUnreadBadge(_ s: String) -> Int? {
+    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let n = Int(trimmed), n > 0 && n <= 9999 {
+        return n
+    }
+    if trimmed.hasSuffix("+"), let n = Int(trimmed.dropLast()), n > 0 {
+        return n
+    }
+    if let r = trimmed.range(of: #"(\d+)\s*条未读"#, options: .regularExpression) {
+        let digits = trimmed[r].filter { $0.isNumber }
+        if let n = Int(digits), n > 0 { return n }
+    }
+    return nil
+}
+
+struct SidebarPart {
+    enum Kind { case text, icon, untitledButton }
+    let kind: Kind
+    let text: String
+    let frame: CGRect
+
+    init(_ kind: Kind, _ text: String, _ frame: CGRect) {
+        self.kind = kind
+        self.text = text
+        self.frame = frame
+    }
+}
+
+struct SidebarRowContent {
+    var name = ""
+    var subtitle = ""
+    var preview = ""
+    var timeText = ""
+    var unreadCount = 0
+    var hasUnreadDot = false
+    var archiveUnreadUncertain = false
+}
+
+// For the ordinary list only. Text on the second line is a preview even
+// when its entire content is a number. An icon can carry its own count.
+func parseSidebarRow(_ parts: [SidebarPart], row: CGRect, title: String, description: String) -> SidebarRowContent {
+    var result = SidebarRowContent()
+    var labels: [SidebarPart] = []
+    for part in parts {
+        let box = part.frame
+        let inside = box.size.width > 0 && box.size.height > 0 && row.contains(box)
+        if inside && part.kind == .text && box.minY >= row.midY - 1 {
+            // Even when no upper label is available, a lower line can only
+            // supply the preview. Require an independent name below.
+            if result.preview.isEmpty { result.preview = part.text }
+            continue
+        }
+        if let count = parseUnreadBadge(part.text) {
+            if box.width < 46 {
+                if inside && (part.kind != .text || watchHeaderFrame(box, row: row)) {
+                    result.unreadCount = max(result.unreadCount, count)
+                } else {
+                    result.archiveUnreadUncertain = true
+                }
+                continue
+            }
+        }
+        if part.kind == .untitledButton {
+            let offset = box.minX - row.minX
+            if !inside {
+                result.archiveUnreadUncertain = true
+            } else if isUnreadDot(xOffset: offset, size: box.size, title: "") {
+                result.hasUnreadDot = true
+            } else if offset >= 0 && offset < 85 && box.width >= 6 && box.height >= 6 {
+                // Preserve the old archive veto for an ambiguous large button.
+                result.archiveUnreadUncertain = true
+            }
+        } else if part.kind == .text {
+            labels.append(part)
+        }
+    }
+    labels.sort { a, b in
+        if abs(a.frame.minY - b.frame.minY) > 8 { return a.frame.minY < b.frame.minY }
+        return a.frame.minX < b.frame.minX
+    }
+    var nameY: CGFloat?
+    for label in labels {
+        let text = label.text
+        if isTimeLikeText(text) && label.frame.maxX > row.minX + row.width * 0.55 {
+            if result.timeText.isEmpty { result.timeText = text }
+        } else if result.name.isEmpty {
+            result.name = text
+            nameY = label.frame.minY
+        } else if let y = nameY, abs(label.frame.minY - y) <= 8 && result.subtitle.isEmpty && text.count <= 24 {
+            result.subtitle = text
+        } else if result.preview.isEmpty {
+            result.preview = text
+        }
+    }
+
+    // A combined description supplies a fallback label, never an unread
+    // count. Block automatic archive selection if the old signal might
+    // represent a real badge rather than an independently positioned preview.
+    let fields = description.split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    if parseUnreadBadge(description) != nil &&
+        !(fields.count == 2 && fields[0] == result.name && fields[1] == result.preview) {
+        result.archiveUnreadUncertain = true
+    }
+    if result.name.isEmpty {
+        func usableName(_ name: String) -> Bool {
+            !name.isEmpty && name != result.preview && !name.allSatisfy { $0.isNumber }
+                && parseUnreadBadge(name) == nil
+        }
+        if usableName(title) { result.name = title }
+        else if let name = fields.first, usableName(name) { result.name = name }
+        if result.preview.isEmpty && fields.count == 2 && fields[0] == result.name {
+            result.preview = fields[1]
+        }
+    }
+    return result
 }
 
 func isMainWeComTitle(_ title: String) -> Bool {

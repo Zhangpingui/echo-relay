@@ -44,3 +44,13 @@ cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/
 ## TC-1009 · 失败任务与后台切换
 
 在桥的 `continuity.test.ts` 中让多条只有预览变化的后台会话读取失败。重启后连续轮询超过两次最大退避周期，旧任务仍保留且不触发切换。新未读和当前会话应能在首轮读取。新预览可触发一次重读，手动选中即使先经过联系人刷新也应立即按当前会话核验。滚出后同名重现不能继承空任务。已记录的正数未读在手机清掉角标后仍须补读，成功时只入库一次且须人工确认。
+
+## TC-1010 · 区分数字预览、未读数和红点
+
+Mac 和 Windows 的原生用例分别检查窄数字预览、独立角标和无标题红点。第二行的「1」不能创建未读。上行缺失时，第二行文本、重复预览、仅含数字或姓名留空的行描述都不能作为绑定依据。头像、缺失坐标或混合描述不能推断为未读数，无法排除未读时禁止归档切换。
+
+在有桌面会话的 Windows 环境中，可另外运行以下验收。它会打开并最小化一个自建 WPF 窗口，按进程和窗口句柄限定 UI Automation 的读取范围。检查列表、选中行、未读提示、消息方向和草稿识别，最小化后不得唤醒窗口或暴露预览。该用例不登录企业微信，也不验证特定企微版本是否提供相同的控件。
+
+```powershell
+cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml wpf_window_smoke -- --ignored --show-output --test-threads=1
+```

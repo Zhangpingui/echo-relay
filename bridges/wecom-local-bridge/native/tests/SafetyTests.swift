@@ -430,7 +430,73 @@ struct SafetyTests {
         precondition(JSONSerialization.isValidJSONObject(trace.payload))
     }
 
+    static func sidebarUnreadChecks() {
+        let row = CGRect(x: 60, y: 100, width: 300, height: 64)
+        let title = SidebarPart(.text, "甲", CGRect(x: 120, y: 106, width: 30, height: 18))
+        let note = SidebarPart(.text, "一组", CGRect(x: 155, y: 106, width: 40, height: 18))
+        let clock = SidebarPart(.text, "10:20", CGRect(x: 293, y: 106, width: 48, height: 18))
+        let lower = CGRect(x: 120, y: 139, width: 36, height: 16)
+        let upper = CGRect(x: 100, y: 104, width: 16, height: 16)
+        let dot = CGRect(x: 100, y: 104, width: 8, height: 8)
+        let base = [title, note, clock]
+        for text in ["1", "99+", "3条未读", "提示有 7 条未读", "0", "99999", "普通预览"] {
+            let parts = base + [SidebarPart(.text, text, lower)]
+            let parsed = parseSidebarRow(parts, row: row, title: "", description: "")
+            precondition(parsed.name == "甲" && parsed.subtitle == "一组" && parsed.timeText == "10:20")
+            precondition(parsed.preview == text && parsed.unreadCount == 0 && !parsed.hasUnreadDot)
+            precondition(!parsed.archiveUnreadUncertain)
+            let summary = "甲, " + text
+            let combined = parseSidebarRow(parts, row: row, title: "", description: summary)
+            precondition(combined.preview == text && combined.unreadCount == 0)
+            let fallback = parseSidebarRow([], row: row, title: "", description: summary)
+            precondition(fallback.name == "甲" && fallback.preview == text && fallback.unreadCount == 0)
+            let previewOnly = [SidebarPart(.text, text, lower)]
+            for (title, description) in [("", ""), ("", text), (text, ""), ("", ", orphan")] {
+                let orphan = parseSidebarRow(previewOnly, row: row, title: title, description: description)
+                precondition(orphan.name.isEmpty && orphan.preview == text && orphan.unreadCount == 0)
+            }
+            for (title, description) in [("甲", ""), ("", summary)] {
+                let recovered = parseSidebarRow(previewOnly, row: row, title: title, description: description)
+                precondition(recovered.name == "甲" && recovered.preview == text && recovered.unreadCount == 0)
+            }
+        }
+        for label in [", orphan", "0", "99999", "99+", "3 条未读"] {
+            precondition(parseSidebarRow([], row: row, title: "", description: label).name.isEmpty)
+        }
+        for (label, count) in [("1", 1), ("99+", 99), ("5 条未读", 5)] {
+            for badge in [SidebarPart(.text, label, upper), SidebarPart(.icon, label, lower)] {
+                let parsed = parseSidebarRow(base + [badge, SidebarPart(.text, "2", lower)], row: row,
+                                             title: "", description: "甲, 2")
+                precondition(parsed.name == "甲" && parsed.preview == "2" && parsed.unreadCount == count)
+                precondition(!archiveMaySelect(unread: parsed.unreadCount, hasDot: parsed.hasUnreadDot,
+                                               uncertain: parsed.archiveUnreadUncertain))
+            }
+        }
+        // Collected from a nested cell. An empty button must survive flattening, but images never imply dots.
+        for (part, expected) in [(SidebarPart(.untitledButton, "", dot), true),
+                                 (SidebarPart(.untitledButton, "", CGRect(x: 68, y: 108, width: 40, height: 40)), false),
+                                 (SidebarPart(.icon, "", dot), false),
+                                 (SidebarPart(.untitledButton, "", dot.offsetBy(dx: 80, dy: 0)), false)] {
+            let parsed = parseSidebarRow(base + [part], row: row, title: "", description: "")
+            precondition(parsed.hasUnreadDot == expected && parsed.unreadCount == 0)
+        }
+        for suspect in [SidebarPart(.text, "9", .zero), SidebarPart(.icon, "2", .zero),
+                        SidebarPart(.icon, "7", upper.offsetBy(dx: -100, dy: 0)),
+                        SidebarPart(.untitledButton, "", CGRect(x: 68, y: 108, width: 40, height: 40)),
+                        SidebarPart(.untitledButton, "", dot.offsetBy(dx: 0, dy: -20))] {
+            let parsed = parseSidebarRow(base + [suspect], row: row, title: "", description: "")
+            precondition(parsed.unreadCount == 0 && !parsed.hasUnreadDot && parsed.archiveUnreadUncertain)
+            precondition(!archiveMaySelect(unread: 0, hasDot: false, uncertain: parsed.archiveUnreadUncertain))
+        }
+        for summary in ["甲, 4 条未读", "4 条未读", "99+"] {
+            let parsed = parseSidebarRow(base, row: row, title: "", description: summary)
+            precondition(parsed.unreadCount == 0 && !parsed.hasUnreadDot && parsed.archiveUnreadUncertain)
+            precondition(!archiveMaySelect(unread: 0, hasDot: false, uncertain: parsed.archiveUnreadUncertain))
+        }
+    }
+
     static func main() {
+        sidebarUnreadChecks()
         sendArgumentChecks()
         staleResizedTableChecks()
         watchChecks()
@@ -461,6 +527,9 @@ struct SafetyTests {
         precondition(!archiveMaySelect(unread: 1, hasDot: false))
         precondition(!archiveMaySelect(unread: 0, hasDot: true))
         precondition(isUnreadDot(xOffset: 36, size: CGSize(width: 8, height: 8), title: ""))
+        for size in [CGSize(width: 25, height: 8), CGSize(width: 8, height: 25), CGSize(width: 40, height: 40)] {
+            precondition(!isUnreadDot(xOffset: 12, size: size, title: ""), "An avatar is not an unread dot")
+        }
         precondition(!isUnreadDot(xOffset: 144, size: CGSize(width: 8, height: 8), title: ""))
         precondition(!isUnreadDot(xOffset: 20, size: CGSize(width: 8, height: 8), title: "2"))
         // TC-836. Do not let a clock conceal an image in strict checks.

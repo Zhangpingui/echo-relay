@@ -524,17 +524,100 @@ impl MessageTail {
     }
 }
 
+pub fn unread_count_label(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if let Ok(n) = t.parse::<i64>() {
+        if n > 0 && n <= 9999 {
+            return Some(n);
+        }
+    }
+    if let Some(prefix) = t.strip_suffix('+') {
+        if let Ok(n) = prefix.parse::<i64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(idx) = t.find("条未读") {
+        let digits: String = t[..idx]
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit() || c.is_whitespace())
+            .filter(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(n) = digits.parse::<i64>() {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+// A provider may expose a combined label when no separate name is available.
+pub fn sidebar_fallback<'a>(label: &'a str, preview: &str) -> Option<(&'a str, &'a str)> {
+    let (title, body) = label.split_once(',').unwrap_or((label, ""));
+    let title = title.trim();
+    if title.is_empty() || title == preview || title.chars().all(char::is_numeric)
+        || unread_count_label(title).is_some() {
+        return None;
+    }
+    Some((title, body.trim()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SidebarRole { Text, Image, Button }
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SidebarBadge { Count(i64), Dot, Preview, Uncertain, Other }
+
+// A narrow label such as "1" on the second line is still a message.
+// Missing geometry is insufficient for intake or an archive switch.
+pub fn sidebar_badge(role: SidebarRole, text: &str, frame: Rect, row: Rect) -> SidebarBadge {
+    let inside = row.contains_rect(frame);
+    if role == SidebarRole::Text && inside && frame.min_y() >= row.mid_y() - 1.0 {
+        return SidebarBadge::Preview;
+    }
+    if let Some(count) = unread_count_label(text) {
+        if frame.width < 46.0 {
+            return if inside && (role != SidebarRole::Text || watch_header_frame(frame, row)) {
+                SidebarBadge::Count(count)
+            } else {
+                SidebarBadge::Uncertain
+            };
+        }
+    }
+    if role == SidebarRole::Button && text.trim().is_empty() {
+        let x = frame.min_x() - row.min_x();
+        if !row.contains_rect(frame) {
+            return SidebarBadge::Uncertain;
+        }
+        if is_unread_dot(x, frame.width, frame.height, text) {
+            return SidebarBadge::Dot;
+        }
+        // Large unlabelled controls may be avatars. Keep the previous
+        // archive restriction without inventing an incoming message.
+        if x < 85.0 && frame.width >= 6.0 && frame.height >= 6.0 {
+            return SidebarBadge::Uncertain;
+        }
+    }
+    SidebarBadge::Other
+}
+
 /// A silent conversation may have a small, unlabelled badge instead of a number.
 pub fn is_unread_dot(x_offset: f64, width: f64, height: f64, title: &str) -> bool {
     x_offset >= 0.0
         && x_offset < 85.0
-        && width >= 6.0
-        && height >= 6.0
+        && (6.0..=24.0).contains(&width)
+        && (6.0..=24.0).contains(&height)
         && title.trim().is_empty()
 }
 
-pub fn archive_may_select(unread: i64, has_dot: bool) -> bool {
-    unread == 0 && !has_dot
+pub fn archive_may_select(unread: i64, has_dot: bool, uncertain: bool) -> bool {
+    unread == 0 && !has_dot && !uncertain
 }
 
 pub fn is_main_wecom_title(title: &str) -> bool {
@@ -1794,6 +1877,44 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_or_badge_alone_cannot_identify_a_conversation() {
+        assert_eq!(sidebar_fallback("1", "1"), None);
+        assert_eq!(sidebar_fallback("3 条未读", ""), None);
+        assert_eq!(sidebar_fallback("Preview", "Preview"), None);
+        assert_eq!(sidebar_fallback(", orphan", ""), None);
+        assert_eq!(sidebar_fallback("0", ""), None);
+        assert_eq!(sidebar_fallback("99999", ""), None);
+        assert_eq!(sidebar_fallback("Alpha, 1", ""), Some(("Alpha", "1")));
+        assert_eq!(sidebar_fallback("Alpha, x,y", ""), Some(("Alpha", "x,y")));
+    }
+
+    #[test]
+    fn numeric_previews_are_not_badges_and_ambiguous_evidence_never_unlocks_archive() {
+        use SidebarBadge::{Count, Dot, Other, Preview, Uncertain};
+        use SidebarRole::{Button, Image, Text};
+        let row = Rect::new(8.0, 12.0, 292.0, 64.0);
+        let top = Rect::new(40.0, 17.0, 20.0, 16.0);
+        let preview = Rect::new(78.0, 49.0, 20.0, 16.0);
+        for text in ["0", "99999", "Preview"] {
+            assert_eq!(sidebar_badge(Text, text, preview, row), Preview);
+        }
+        for (text, count) in [("1", 1), ("99+", 99), ("3 条未读", 3)] {
+            assert_eq!(sidebar_badge(Text, text, top, row), Count(count));
+            assert_eq!(sidebar_badge(Text, text, preview, row), Preview);
+            assert_eq!(sidebar_badge(Text, text, Rect { width: 130.0, ..preview }, row), Preview);
+            assert_eq!(sidebar_badge(Image, text, preview, row), Count(count));
+            assert_eq!(sidebar_badge(Button, text, preview, row), Count(count));
+            assert_eq!(sidebar_badge(Text, text, Rect::NULL, row), Uncertain);
+        }
+        assert_eq!(sidebar_badge(Text, "5", Rect::new(0.0, 14.0, 12.0, 12.0), row), Uncertain);
+        assert_eq!(sidebar_badge(Button, "", Rect::new(40.0, 15.0, 8.0, 8.0), row), Dot);
+        assert_eq!(sidebar_badge(Button, "", Rect::new(22.0, 16.0, 40.0, 40.0), row), Uncertain);
+        assert_eq!(sidebar_badge(Image, "", top, row), Other);
+        assert!(!is_unread_dot(20.0, 40.0, 40.0, ""));
+        assert!(!archive_may_select(0, false, true));
+    }
+
+    #[test]
     fn test_header_time_status_and_badges() {
         for bad in ["", "甲 乙", "甲@公司", "甲（其他）", "甲(5)丙", "乙"] {
             assert!(!header_matches_target(bad, "甲"));
@@ -1818,9 +1939,9 @@ mod tests {
         assert!(!is_time_like_text(""));
         assert!(!is_time_like_text("2026-12-30 14:20:00 extra long text"));
 
-        assert!(archive_may_select(0, false));
-        assert!(!archive_may_select(1, false));
-        assert!(!archive_may_select(0, true));
+        assert!(archive_may_select(0, false, false));
+        assert!(!archive_may_select(1, false, false));
+        assert!(!archive_may_select(0, true, false));
 
         assert!(is_unread_dot(36.0, 8.0, 8.0, ""));
         assert!(!is_unread_dot(144.0, 8.0, 8.0, ""));

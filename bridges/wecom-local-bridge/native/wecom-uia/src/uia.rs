@@ -3,10 +3,13 @@ use serde_json::{json, Value};
 #[cfg(windows)]
 mod imp {
     use super::*;
+    #[cfg(test)]
+    mod window_smoke;
     use crate::safety::{
         archive_may_select, classify_bubble, guarded_read, guarded_send, header_matches_target,
         image_bubble_side, inline_time_label, is_main_wecom_title, is_time_like_text,
         is_unread_dot, local_digest, readable_composer, readable_wecom_index, sidebar_row_visible,
+        sidebar_badge, sidebar_fallback, unread_count_label, SidebarBadge, SidebarRole,
         standalone_image_allowed, status_reads_window, unique_main_window_index, AxControls,
         is_minimized_watch, minimized_watch_snapshot, sidebar_index, watch_anchor_state,
         watch_header_frame, AxObservation, AxTarget, MessageTail, ParsedMessage, Rect,
@@ -535,7 +538,9 @@ mod imp {
         } else if ct == UIA_ButtonControlTypeId.0 || ct == UIA_ImageControlTypeId.0 {
             let name = name_of(root);
             let text = name.trim();
-            if !text.is_empty() && text.chars().count() <= 40 {
+            // Retain empty buttons as well: unread dots can be inside groups.
+            // Message parsing separately excludes button and image labels.
+            if (ct == UIA_ButtonControlTypeId.0 || !text.is_empty()) && text.chars().count() <= 40 {
                 out.push(TextNode {
                     text: text.to_string(),
                     control_type: ct,
@@ -550,37 +555,15 @@ mod imp {
         Some(())
     }
 
-    fn parse_unread_badge(s: &str) -> Option<i64> {
-        let t = s.trim();
-        if let Ok(n) = t.parse::<i64>() {
-            if n > 0 && n <= 9999 {
-                return Some(n);
-            }
-        }
-        if let Some(prefix) = t.strip_suffix('+') {
-            if let Ok(n) = prefix.parse::<i64>() {
-                if n > 0 {
-                    return Some(n);
-                }
-            }
-        }
-        if let Some(idx) = t.find("条未读") {
-            let digits: String = t[..idx]
-                .chars()
-                .rev()
-                .take_while(|c| c.is_ascii_digit() || c.is_whitespace())
-                .filter(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .chars()
-                .rev()
-                .collect();
-            if let Ok(n) = digits.parse::<i64>() {
-                if n > 0 {
-                    return Some(n);
-                }
-            }
-        }
-        None
+    fn parse_unread_badge(node: &TextNode, row: Rect) -> SidebarBadge {
+        let role = if node.control_type == UIA_ButtonControlTypeId.0 {
+            SidebarRole::Button
+        } else if node.control_type == UIA_ImageControlTypeId.0 {
+            SidebarRole::Image
+        } else {
+            SidebarRole::Text
+        };
+        sidebar_badge(role, &node.text, node.frame, row)
     }
 
     fn find_active_chat_header(
@@ -836,6 +819,7 @@ mod imp {
         time_text: String,
         unread_count: i64,
         has_unread_dot: bool,
+        archive_unread_uncertain: bool,
         selected: bool,
     }
 
@@ -890,7 +874,7 @@ mod imp {
                     return (!strict || !is_text).then_some(());
                 }
                 let text = raw.trim();
-                if let Some(count) = parse_unread_badge(text).filter(|_| b.width < 46.0) {
+                if let Some(count) = unread_count_label(text).filter(|_| b.width < 46.0) {
                     header.unread = header.unread.max(count);
                 } else if ct == UIA_ButtonControlTypeId.0
                     && is_unread_dot(b.min_x() - frame.min_x(), b.width, b.height, text)
@@ -997,30 +981,41 @@ mod imp {
             });
 
             let mut unread_count = 0i64;
-            for n in &nodes {
-                if let Some(badge) = parse_unread_badge(&n.text) {
-                    if n.frame.width < 46.0 {
-                        unread_count = unread_count.max(badge);
-                    }
-                }
-            }
-
+            let mut has_unread_dot = false;
+            let mut archive_unread_uncertain = false;
             let mut name = String::new();
             let mut subtitle = String::new();
             let mut preview = String::new();
             let mut time_text = String::new();
             let mut name_y: Option<f64> = None;
 
-            for n in nodes.iter().filter(|n| {
-                n.control_type == UIA_TextControlTypeId.0
-                    || n.control_type == UIA_EditControlTypeId.0
-                    || n.control_type == UIA_DocumentControlTypeId.0
-            }) {
-                if let Some(badge) = parse_unread_badge(&n.text) {
-                    if n.frame.width < 46.0 {
-                        unread_count = unread_count.max(badge);
+            for n in &nodes {
+                match parse_unread_badge(n, row_frame) {
+                    SidebarBadge::Count(count) => {
+                        unread_count = unread_count.max(count);
                         continue;
                     }
+                    SidebarBadge::Dot => {
+                        has_unread_dot = true;
+                        continue;
+                    }
+                    SidebarBadge::Preview => {
+                        if preview.is_empty() {
+                            preview = n.text.clone();
+                        }
+                        continue;
+                    }
+                    SidebarBadge::Uncertain => {
+                        archive_unread_uncertain = true;
+                        continue;
+                    }
+                    SidebarBadge::Other => {}
+                }
+                if n.control_type != UIA_TextControlTypeId.0
+                    && n.control_type != UIA_EditControlTypeId.0
+                    && n.control_type != UIA_DocumentControlTypeId.0
+                {
+                    continue;
                 }
                 if is_time_like_text(&n.text)
                     && n.frame.max_x() > row_frame.min_x() + row_frame.width * 0.55
@@ -1047,35 +1042,18 @@ mod imp {
 
             if name.is_empty() {
                 let row_name = name_of(&row);
-                let trimmed = row_name.trim();
-                if !trimmed.is_empty() {
-                    let parts: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-                    name = parts[0].to_string();
-                    if parts.len() > 1 {
-                        preview = parts[1..].join(" ");
+                if let Some((title, body)) = sidebar_fallback(&row_name, &preview) {
+                    name = title.to_string();
+                    if preview.is_empty() {
+                        preview = body.to_string();
                     }
-                    if unread_count == 0 {
-                        if let Some(b) = parse_unread_badge(trimmed) {
-                            unread_count = b;
-                        }
-                    }
+                    // A combined accessibility description can include the
+                    // preview itself. It cannot establish a badge count.
+                    archive_unread_uncertain |= unread_count_label(&row_name).is_some();
                 }
             }
 
             if !name.is_empty() {
-                let has_unread_dot = children_of(uia, &row).iter().any(|child| {
-                    control_type_of(child) == UIA_ButtonControlTypeId.0
-                        && rect_of(child)
-                            .map(|b| {
-                                is_unread_dot(
-                                    b.min_x() - row_frame.min_x(),
-                                    b.width,
-                                    b.height,
-                                    &name_of(child),
-                                )
-                            })
-                            .unwrap_or(false)
-                });
                 out.push(ChatRowInfo {
                     element: row,
                     name,
@@ -1084,6 +1062,7 @@ mod imp {
                     time_text,
                     unread_count,
                     has_unread_dot,
+                    archive_unread_uncertain,
                     selected,
                 });
             }
@@ -1709,7 +1688,9 @@ mod imp {
             if row.name != target.name
                 || row.subtitle != target.subtitle
                 || row.selected
-                || (self.archive && !archive_may_select(row.unread_count, row.has_unread_dot))
+                || (self.archive && !archive_may_select(
+                    row.unread_count, row.has_unread_dot, row.archive_unread_uncertain,
+                ))
                 || self.composer().as_deref() != Some("")
                 || !self.may_act()
             {

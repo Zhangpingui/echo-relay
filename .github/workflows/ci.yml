@@ -38,6 +38,11 @@ jobs:
       - name: Test native Windows UIA helper crate (wecom-uia)
         run: cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml
 
+      - name: Read an isolated WPF window through Windows UI Automation
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        run: cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml wpf_window_smoke -- --ignored --show-output --test-threads=1
+
       - name: Typecheck all 6 workspaces
         run: npm run typecheck
 
