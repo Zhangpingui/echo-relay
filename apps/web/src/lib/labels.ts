@@ -842,6 +842,8 @@ export function axDiagnosticLabels(state: {
         ? "只读试运行"
         : !state.axGuardNegotiated
           ? "未协商本机复核"
+          : state.axHealth?.macSendAction === "verified_return" ? "逐条复核 · 定向 Return"
+          : state.axHealth?.macSendAction === "button" ? "逐条复核 · 仅用发送按钮"
           : "逐条复核，自动回复另需授权",
   };
 }

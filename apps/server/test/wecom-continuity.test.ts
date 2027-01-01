@@ -5,7 +5,7 @@ import { buildServer } from "../src/app.js";
 import { NativeAxWeComTransport, WeComLocalBridge } from "../../../bridges/wecom-local-bridge/src/index.js";
 import { SyntheticAx, chat } from "../../../bridges/wecom-local-bridge/test/synthetic-ax.js";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, approvalIdle?: () => boolean) {
   const token = randomUUID(),
     bridgeToken = randomUUID();
   const srv = await buildServer({
@@ -38,8 +38,14 @@ async function fixture(t: TestContext) {
   const transport = new NativeAxWeComTransport({
     stateDbPath: ":memory:",
     dryRun: false,
+    macSendAction: approvalIdle ? "verified_return" : "button",
     ownerMode: () => "standalone",
     execRunner: async (args, ms, stdin) => {
+      if (args.includes("--approval-idle")) {
+        assert.deepEqual(args, ["status", "--permission-only", "--approval-idle"]);
+        assert.equal(stdin, undefined);
+        return { ok: true, approval_idle: approvalIdle?.() };
+      }
       if (args[0] === "status")
         return {
           ok: true,
@@ -101,6 +107,42 @@ async function fixture(t: TestContext) {
   const initial = await bind((await list()).chats[0].externalId);
   return { srv, ws, ax, view, api, list, bind, initial, transport };
 }
+
+it("manual Return checks recent input before reserving and preserves the approval on takeover", async (t) => {
+  let idle = false, probes = 0;
+  const { srv, ws, ax, api, initial } = await fixture(t, () => {
+    probes++;
+    return idle;
+  });
+  ax.arrive("你好");
+  await ws.pollOnce();
+  const [action] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(action);
+  const path = "actions/" + action.id + "/approve";
+  const first = await api(path, { finalText: "人工回复" });
+  if (process.platform === "darwin") {
+    assert.equal(first.errorCode, "AX_APPROVAL_BUSY");
+    assert.equal(first.action.status, "pending");
+    assert.equal(ax.writes.length, 0);
+    idle = true;
+    assert.equal((await api(path, { finalText: "重新确认" })).action.status, "approved");
+    assert.equal(probes, 2);
+    assert.match(ax.writes[0], /重新确认/);
+  } else {
+    assert.equal(probes, 0);
+    assert.equal(first.action.status, "approved");
+  }
+  assert.equal(ax.writes.length, 1);
+  await api(path, { finalText: "重复" }, 409);
+  const before = probes;
+  ax.arrive("下午好");
+  await ws.pollOnce();
+  const [next] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(next);
+  await srv.orchestrator.autoSendBufferedAction(next.id);
+  assert.equal(ax.writes.length, 2);
+  assert.equal(probes, before);
+});
 
 it("an authenticated recovered event requires approval, then a fresh event is eligible again", async (t) => {
   const { srv, ws, ax, view, api, initial, transport } = await fixture(t);

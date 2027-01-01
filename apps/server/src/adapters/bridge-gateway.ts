@@ -45,6 +45,7 @@ const nativeRefusals = new Map([
   ["AX_GUARD_REQUIRED", "企微连接或发送凭据失效，未执行发送。"],
   ["AX_RECHECK_FAILED", "来信或用户操作状态无法复核，未执行发送。"],
   ["AX_APPROVAL_WAITING", "请在企微打开该会话并停在最新来信，待核对后重新确认。审批已保留，未发送。"],
+  ["AX_APPROVAL_BUSY", "当前无法确认键鼠空闲。审批已保留，未发送。请重新确认，并保持键鼠静止约两秒。"],
   ["AX_INTENT_CONFLICT", "发送内容与此前请求不一致，操作已停止。"],
   ["AX_ALREADY_ATTEMPTED", "已尝试回复该来信，请在企微核对。"],
   ["AX_EXPIRED", "发送请求已过期，未执行发送。"],
@@ -801,7 +802,8 @@ export class BridgeGateway implements ChannelAdapter {
       pending.resolve(
         receipt.delivery_state === "unknown" ||
           !description ||
-          (code === "AX_APPROVAL_WAITING" && receipt.delivery_state !== "not_attempted")
+          ((code === "AX_APPROVAL_WAITING" || code === "AX_APPROVAL_BUSY") &&
+            receipt.delivery_state !== "not_attempted")
           ? unknownSendOutcome()
           : {
               ok: false,

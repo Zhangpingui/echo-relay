@@ -1815,7 +1815,8 @@ export class EchoRelayOrchestrator {
           });
         }
 
-        const awaitingReview = sendRes.errorCode === "AX_APPROVAL_WAITING" &&
+        const awaitingReview =
+          (sendRes.errorCode === "AX_APPROVAL_WAITING" || sendRes.errorCode === "AX_APPROVAL_BUSY") &&
           isWeComAxBinding(channel.id, contact.externalId);
         const failed = this.repo.updatePendingAction(action.id, {
           status: awaitingReview ? "pending" : "failed",

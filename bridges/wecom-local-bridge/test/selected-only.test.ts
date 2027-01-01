@@ -7,9 +7,16 @@ for (const variant of ["selected", "default", "leave", "other", "conflict", "own
   it("a selected-chat scope can only restrict native access: " + variant, async (t) => {
     const ax = new SyntheticAx();
     ax.chats = [chat("小甲", 0, true), chat("小乙")];
+    const probes: string[][] = [];
     const tr = new NativeAxWeComTransport({
       dryRun: false,
-      execRunner: ax.runner,
+      execRunner: async (args, timeout, input) => {
+        if (args.includes("--approval-idle")) {
+          probes.push(input ? ["unexpected-payload"] : args);
+          return { ok: true, approval_idle: true };
+        }
+        return ax.runner(args, timeout, input);
+      },
       stateDbPath: ":memory:",
       ...(variant === "default"
         ? {}
@@ -46,6 +53,8 @@ for (const variant of ["selected", "default", "leave", "other", "conflict", "own
       },
     );
     assert.equal(res.ok, variant === "selected" || variant === "default");
+    const settle = process.platform === "darwin" && ["selected", "conflict"].includes(variant);
+    assert.deepEqual(probes, settle ? [["status", "--permission-only", "--approval-idle"]] : []);
     if (res.ok) {
       const action = ax.calls.find((c) => c[0] === "send-verified")!;
       assert.equal(action.includes("--current-only"), variant === "selected");

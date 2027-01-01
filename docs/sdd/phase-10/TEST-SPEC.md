@@ -10,6 +10,7 @@
 | TC-1004 | FR-10.4、SEC-10.5 | 新绑定的单聊仅允许主动补入一次。旧页面、失效命令和过时提醒均被拒绝。中断与主动补入的来信必须留待人工。 | 服务端 `wecom-review.test.ts`、`wecom-recovered-replay.test.ts` |
 | TC-1005 | SEC-10.5 | 模型运行、缓冲、审批、发送交接时重新核对。暂停不消耗待办。草稿、人工抢先回复、新来信和结果未知阻断重复动作。 | 服务端 `wecom-continuity.test.ts`，桥 `phase7-*.test.ts`、`selected-only.test.ts`，网页 `workbench-flow.test.ts` |
 | TC-1006 | FR-10.6 | 安装后两个 WebView 正常加载。随包服务和桥通过本地 WebSocket 完成模拟控件的补读、批准、自动回复与重绑。重启后无重复出站。 | `scripts/test-installed-desktop.mjs`、`scripts/test-installed-wecom.mjs` |
+| TC-1007 | SEC-10.5 | 仅 Mac 人工确认且已启用定向 Return 时，前台应用的一次确认可等待输入保护结束。新增操作、切换前台或缺失证据时保留待办，不预留外发。自动回复不得等待用户停手后继续。 | `VerifiedReturnTests.swift`、`wecom-continuity.test.ts`、`selected-only.test.ts` |
 
 ## 复验
 

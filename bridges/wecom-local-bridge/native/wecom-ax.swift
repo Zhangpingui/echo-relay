@@ -1229,6 +1229,11 @@ struct WeComAx {
             return AXIsProcessTrusted()
         }()
         let candidates = weComProcesses()
+        if args == ["status", "--permission-only", "--approval-idle"] {
+            let idle = axTrusted && candidates.count == 1 && !captureOnlyEnabled(home) &&
+                VerifiedReturn.approvalIdle(target: candidates[0].processIdentifier)
+            writeJSON(["ok": true, "approval_idle": idle])
+        }
         if writing && (captureOnlyEnabled(home) || candidates.count != 1) {
             failJSON("AX_READ_ONLY", "当前只允许读取。", extra: ["delivery_state":"not_attempted"])
         }

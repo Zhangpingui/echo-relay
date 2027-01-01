@@ -19,6 +19,29 @@ struct VerifiedReturnTests {
     }
 
     static func main() {
+        // A confirmation click can be less than 1.5 seconds old. Wait once
+        // in the background, without waiting out any subsequent activity.
+        var pauses = 0
+        func confirmation(_ age: Double, _ release: Double, _ foreground: Int32,
+                          _ after: Double, _ end: Int32) -> Bool {
+            var samples: [(Int32, Double, Double)] = [(foreground, age, release), (end, after, after)]
+            return VerifiedReturn.approvalIdle(target: 123, sample: { samples.removeFirst() },
+                wait: { interval in
+                    precondition(interval > 0 && interval <= 1.55)
+                    pauses += 1
+                })
+        }
+        precondition(confirmation(4, 4, 123, 0, 0))
+        precondition(!confirmation(0.1, 0.1, 123, 2, 123))
+        precondition(!confirmation(0.1, 0.8, 234, 2, 234))
+        precondition(!confirmation(0.1, 0.1, 0, 2, 0))
+        precondition(!confirmation(.nan, 0.1, 234, 2, 234))
+        precondition(pauses == 0)
+        precondition(confirmation(0.1, 0.1, 234, 1.55, 234))
+        precondition(!confirmation(0.1, 0.1, 234, 1.0, 234))
+        precondition(!confirmation(0.1, 0.1, 234, 2, 345))
+        precondition(!confirmation(0.1, 0.1, 234, 1.52, 234))
+        precondition(pauses == 4)
         precondition(VerifiedReturn.safeRole(nil) == nil)
         precondition(VerifiedReturn.safeRole("AXDialog") == "AXDialog")
         precondition(VerifiedReturn.safeRole("AXWindow") == "AXWindow")

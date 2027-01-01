@@ -1958,6 +1958,16 @@ export function SettingsAuditView({
                                 历史归档含 {wecomDiagnostics.humanChats} 个会话，已排除 {wecomDiagnostics.filteredSystemChats} 个 OA 或广播。
                                 新会话默认只生成草稿。要自动回复，请核对联系人，加入白名单并重新开启托管。
                               </div>
+                              {wecomDiagnostics.bridgeOnline && !wecomDiagnostics.bridgeDryRun &&
+                                wecomDiagnostics.axGuardNegotiated && health?.macSendAction && (
+                                <div>
+                                  {health.macSendAction === "verified_return"
+                                    ? "人工批准后请保持键鼠静止约两秒。定向 Return 仍会核对输入框、会话和最新来信。"
+                                    : clientPlatform.isDesktop
+                                      ? "企微没有发送按钮时，请先确认单按 Return 能发送。可从托盘停止本机桥，选择本次允许定向 Return 后再启动。"
+                                      : "企微没有发送按钮时，请在本机核对发送快捷键，按部署说明选择发送方式。"}
+                                </div>
+                              )}
                               {health?.ownerMode === "conflict" ? (
                                 <div className="text-amber-800" role="alert">
                                   检测到独立的企微工具或接入文件变更。为避免两个程序同时切换会话，已暂停本机读写。

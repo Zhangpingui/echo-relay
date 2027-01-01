@@ -350,7 +350,15 @@ export class NativeAxWeComTransport implements WeComTransport {
     const ownerMode = this.ownerMode();
     if (ownerMode === "conflict") return { ...health, ownerMode, status: "waiting" };
     const probe = Date.now() - this.lastProbeAt <= 60_000 ? this.lastProbe : undefined;
-    return { ...health, ownerMode, continuity: this.state.recovery.health(), ...(probe ? { probe } : {}) };
+    return {
+      ...health,
+      ownerMode,
+      continuity: this.state.recovery.health(),
+      ...(probe ? { probe } : {}),
+      ...(process.platform === "darwin" && !this.isDryRun
+        ? { macSendAction: this.verifiedReturn ? "verified_return" : "button" }
+        : {}),
+    };
   }
   pendingInbound(): BridgeMessageReceivedFrame[] {
     return this.conflict() ? [] : this.state.pendingInbound();
@@ -740,6 +748,17 @@ export class NativeAxWeComTransport implements WeComTransport {
       const binding = this.state.eligible(intent);
       if (!binding || binding.name !== target.displayName || binding.hint !== target.disambiguationHint)
         return blocked();
+      // The click that approved the message can still be in the 1.5s HID
+      // quiet period. Settle it before checking the live sidebar or reserving
+      // the action. A second gesture requires a new human confirmation.
+      if (mode === "human_approved" && this.verifiedReturn) {
+        const idle = await this.execRunner(
+          ["status", "--permission-only", "--approval-idle"],
+          Math.max(1, Math.min(3000, guard.deadlineMs - Date.now())),
+        ).catch(() => null);
+        if (!current()) return blocked("AX_EXPIRED");
+        if (idle?.ok !== true || idle.approval_idle !== true) return blocked("AX_APPROVAL_BUSY");
+      }
       const visible = await this.sidebar(Math.max(1, Math.min(6000, guard.deadlineMs - Date.now())));
       if (!visible || !current()) return blocked();
       const matches = visible.rows.filter((row) => nameKey(row.name) === nameKey(binding.name));

@@ -995,6 +995,8 @@ export const AxHealthSchema = z.object({
   probe: z.object({ running: z.boolean(), trusted: z.boolean() }).optional(),
   pendingReads: z.number().int().nonnegative().safe(),
   pendingAck: z.number().int().nonnegative().safe(),
+  // Describes a configured command path, never a grant or a current send proof.
+  macSendAction: z.enum(["button", "verified_return"]).optional(),
   continuity: AxContinuitySchema.optional(),
 });
 export type AxHealth = z.infer<typeof AxHealthSchema>;

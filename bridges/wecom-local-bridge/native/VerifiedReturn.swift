@@ -120,6 +120,43 @@ final class VerifiedReturn {
         gate = Gate(enabled: enabled)
     }
 
+    private static let inputEvents: [CGEventType] = [
+        .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel, .tabletPointer, .tabletProximity,
+        .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
+        .otherMouseDown, .otherMouseUp, .otherMouseDragged,
+    ]
+
+    // A real approval click is recent input too. Allow one short pause after
+    // a release in a different app. Never wait out later activity or a change
+    // of foreground application. This probe cannot authorize any UI action.
+    static func approvalIdle(target: pid_t, sample: () -> (pid_t, Double, Double),
+                             wait: (Double) -> Void) -> Bool {
+        let start = ProcessInfo.processInfo.systemUptime
+        let (foreground, age, release) = sample()
+        guard target > 0, foreground > 0, age.isFinite, age >= 0 else { return false }
+        if age > 1.5 { return true }
+        guard foreground != target, release.isFinite, release >= 0,
+              abs(release - age) < 0.01 else { return false }
+        wait(1.55 - age)
+        let (current, after, _) = sample()
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        return current == foreground && after.isFinite && after > elapsed && after >= 1.54 &&
+            after >= age + elapsed - 0.01
+    }
+
+    static func approvalIdle(target: pid_t) -> Bool {
+        approvalIdle(target: target, sample: {
+            let foreground = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            let ages = inputEvents.map {
+                CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
+            }
+            guard ages.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return (0, 0, 0) }
+            let release = min(CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyUp),
+                              CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .leftMouseUp))
+            return (foreground, ages.min() ?? 0, release)
+        }, wait: { Thread.sleep(forTimeInterval: $0) })
+    }
+
     // Loading an AX client can briefly yield a stale application focus.
     // Resolve it before starting the single-use transaction. Require two
     // consecutive positive observations and never retry any write or post.
@@ -333,11 +370,6 @@ final class VerifiedReturn {
         let buttonDown = NSEvent.pressedMouseButtons != 0 || states.contains { state in
             buttons.contains { CGEventSource.buttonState(state, button: $0) }
         }
-        let inputEvents: [CGEventType] = [
-            .keyDown, .keyUp, .flagsChanged, .mouseMoved, .scrollWheel, .tabletPointer, .tabletProximity,
-            .leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .rightMouseDragged,
-            .otherMouseDown, .otherMouseUp, .otherMouseDragged,
-        ]
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         let idle = inputEvents.allSatisfy {
             CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) > elapsed + 1.5

@@ -109,6 +109,7 @@ npm start -- --with-wecom-bridge
 - **命令行启动的桥** 要发送需设置 `WECOM_BRIDGE_DRY_RUN=false`，Windows 还需 `WECOM_WIN_ALLOW_SEND=true`。改完重启。已有 `capture-only` 保护仍有效。
 - **Tauri 桌面安装包** 由托盘管理本机桥。macOS 默认自动启动，可以在启动进程前设 `ECHORELAY_AUTO_START_WECOM=false`。Windows 默认手动开启且只读，自动启动需 `ECHORELAY_AUTO_START_WECOM=true`，允许发送需单独设置 `ECHORELAY_WECOM_WIN_ALLOW_SEND=true`。安装包不读取源码目录的 `.env`。
 - **Mac 上没有可用的发送按钮**。先在企微设置中确认单按 Return 会发送。通过托盘停止本机桥，点击「我已确认企微按 Return 发送，本次允许定向 Return」，再启动本机桥。该选择仅本次应用有效，命令行可设 `WECOM_MAC_SEND_ACTION=verified_return`。它不解除只读或白名单限制。发送前会核对窗口、会话、输入焦点及正文，限定目标进程，遇到草稿、输入法状态不明或用户操作就停止。若企微使用组合键发送，请保留默认 `button`。
+- **人工确认后**，使用定向 Return 时请保持键鼠静止约两秒。确认点击本身会触发短暂的输入保护。桥只等待这一次点击结束，等待期间若再次操作，会保留审批并要求重新确认。可在「设置 → 消息通道」查看本机使用的发送方式。
 - 已安装独立旧桥的 macOS 用户可先运行 `npm run wecom:unify -- check`，再按[迁移与回退手册](./docs/sdd/phase-8/MIGRATION.md)操作。不要同时启动两套窗口驱动。
 
 ## 自动回复的判定

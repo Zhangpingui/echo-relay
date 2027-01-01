@@ -259,6 +259,22 @@ it("the independent picker distinguishes retired IDs, unrelated namesakes and ne
   assert.equal(weComPickerProfile({ ...target, displayName: "小林" }, snapshot, [source]), null);
 });
 
+it("diagnostics show the actual Mac dispatch method only for a writable verified connection", () => {
+  const mode = (macSendAction: "button" | "verified_return", bridgeDryRun = false, bridgeOnline = true) =>
+    axDiagnosticLabels({
+      bridgeOnline,
+      axHealth: { ...health("watching", "none"), macSendAction },
+      bridgeDryRun,
+      axProbed: true,
+      axAuthorized: true,
+      axGuardNegotiated: true,
+    }).mode;
+  assert.match(mode("button"), /仅用发送按钮/);
+  assert.match(mode("verified_return"), /定向 Return/);
+  assert.match(mode("verified_return", true), /只读/);
+  assert.doesNotMatch(mode("verified_return", false, false), /Return/);
+});
+
 it("diagnostics distinguish readable content, background hints, recovery and manual review", () => {
   const observation = (axHealth: AxHealth, bridgeOnline = true) =>
     axDiagnosticLabels({
