@@ -6,6 +6,37 @@ import { getWeComLocalDiagnostics, type WeComLocalDiagnosticsResponse } from "@/
 import { axObservation, formatDateTime, isActiveAction } from "@/lib/labels";
 import { alertReviewTarget, WeComReviewAction } from "./WeComReview";
 
+const observationChanged = "echorelay:wecom-observation";
+type Phase = AxContinuity["phase"] | null;
+
+export function notifyWeComWindow(phase: Phase, target: EventTarget = window) {
+  target.dispatchEvent(new CustomEvent(observationChanged, { detail: phase }));
+}
+
+export function observeWeComWindow(
+  refresh: () => void,
+  surface: "diagnostics" | "picker",
+  target: EventTarget = window,
+  page: EventTarget & { readonly hidden: boolean } = document,
+) {
+  const visible = () => {
+    if (!page.hidden) refresh();
+  };
+  const changed = (event: Event) => {
+    const phase = (event as CustomEvent<Phase>).detail;
+    // A failed picker may request a fresh sidebar only after observation resumes.
+    if (surface === "diagnostics" || phase === "watching" || phase === "review") visible();
+  };
+  target.addEventListener(observationChanged, changed);
+  target.addEventListener("focus", visible);
+  page.addEventListener("visibilitychange", visible);
+  return () => {
+    target.removeEventListener(observationChanged, changed);
+    target.removeEventListener("focus", visible);
+    page.removeEventListener("visibilitychange", visible);
+  };
+}
+
 // The server checks the heartbeat and local bridge state without driving AX.
 export function useWeComDiagnostics(enabled: boolean, selected?: PendingAction) {
   const action = enabled && selected?.channelId === "wecom-local" && isActiveAction(selected.status) ? selected : undefined;
@@ -45,11 +76,11 @@ export function useWeComDiagnostics(enabled: boolean, selected?: PendingAction) 
     };
     readVisible();
     const timer = window.setInterval(readVisible, 30_000);
-    document.addEventListener("visibilitychange", readVisible);
+    const stop = observeWeComWindow(readVisible, "diagnostics");
     return () => {
       sequence.current += 1;
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", readVisible);
+      stop();
     };
   }, [enabled, refresh]);
 

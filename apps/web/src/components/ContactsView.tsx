@@ -40,7 +40,7 @@ import {
   type WeComLiveChatsResponse,
 } from "@/lib/api";
 import { suggestedRuleLabel, WeComRebindPanel, weComPickerProfile } from "./WeComRebindPanel";
-import { useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
+import { observeWeComWindow, useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
 import { latestReviewTarget, needsIntakeRefresh, WeComReviewAction } from "./WeComReview";
 import {
   contactBindingKind,
@@ -310,12 +310,7 @@ export function ContactsView({
       requested = true;
       void loadWeComLiveChats(true);
     };
-    window.addEventListener("focus", retry);
-    document.addEventListener("visibilitychange", retry);
-    return () => {
-      window.removeEventListener("focus", retry);
-      document.removeEventListener("visibilitychange", retry);
-    };
+    return observeWeComWindow(retry, "picker");
   }, [pickerOpen, pickerIssue?.retryOnFocus, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
 
   const openWeComPicker = (source?: Contact) => {

@@ -6,7 +6,7 @@ import type { AxContinuity, AxHealth, Contact } from "@echo-relay/shared";
 import { bindWeComContact, type WeComLiveChatsResponse } from "../src/lib/api";
 import { axDiagnosticLabels, contactBindingKind } from "../src/lib/labels";
 import { ContactsView } from "../src/components/ContactsView";
-import { WeComContinuity } from "../src/components/WeComContinuity";
+import { notifyWeComWindow, observeWeComWindow, WeComContinuity } from "../src/components/WeComContinuity";
 import {
   alertReviewTarget,
   latestReviewTarget,
@@ -483,4 +483,30 @@ it("review conflicts and unknown responses never become successful intake or aut
   await assert.rejects(submitReview(first, first.key), /已有记录.*收件箱/);
   await assert.rejects(submitReview(first, first.key), /未确认|未能确认/);
   assert.equal(calls, 2);
+});
+
+it("the open inbox checks a transition at once, the picker retries only on restore, and hidden tabs defer both", () => {
+  const target = new EventTarget();
+  const page = Object.assign(new EventTarget(), { hidden: false });
+  let inbox = 0;
+  let picker = 0;
+  const stopInbox = observeWeComWindow(() => inbox++, "diagnostics", target, page);
+  const stopPicker = observeWeComWindow(() => picker++, "picker", target, page);
+  notifyWeComWindow("paused", target);
+  notifyWeComWindow("blocked", target);
+  assert.deepEqual([inbox, picker], [2, 0]);
+  notifyWeComWindow("watching", target);
+  assert.deepEqual([inbox, picker], [3, 1]);
+  page.hidden = true;
+  target.dispatchEvent(new Event("focus"));
+  notifyWeComWindow("watching", target);
+  assert.deepEqual([inbox, picker], [3, 1]);
+  page.hidden = false;
+  page.dispatchEvent(new Event("visibilitychange"));
+  assert.deepEqual([inbox, picker], [4, 2]);
+  stopPicker();
+  target.dispatchEvent(new Event("focus"));
+  stopInbox();
+  notifyWeComWindow("watching", target);
+  assert.deepEqual([inbox, picker], [5, 2]);
 });

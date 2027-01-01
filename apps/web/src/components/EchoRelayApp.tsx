@@ -58,7 +58,7 @@ import {
   Sidebar,
 } from "@/components/TopBar";
 import { WorkbenchView } from "@/components/WorkbenchView";
-import { useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
+import { notifyWeComWindow, useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
 import {
   formatQuickDraftShortcut,
   getClientPlatformInfo,
@@ -679,6 +679,10 @@ export function EchoRelayApp() {
           }
           case "channel.updated": {
             upsertChannel(event.payload);
+            break;
+          }
+          case "wecom.observation.changed": {
+            notifyWeComWindow(event.payload.phase);
             break;
           }
           case "settings.updated": {

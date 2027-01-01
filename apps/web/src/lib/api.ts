@@ -879,6 +879,7 @@ const KNOWN_SSE_EVENT_TYPES: ReadonlyArray<ServerSseEvent["type"]> = [
   "action.updated",
   "message.created",
   "channel.updated",
+  "wecom.observation.changed",
   "settings.updated",
   "work.updated",
   "kill_switch.updated",

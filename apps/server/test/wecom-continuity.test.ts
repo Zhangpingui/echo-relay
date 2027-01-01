@@ -345,3 +345,32 @@ it("a paused window cancels pending countdowns and declines approval without con
   await api("actions/" + fresh.id + "/approve", { finalText: "请勿重复" }, 409);
   assert.equal(ax.writes.length, 1);
 });
+
+it("window transitions invalidate the open workbench without exposing the chat or flooding it on every poll", async (t) => {
+  const { srv, ws, ax, view, api } = await fixture(t);
+  ax.chats[0].selected = true;
+  const updates: unknown[] = [];
+  const unsubscribe = srv.eventBus.subscribe((e) => {
+    if (e.type === "wecom.observation.changed") updates.push(e.payload);
+  });
+  t.after(unsubscribe);
+  async function sample(expected: string) {
+    await ws.pollOnce();
+    for (let i = 0; i < 100; i++) {
+      const report = await api("channels/wecom-local/diagnostics");
+      if (report.axHealth?.continuity?.phase === expected) return;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.fail("no heartbeat for " + expected);
+  }
+  await sample("watching");
+  updates.length = 0;
+  view.paused = true;
+  await sample("paused");
+  await sample("paused");
+  view.paused = false;
+  await sample("watching");
+  await sample("watching");
+  assert.deepEqual(updates, [{ phase: "paused" }, { phase: "watching" }]);
+  assert.deepEqual(ax.writes, []);
+});

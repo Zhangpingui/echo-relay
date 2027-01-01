@@ -586,7 +586,8 @@ export class BridgeGateway implements ChannelAdapter {
 
     if (frame.type === "bridge.heartbeat") {
       if (current.capabilities.ax_guard === true) {
-        const previousPhase = current.axHealth?.value.continuity?.phase;
+        const previous = current.axHealth?.value.continuity;
+        const previousPhase = previous?.phase;
         const parsedHealth = AxHealthSchema.safeParse(frame.stats?.ax_health);
         // Never downgrade to cache-only binding if this socket subsequently
         // omits its health, reports malformed data or goes stale.
@@ -594,7 +595,8 @@ export class BridgeGateway implements ChannelAdapter {
         current.axHealth = parsedHealth.success
           ? { value: parsedHealth.data, receivedAt: Date.now() }
           : undefined;
-        const phase = current.axHealth?.value.continuity?.phase;
+        const observation = current.axHealth?.value.continuity;
+        const phase = observation?.phase;
         if (
           (previousPhase !== phase && (phase === "paused" || phase === "blocked")) ||
           parsedHealth.data?.ownerMode === "conflict"
@@ -609,6 +611,16 @@ export class BridgeGateway implements ChannelAdapter {
           parsedHealth.data?.ownerMode === "conflict"
         ) {
           current.liveBindings.clear();
+        }
+        // Invalidate the display, never grant send permission. A new sample
+        // timestamp alone must not trigger another diagnostics round trip.
+        if (
+          channelId === "wecom-local" &&
+          (previousPhase !== phase ||
+            previous?.reason !== observation?.reason ||
+            !!previous?.passiveVerifiedAt !== !!observation?.passiveVerifiedAt)
+        ) {
+          this.eventBus.emit({ type: "wecom.observation.changed", payload: { phase: phase ?? null } });
         }
       }
       const channel = this.repo.updateChannelStatus(channelId, "online", frame.ts || now);
