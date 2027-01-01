@@ -40,6 +40,7 @@ import {
 } from "@/lib/desktop-bridge";
 
 import { actionOutcomeLabel, bufferCountdown, channelSendHold, isActiveAction, isWeComPrewriteHold, weComSendHold } from "@/lib/labels";
+import { DraftConflict, hasDraftConflict, resolveDraftChoice } from "./DraftConflict";
 
 const PLATFORM_META: Record<
   string,
@@ -80,8 +81,13 @@ export function overlayCanApprove(item: TraySummaryItem, now: number) {
 
 // The tray summary gives only the platform. Use the fetched action to keep
 // the native guard specific to the local bridge, including on keyboard submit.
-export async function overlaySendHold(action: PendingAction) {
+export async function overlaySendHold(action: PendingAction, item?: TraySummaryItem) {
   if (isWeComPrewriteHold(action)) return prewriteNotice;
+  if (item && (item.actionId !== action.id || item.contactId !== action.contactId ||
+      item.updatedAt !== action.updatedAt || item.selectedDraft !== action.selectedDraft ||
+      item.status !== action.status || item.riskLevel !== action.riskLevel)) {
+    return "待办已变化，请重新核对最新草稿。";
+  }
   const hold = action.channel ? channelSendHold(action.channel) : null;
   if (hold || action.channelId !== "wecom-local") return hold;
   return weComSendHold(await getWeComLocalDiagnostics(action.id).catch(() => null), action);
@@ -91,15 +97,14 @@ export function OverlayView() {
   const [summary, setSummary] = useState<TraySummary | null>(null);
   const [expanded, setExpanded] = useState<boolean>(false);
   const [activeIndex, setActiveIndex] = useState<number>(0);
-  const [draftsById, setDraftsById] = useState<Record<string, string>>({});
-  const [polishTagById, setPolishTagById] = useState<Record<string, string>>({});
+  const [draftsById, setDraftsById] = useState<Record<string, { text: string; sourceDraft: string; tag: string }>>({});
   const [polishingId, setPolishingId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [flashMsg, setFlashMsg] = useState<{ text: string; tone: "ok" | "err" } | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const mountedRef = useRef(true);
   const requestSequence = useRef(0);
-  const visibleAction = useRef<string | undefined>(undefined);
+  const visibleAction = useRef<TraySummaryItem | null>(null);
   const expandedRef = useRef(expanded);
   expandedRef.current = expanded;
 
@@ -120,7 +125,7 @@ export function OverlayView() {
       setSummary(data);
       // Reordering the queue must not change the recipient being edited.
       const sameItem = includeDrafts
-        ? data.items.findIndex((item) => item.actionId === visibleAction.current)
+        ? data.items.findIndex((item) => item.actionId === visibleAction.current?.actionId)
         : -1;
       setActiveIndex((idx) =>
         sameItem >= 0 ? sameItem : data.items.length === 0 ? 0 : Math.min(idx, data.items.length - 1),
@@ -213,10 +218,12 @@ export function OverlayView() {
   const currentItem: TraySummaryItem | null = items[activeIndex] ?? items[0] ?? null;
   const prewriteHold = currentItem && !currentItem.redacted && trayPrewriteHold(currentItem);
   const firstRisk = currentItem?.policyHitLabels.find((label) => !isPrewriteLabel(label));
-  visibleAction.current = currentItem?.actionId;
+  visibleAction.current = currentItem;
+  const local = currentItem && !currentItem.redacted ? draftsById[currentItem.actionId] : undefined;
+  const conflict = currentItem && local && hasDraftConflict(currentItem.selectedDraft, local);
   const working = busyId !== null || polishingId !== null;
-  const canApprove = currentItem && !working && overlayCanApprove(currentItem, nowMs) &&
-    Boolean((draftsById[currentItem.actionId] ?? currentItem.selectedDraft).trim());
+  const canApprove = currentItem && !working && !conflict && overlayCanApprove(currentItem, nowMs) &&
+    Boolean((local?.text ?? currentItem.selectedDraft).trim());
 
   const toggleExpand = useCallback(
     async (next: boolean) => {
@@ -231,23 +238,29 @@ export function OverlayView() {
   const handlePolish = useCallback(
     async (item: TraySummaryItem, preset: Exclude<PolishPreset, "custom">) => {
       if (item.status !== "pending" || item.redacted || item.riskLevel === "L3" || trayPrewriteHold(item)) return;
-      const text = (draftsById[item.actionId] ?? item.selectedDraft).trim();
+      const edit = draftsById[item.actionId];
+      if (hasDraftConflict(item.selectedDraft, edit)) return;
+      const text = (edit?.text ?? item.selectedDraft).trim();
       if (!text) return;
       setPolishingId(item.actionId);
       try {
         const res = await polishAction(item.actionId, {
           preset,
           currentText: text,
+          expectedUpdatedAt: item.updatedAt,
         });
-        setDraftsById((prev) => ({ ...prev, [item.actionId]: res.polishedText }));
-        setPolishTagById((prev) => ({ ...prev, [item.actionId]: preset }));
+        setDraftsById((prev) => ({
+          ...prev,
+          [item.actionId]: { text: res.polishedText, sourceDraft: res.polishedText, tag: preset },
+        }));
       } catch (err) {
         showFlash(err instanceof Error ? err.message : "润色失败", "err");
       } finally {
+        await refreshSummary();
         setPolishingId(null);
       }
     },
-    [draftsById, showFlash],
+    [draftsById, refreshSummary, showFlash],
   );
 
   const handleApproveL1OrL2 = useCallback(
@@ -258,7 +271,9 @@ export function OverlayView() {
         return;
       }
       if (!overlayCanApprove(item, Date.now())) return;
-      const finalText = (draftsById[item.actionId] ?? item.selectedDraft).trim();
+      const edit = draftsById[item.actionId];
+      if (hasDraftConflict(item.selectedDraft, edit)) return;
+      const finalText = (edit?.text ?? item.selectedDraft).trim();
       if (!finalText) {
         showFlash("回复内容不能为空", "err");
         return;
@@ -267,10 +282,11 @@ export function OverlayView() {
       try {
         if (item.platform === "wecom" || item.platform === "wechat") {
           const { action } = await getAction(item.actionId);
-          const hold = await overlaySendHold(action);
+          const hold = await overlaySendHold(action, item);
+          const shown = visibleAction.current;
           if (hold || !isActiveAction(action.status) || action.riskLevel === "L3" ||
-              (action.channelId === "wecom-local" &&
-                (action.id !== item.actionId || !mountedRef.current || !expandedRef.current || visibleAction.current !== item.actionId))) {
+              !mountedRef.current || !expandedRef.current || shown?.actionId !== item.actionId ||
+              shown.updatedAt !== item.updatedAt || !overlayCanApprove(shown, Date.now())) {
             showFlash(hold || "待办已变化，请在工作台复核。", "err");
             await refreshSummary(true);
             return;
@@ -278,7 +294,8 @@ export function OverlayView() {
         }
         const res = await approveAction(item.actionId, {
           finalText,
-          polishTag: polishTagById[item.actionId] || undefined,
+          expectedUpdatedAt: item.updatedAt,
+          polishTag: edit?.tag,
         });
         if (!res.ok || res.action.status !== "approved") {
           showFlash(res.errorMessage || actionOutcomeLabel(res.action), "err");
@@ -293,7 +310,7 @@ export function OverlayView() {
         setBusyId(null);
       }
     },
-    [draftsById, polishTagById, refreshSummary, showFlash],
+    [draftsById, refreshSummary, showFlash],
   );
 
   const handleCancelBuffer = useCallback(
@@ -566,10 +583,10 @@ export function OverlayView() {
                     {firstRisk}
                   </p>
                 )}
-                {draftsById[currentItem.actionId] && (
+                {local?.text && (
                   <div className="mt-1">
                     <p>本次改稿尚未发送，请在工作台核对后再使用。</p>
-                    <p className="select-text whitespace-pre-wrap break-words text-neutral-800">{draftsById[currentItem.actionId]}</p>
+                    <p className="select-text whitespace-pre-wrap break-words text-neutral-800">{local.text}</p>
                   </div>
                 )}
               </div>
@@ -578,9 +595,9 @@ export function OverlayView() {
             {prewriteHold && (
               <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11.5px] text-amber-900">
                 {prewriteNotice}
-                {currentItem.riskLevel !== "L3" && draftsById[currentItem.actionId] && (
+                {currentItem.riskLevel !== "L3" && local?.text && (
                   <p className="mt-1 select-text whitespace-pre-wrap break-words text-neutral-800">
-                    小窗改稿供核对 · {draftsById[currentItem.actionId]}
+                    小窗改稿供核对 · {local.text}
                   </p>
                 )}
               </div>
@@ -614,14 +631,22 @@ export function OverlayView() {
                     </span>
                   )}
                 </div>
+                {conflict && !working && (
+                  <DraftConflict latest={currentItem.selectedDraft} onChoose={(choice) => {
+                    setDraftsById((prev) =>
+                      resolveDraftChoice(prev, currentItem.actionId, currentItem.selectedDraft, choice));
+                  }} />
+                )}
                 <textarea
                   rows={3}
-                  readOnly={currentItem.status !== "pending" || working || currentItem.redacted}
-                  value={draftsById[currentItem.actionId] ?? currentItem.selectedDraft}
+                  readOnly={currentItem.status !== "pending" || working || !!conflict || currentItem.redacted}
+                  value={local?.text ?? currentItem.selectedDraft}
                   onChange={(e) => {
                     const text = e.currentTarget.value;
-                    setDraftsById((prev) => ({ ...prev, [currentItem.actionId]: text }));
-                    setPolishTagById((prev) => ({ ...prev, [currentItem.actionId]: "manual_edit" }));
+                    setDraftsById((prev) => ({
+                      ...prev,
+                      [currentItem.actionId]: { text, sourceDraft: currentItem.selectedDraft, tag: "manual_edit" },
+                    }));
                   }}
                   className="w-full resize-none rounded-lg border border-neutral-200 bg-white px-2.5 py-2 text-[12.5px] leading-relaxed text-neutral-900 outline-none focus:border-neutral-400"
                 />
@@ -631,7 +656,7 @@ export function OverlayView() {
                     <button
                       key={p.preset}
                       type="button"
-                      disabled={working || currentItem.status !== "pending" || currentItem.redacted}
+                      disabled={working || !!conflict || currentItem.status !== "pending" || currentItem.redacted}
                       onClick={() => void handlePolish(currentItem, p.preset)}
                       className="rounded-full border border-neutral-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-neutral-600 hover:border-neutral-300 hover:bg-neutral-50 disabled:opacity-50"
                     >

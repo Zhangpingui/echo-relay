@@ -125,7 +125,8 @@ async function fixture(t: TestContext, channelId = "wecom-local") {
     return { pending, cmd, replay: (patch: object = {}) => exchange({ ...refusal, ...patch }) };
   };
   const dispatch = async <T>(operation: () => Promise<T>, patch: object = {}) => {
-    const attempt = await begin(operation);
+    const { updatedAt, createdAt } = current();
+    const attempt = await begin(operation, guarded && updatedAt !== createdAt ? action.id + ":" + updatedAt : action.id);
     await attempt.replay(patch);
     return attempt;
   };
@@ -161,7 +162,9 @@ it("a verified button refusal stops the countdown and preserves the manual edit"
   await s.auto();
   assert.deepEqual(s.current(), stopped);
 
-  const second = await s.dispatch(s.approve);
+  await assert.rejects(s.approve(), { statusCode: 409, errorCode: "ACTION_STALE" });
+  const second = await s.dispatch(() => s.approve(stopped.updatedAt));
+  assert.notEqual(second.cmd.idempotency_key, first.cmd.idempotency_key);
   const result = await second.pending;
   assert.equal(result.errorCode, code);
   assert.equal(result.errorMessage, reason);
@@ -177,7 +180,9 @@ it("a verified button refusal stops the countdown and preserves the manual edit"
   assert.ok(logs.every((log) => log.detail.errorCode === code && log.detail.errorMessage === reason));
   assert.doesNotMatch(JSON.stringify(logs), /synthetic private text/);
   assert.equal((await first.replay()).ok, false);
-  const approved = await s.dispatch(s.approve, success);
+  await assert.rejects(s.approve(stopped.updatedAt), { statusCode: 409, errorCode: "ACTION_STALE" });
+  const approved = await s.dispatch(() => s.approve(s.current().updatedAt), success);
+  assert.notEqual(approved.cmd.idempotency_key, second.cmd.idempotency_key);
   assert.equal((await approved.pending).action.status, "approved");
   assert.equal(s.current().uncertaintyReason, "");
   assert.deepEqual(s.repo.listAuditLogs({ actionId: initial.id, eventType: "bridge_error" }), logs);
@@ -191,7 +196,9 @@ it("an explicitly approved L3 edit stays manual and still needs a second confirm
   const s = await fixture(t);
   const { id } = s.current();
   s.repo.updatePendingAction(id, { status: "pending", bufferSendAt: null, riskLevel: "L3" });
-  const attempt = await s.dispatch(() => s.post({ finalText: "合成高风险改稿", l3Confirmed: true }));
+  const attempt = await s.dispatch(() => s.post({
+    finalText: "合成高风险改稿", l3Confirmed: true, expectedUpdatedAt: s.current().updatedAt,
+  }));
   const response = await attempt.pending;
   assert.equal(response.statusCode, 200);
   assert.equal(response.json().errorCode, code);
@@ -199,7 +206,8 @@ it("an explicitly approved L3 edit stays manual and still needs a second confirm
   assert.equal(s.current().selectedDraft, "合成高风险改稿");
   assert.equal(s.current().riskLevel, "L3");
   assert.equal(s.claimed(), false);
-  await assert.rejects(s.approve(), { statusCode: 400 });
+  await assert.rejects(s.approve(), { statusCode: 409, errorCode: "ACTION_STALE" });
+  await assert.rejects(s.approve(s.current().updatedAt), { statusCode: 400, errorCode: "L3_CONFIRMATION_REQUIRED" });
 });
 
 it("a pre-write hold requires a new versioned human decision, never reusing a reserved key", async (t) => {
@@ -266,7 +274,9 @@ it("a pre-write hold retains L3 and a new version cannot replace explicit L3 con
   const s = await fixture(t);
   const { id } = s.current();
   s.repo.updatePendingAction(id, { status: "pending", bufferSendAt: null, riskLevel: "L3" });
-  const attempt = await s.dispatch(() => s.post({ finalText: "人工高风险改稿", l3Confirmed: true }), prewrite);
+  const attempt = await s.dispatch(() => s.post({
+    finalText: "人工高风险改稿", l3Confirmed: true, expectedUpdatedAt: s.current().updatedAt,
+  }), prewrite);
   assert.equal((await attempt.pending).json().action.status, "pending");
   const held = s.current();
   assert.equal(held.riskLevel, "L3");
@@ -308,14 +318,16 @@ it("a supplied stale version stops even the first approval", async (t) => {
 });
 
 for (const refusal of ["AX_APPROVAL_WAITING", "AX_APPROVAL_BUSY"]) {
-  it(refusal + " retains edits without allocating a new key", async (t) => {
+  it(refusal + " retains edits and accepts only a fresh decision under a different key", async (t) => {
     const s = await fixture(t);
     const attempt = await s.dispatch(s.approve, { error_code: refusal });
     assert.equal((await attempt.pending).action.status, "pending");
     assert.equal(s.current().selectedDraft, "保留人工改稿");
     assert.deepEqual(s.current().policyHits, []);
     assert.equal(s.claimed(), false);
-    const resumed = await s.dispatch(s.approve, success);
+    await assert.rejects(s.approve(), { statusCode: 409, errorCode: "ACTION_STALE" });
+    const resumed = await s.dispatch(() => s.approve(s.current().updatedAt), success);
+    assert.notEqual(resumed.cmd.idempotency_key, attempt.cmd.idempotency_key);
     assert.equal((await resumed.pending).action.status, "approved");
     assert.equal(s.current().uncertaintyReason, "");
   });

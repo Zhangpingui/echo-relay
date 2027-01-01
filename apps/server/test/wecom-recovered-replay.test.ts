@@ -368,7 +368,16 @@ for (const mode of ["automatic", "manual"]) {
       assert.equal(handedOff, false);
       assertManual(s.repo.getPendingActionById(original.id)!);
       assert.equal(s.repo.hasDispatchClaim(s.contact.id, "axm_replay_1"), false);
-      const reviewed = await s.orchestrator.approveAction(original.id, { finalText: "重新核对后确认" });
+      for (const expectedUpdatedAt of [undefined, original.updatedAt]) {
+        await assert.rejects(s.orchestrator.approveAction(original.id, {
+          finalText: "迟到的确认", expectedUpdatedAt,
+        }), { statusCode: 409, errorCode: "ACTION_STALE" });
+        assert.equal(handedOff, false);
+      }
+      const reviewed = await s.orchestrator.approveAction(original.id, {
+        finalText: "重新核对后确认",
+        expectedUpdatedAt: s.repo.getPendingActionById(original.id)!.updatedAt,
+      });
       assert.equal(reviewed.action.status, "approved");
       assert.equal(handedOff, true);
     },

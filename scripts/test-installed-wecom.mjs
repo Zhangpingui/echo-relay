@@ -12,6 +12,7 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
   const name = "安装演练",
     hint = "本地";
   let minimized = false,
+    otherOnly = false,
     buttonMissing = false,
     interruptBeforeWrite = false,
     interruptions = 0,
@@ -40,7 +41,8 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
         if (!minimized) row.preview = messages.at(-1).text;
         const checkButton = args.includes("--watch") || args.includes("--check-button");
         return {
-          ok: true, ...window, chat_list_found: true, chats: [row],
+          ok: true, ...window, chat_list_found: true,
+          chats: otherOnly ? [{ name: "另一个演练", subtitle: hint, selected: false, unread_count: 0 }] : [row],
           ...(!minimized && checkButton && buttonMissing ? { button_unavailable: true } : {}),
         };
       }
@@ -159,6 +161,8 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
       buttonMissing = false;
       assert.equal(await client.pollOnce(), 0);
       assert.equal((await check()).ready, true);
+      assert.equal((await request("POST", approve, edit, 409)).errorCode, "ACTION_STALE");
+      assert.deepEqual(sends, []);
     }
     // Between the last sidebar sample and a native composer write the user
     // takes over. Replay the old HTTP click only after the controls recover.
@@ -175,6 +179,12 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     interruptBeforeWrite = false;
     assert.equal((await request("POST", approve, firstEdit, 409)).errorCode, "ACTION_STALE");
     assert.equal((await request("POST", approve, edit, 409)).errorCode, "ACTION_STALE");
+    const polish = "/actions/" + hold.id + "/polish";
+    for (const expectedUpdatedAt of [undefined, firstEdit.expectedUpdatedAt]) {
+      const stale = await request("POST", polish, { currentText: "上次的草稿", expectedUpdatedAt }, 409);
+      assert.equal(stale.errorCode, "ACTION_STALE");
+      assert.equal((await action("pending")).selectedDraft, firstEdit.finalText);
+    }
     assert.equal(interruptions, 1);
     assert.deepEqual(sends, []);
     assert.deepEqual(await check(), { actionId: hold.id, updatedAt: review.updatedAt, ready: true });
@@ -245,11 +255,34 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     const contactPath = "/contacts/" + renewed.contact.id;
     assert.equal((await request("PATCH", contactPath, grant, 409)).errorCode, "AX_BINDING_STALE");
     assert.equal((await request("GET", contactPath)).contact.autoWhitelist, false);
+    // The installer must also enforce the identity gap inside one client
+    // epoch. A verified, nonempty minimized roster shows a different row.
+    const beforeGap = await list();
+    const granted = await request("POST", api + "/bind", {
+      ...identity, ...grant, externalId: beforeGap.externalId,
+    });
+    assert.equal(granted.contact.autoWhitelist, true);
+    assert.equal(await client.pollOnce(), 0);
+    otherOnly = minimized = true;
+    assert.equal(await client.pollOnce(), 0);
+    otherOnly = minimized = false;
+    assert.equal(await client.pollOnce(), 0);
+    const afterGap = await list();
+    assert.notEqual(afterGap.externalId, beforeGap.externalId);
+    add("你好");
+    assert.equal(await client.pollOnce(), 1);
+    assert.equal(await client.pollOnce(), 0);
+    const heldNew = await until("review after a minimized identity gap", () => action("pending"));
+    assert.notEqual(heldNew.contactId, granted.contact.id);
+    assert.equal(heldNew.bufferSendAt, null);
+    assert.equal((await request("GET", "/contacts/" + heldNew.contactId)).contact.autoWhitelist, false);
+    assert.equal(await action("buffering"), undefined);
     assert.deepEqual(violations, []);
     assert.equal(sends.length, 2);
     console.log(
       "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist" +
         ", two pre-write holds, stale and unversioned approvals blocked, anonymous roster change via SSE, stale grant blocked" +
+        ", stale polish blocked, minimized identity gap isolated" +
         (process.platform === "darwin" ? ", missing button held before write" : ""),
     );
   } finally {

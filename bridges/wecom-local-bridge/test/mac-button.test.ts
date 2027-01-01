@@ -41,11 +41,11 @@ function fixture(options: { verifiedReturn?: boolean; readOnly?: boolean } = {})
     const [frame] = await transport.pollNewMessages();
     assert.ok(frame);
     transport.confirmInbound(frame.event_id);
-    return (mode: "auto_whitelist" | "human_approved", text = "新草稿") =>
+    return (mode: "auto_whitelist" | "human_approved", text = "新草稿", key = "one-action") =>
       transport.sendText({
         displayName: "小甲", externalId: frame.contact.external_id, disambiguationHint: "一组",
       }, text, mode, {
-        idempotencyKey: "one-action", triggerExternalMsgId: frame.external_msg_id,
+        idempotencyKey: key, triggerExternalMsgId: frame.external_msg_id,
         deadlineMs: Date.now() + 5000, isCurrent: () => true,
       });
   };
@@ -76,10 +76,13 @@ for (const mode of ["auto_whitelist", "human_approved"] as const) {
     assert.deepEqual(ax.writes, []);
     assert.equal(ax.calls.some(([op]) => op === "send-verified"), false);
     view.missing = false;
-    const next = await send("human_approved", "重新确认的草稿");
+    assert.deepEqual(await send(mode), refusal);
+    assert.equal((await send("auto_whitelist", "自行重试", "auto-retry")).ok, false);
+    assert.deepEqual(ax.writes, []);
+    const next = await send("human_approved", "重新确认的草稿", "review:2");
     assert.equal(next.ok, true);
     assert.equal(notice(), undefined);
-    assert.equal((await send("human_approved", "重新确认的草稿")).ok, true);
+    assert.equal((await send("human_approved", "重新确认的草稿", "review:2")).ok, true);
     assert.deepEqual(ax.writes, ["重新确认的草稿"]);
     assert.equal(ax.calls.some((args) => args.includes("--verified-return")), false);
   });

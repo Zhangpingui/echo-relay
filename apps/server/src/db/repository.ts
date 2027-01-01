@@ -1309,6 +1309,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     id: string,
     allowedStatuses: ActionStatus[],
     expectedUpdatedAt?: string,
+    selectedDraft?: string,
   ): boolean {
     if (allowedStatuses.length === 0) return false;
     const action = this.getPendingActionById(id, false);
@@ -1319,12 +1320,14 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const placeholders = allowedStatuses.map(() => "?").join(", ");
     const result = this.db.prepare(`
       UPDATE OR IGNORE pending_actions
-      SET status='sending', updated_at=?, ax_claimed=(trigger_external_msg_id IS NOT NULL)
+      SET status='sending', updated_at=?, ax_claimed=(trigger_external_msg_id IS NOT NULL),
+          selected_draft=COALESCE(?, selected_draft)
       WHERE id=? AND status IN (${placeholders}) AND ax_claimed=0 AND updated_at=?
         AND ${ACTIVE_BINDING}
         AND (?=0 OR ${LATEST_INBOUND_TRIGGER})
     `).run(
       nextRowVersion(action.updatedAt),
+      selectedDraft ?? null,
       id,
       ...allowedStatuses,
       expectedUpdatedAt ?? action.updatedAt,

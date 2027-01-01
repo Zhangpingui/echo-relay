@@ -16,6 +16,7 @@ async function fixture(t: TestContext, approvalIdle?: () => boolean) {
     desktopSessionToken: token,
     l1BufferMsOverride: 60_000,
     orchestratorOptions: {
+      polisher: async (input) => ({ polishedText: "确认稿：" + input.currentText, presetUsed: "polite", note: "" }),
       drafter: async () => ({
         executionPath: "workflow",
         toolTrace: [],
@@ -200,6 +201,51 @@ for (const via of ["PATCH", "bind"] as const) {
   });
 }
 
+it("a delayed polish or click cannot replace the latest version of a reviewed reply", async (t) => {
+  const { srv, ws, ax, api, initial } = await fixture(t);
+  ax.arrive("你好");
+  assert.equal(await ws.pollOnce(), 1);
+  const [action] = srv.repo.listBufferingActions(initial.contact.id);
+  const path = "actions/" + action.id;
+  const edit = { currentText: "人工改稿", expectedUpdatedAt: action.updatedAt };
+  const polished = await api(path + "/polish", edit);
+  assert.equal(polished.action.status, "pending");
+  assert.equal(polished.action.selectedDraft, "确认稿：人工改稿");
+  for (const expectedUpdatedAt of [undefined, action.updatedAt]) {
+    const stale = await api(path + "/polish", { currentText: "旧草稿", expectedUpdatedAt }, 409);
+    assert.equal(stale.errorCode, "ACTION_STALE");
+    const click = await api(path + "/approve", { finalText: "旧草稿", expectedUpdatedAt }, 409);
+    assert.equal(click.errorCode, "ACTION_STALE");
+    assert.deepEqual(ax.writes, []);
+    assert.equal(srv.repo.getPendingActionById(action.id)?.selectedDraft, polished.action.selectedDraft);
+  }
+  const result = await api(path + "/approve", {
+    finalText: polished.action.selectedDraft, expectedUpdatedAt: polished.action.updatedAt,
+  });
+  assert.equal(result.action.status, "approved");
+  assert.equal(ax.writes.length, 1);
+  assert.match(ax.writes[0], /确认稿：人工改稿/);
+});
+
+it("a stale polish cannot overwrite the retained human edit after a pre-write hold", async (t) => {
+  const { srv, ws, ax, api, initial } = await fixture(t);
+  ax.arrive("你好");
+  await ws.pollOnce();
+  const [original] = srv.repo.listBufferingActions(initial.contact.id);
+  const path = "actions/" + original.id;
+  ax.beforeWrite = () => ({ ok: false, delivery_state: "not_attempted", error_code: AX_PREWRITE_HOLD.code });
+  const held = await api(path + "/approve", { finalText: "人工定稿", expectedUpdatedAt: original.updatedAt });
+  assert.equal(held.errorCode, AX_PREWRITE_HOLD.code);
+  for (const expectedUpdatedAt of [original.updatedAt, undefined]) {
+    const stale = await api(path + "/polish", { currentText: "旧文", expectedUpdatedAt }, 409);
+    assert.equal(stale.errorCode, "ACTION_STALE");
+    assert.equal(srv.repo.getPendingActionById(original.id)?.selectedDraft, "人工定稿");
+  }
+  const fresh = await api(path + "/polish", { currentText: "新文", expectedUpdatedAt: held.action.updatedAt });
+  assert.equal(fresh.action.selectedDraft, "确认稿：新文");
+  assert.deepEqual(ax.writes, []);
+});
+
 it("the picker and approval refusal reflect a fresh selected-chat button probe without another poll", async (t) => {
   const { srv, ws, ax, api, initial, view, list } = await fixture(t);
   ax.chats[0].selected = true;
@@ -224,7 +270,8 @@ it("the picker and approval refusal reflect a fresh selected-chat button probe w
   assert.equal((await api("channels/wecom-local/diagnostics")).axHealth?.macButtonUnavailable, true);
   assert.deepEqual(ax.writes, []);
   view.buttonMissing = false;
-  assert.equal((await api(path, { finalText: "已确认" })).action.status, "approved");
+  assert.equal((await api(path, { finalText: "未核对" }, 409)).errorCode, "ACTION_STALE");
+  assert.equal((await api(path, { finalText: "已确认", expectedUpdatedAt: held.action.updatedAt })).action.status, "approved");
   assert.equal(ax.writes.length, 1);
   assert.match(ax.writes[0], /已确认/);
 });
@@ -282,7 +329,8 @@ it("manual Return checks recent input before reserving and preserves the approva
     assert.equal(first.action.status, "pending");
     assert.equal(ax.writes.length, 0);
     idle = true;
-    assert.equal((await api(path, { finalText: "重新确认" })).action.status, "approved");
+    assert.equal((await api(path, { finalText: "人工回复" }, 409)).errorCode, "ACTION_STALE");
+    assert.equal((await api(path, { finalText: "重新确认", expectedUpdatedAt: first.action.updatedAt })).action.status, "approved");
     assert.equal(probes, 2);
     assert.match(ax.writes[0], /重新确认/);
   } else {
@@ -489,14 +537,17 @@ it("a paused window cancels pending countdowns and declines approval without con
   await ws.pollOnce();
   await list();
   // The badge has cleared but no normal read has yet proved the old tail.
-  const waiting = await api("actions/" + fresh.id + "/approve", { finalText: "暂未核对" });
+  const waiting = await api("actions/" + fresh.id + "/approve", {
+    finalText: "暂未核对", expectedUpdatedAt: srv.repo.getPendingActionById(fresh.id, false)!.updatedAt,
+  });
   assert.equal(waiting.errorCode, "AX_APPROVAL_WAITING");
   assert.equal(srv.repo.getPendingActionById(fresh.id, false)?.status, "pending");
   assert.deepEqual(ax.writes, []);
   ax.chats[0].selected = true;
   await ws.pollOnce();
   await list();
-  const approved = await api("actions/" + fresh.id + "/approve", { finalText: "已核对" });
+  assert.equal((await api("actions/" + fresh.id + "/approve", { finalText: "旧确认" }, 409)).errorCode, "ACTION_STALE");
+  const approved = await api("actions/" + fresh.id + "/approve", { finalText: "已核对", expectedUpdatedAt: waiting.action.updatedAt });
   assert.equal(approved.action.status, "approved");
   assert.equal(ax.writes.length, 1);
   await api("actions/" + fresh.id + "/approve", { finalText: "请勿重复" }, 409);
@@ -533,7 +584,8 @@ it("a clipped last bubble keeps contacts visible but holds approval and invalida
   await list();
   await srv.orchestrator.autoSendBufferedAction(action.id);
   assert.deepEqual(ax.writes, []);
-  assert.equal((await api(path, { finalText: "已复核" })).action.status, "approved");
+  assert.equal((await api(path, { finalText: "已复核",
+    expectedUpdatedAt: srv.repo.getPendingActionById(action.id, false)!.updatedAt })).action.status, "approved");
   assert.equal(ax.writes.length, 1);
 });
 

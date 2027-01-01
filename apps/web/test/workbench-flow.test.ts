@@ -15,6 +15,7 @@ import {
 } from "@echo-relay/shared";
 import { autoReplyHold, ContactsView } from "../src/components/ContactsView";
 import { mergeAction, mergeActionList } from "../src/components/EchoRelayApp";
+import { hasDraftConflict, resolveDraftChoice } from "../src/components/DraftConflict";
 import { overlayCanApprove, overlaySendHold } from "../src/components/OverlayView";
 import {
   changeOneBotUrl, feishuFormFromConfig, oneBotFormFromConfig, quickModelProfile, quickModelTargets,
@@ -442,6 +443,23 @@ it("local WeCom approvals require live recovery evidence, independent of old dra
   assert.match(button(render(checked, active, { ...realPending, riskLevel: "L3" }), "核验发送"), / disabled=""/);
 });
 
+it("concurrent edits require a fresh choice and never borrow the other draft's polish tag", () => {
+  const local = { text: "小窗改稿", sourceDraft: "第一版", tag: "formal" };
+  const edits = { first: local, other: { text: "另一待办", sourceDraft: "草稿", tag: "polite" } };
+  assert(!hasDraftConflict("第一版", local));
+  assert(!hasDraftConflict("小窗改稿", local), "a refusal retaining this very edit is ready for review");
+  assert(hasDraftConflict("工作台已更新", local));
+  const kept = resolveDraftChoice(edits, "first", "工作台已更新", "local");
+  assert(!hasDraftConflict("工作台已更新", kept.first));
+  assert.equal(kept.first.text, "小窗改稿");
+  assert.equal(kept.first.tag, "formal");
+  assert(hasDraftConflict("再次更新", kept.first));
+  const latest = resolveDraftChoice(kept, "first", "再次更新", "latest");
+  assert.equal(latest.first, undefined);
+  assert.deepEqual(latest.other, edits.other);
+  assert(!hasDraftConflict("再次更新", latest.first));
+});
+
 it("overlay checks a local WeCom approval against diagnostics without touching other channels", async (t) => {
   const active = {
     ...bridge, config: { capabilities: { ax_guard: true, send_text: true, dry_run: false } },
@@ -467,8 +485,20 @@ it("overlay checks a local WeCom approval against diagnostics without touching o
   assert.match(await overlaySendHold(realPending) ?? "", /只读/);
   assert.match(await overlaySendHold({ ...request, channel: { ...active, status: "offline" } }) ?? "", /通道未连接/);
   assert.deepEqual(paths, []);
+  const summary = {
+    actionId: request.id, contactId: request.contactId, updatedAt: request.updatedAt,
+    selectedDraft: request.selectedDraft, status: request.status, riskLevel: request.riskLevel,
+  } as TraySummaryItem;
+  for (const changed of [
+    { updatedAt: undefined }, { updatedAt: "2024-01-01T00:00:00.000Z" }, { actionId: "other" },
+    { selectedDraft: "旧版" }, { contactId: "other" }, { riskLevel: "L1" as const },
+    { status: "buffering" as const },
+  ]) {
+    assert.match(await overlaySendHold(request, { ...summary, ...changed }) ?? "", /待办.*核对/);
+  }
+  assert.deepEqual(paths, [], "old tray contents cannot borrow a fresh diagnostic proof");
   assert.match(await overlaySendHold(request) ?? "", /最小化.*重新核对/);
-  assert.equal(await overlaySendHold(request), null);
+  assert.equal(await overlaySendHold(request, summary), null);
   assert.match(await overlaySendHold({ ...request, updatedAt: "2026-01-02T00:00:00.000Z" }) ?? "", /重新核对/);
   assert.deepEqual(paths, Array(3).fill("/api/v1/channels/wecom-local/diagnostics?approvalActionId=act_one"));
 });

@@ -162,6 +162,7 @@ it("a manual edit introducing a payment requires explicit L3 confirmation and di
   const updated = s.repo.getPendingActionById(action!.id)!;
   assert.equal(updated.status, "pending");
   assert.equal(updated.riskLevel, "L3");
+  assert.equal(updated.selectedDraft, edit.finalText);
   assert(updated.policyHits.some((h) => h.code === "MONEY_OR_PAYMENT_RISK"));
   assert((await s.workflow.approveAction(action!.id, { ...edit, l3Confirmed: true })).ok);
   assert.equal(s.sent.length, 1);
@@ -222,6 +223,7 @@ it("an unknown receipt blocks other drafts and survives restart on non-AX channe
   });
   const result = await s.workflow.approveAction(action!.id, confirm);
   assert.equal(result.errorCode, "SEND_OUTCOME_UNKNOWN");
+  assert.equal(result.action.selectedDraft, confirm.finalText);
   assert.doesNotMatch(result.action.uncertaintyReason, /企业微信|企微/);
   assert.equal(s.repo.getPendingActionById(other.id)?.status, "expired");
   await s.close();
@@ -230,6 +232,27 @@ it("an unknown receipt blocks other drafts and survives restart on non-AX channe
   assert.equal(again.repo.listStyleFeedback().length, 0);
   assert.equal(again.repo.listRecentOutboundMessages("qq-onebot", contact.id).length, 0);
   assert.equal((await again.ingest("fresh")).action!.status, "buffering");
+});
+
+it("a crash during manual dispatch leaves the actual edited draft available for receipt checks", async (t) => {
+  const path = scratch(t);
+  const s = setup(t, {}, "feishu-main");
+  const { action } = await s.ingest();
+  const response = Promise.withResolvers<SendMessageResult>();
+  s.adapter.sendMessage = async () => response.promise;
+  const flight = s.workflow.approveAction(action!.id, confirm);
+  // Capture the committed claim before the adapter can return a receipt.
+  await backup(s.db, path);
+  response.resolve(success);
+  await flight;
+  const after = setup(t, {}, "feishu-main", path);
+  const recovered = after.repo.getPendingActionById(action!.id)!;
+  assert.equal(recovered.status, "failed");
+  assert.equal(recovered.selectedDraft, confirm.finalText);
+  assert.deepEqual(recovered.draftCandidates, ["收到"]);
+  assert.equal(recovered.finalSentText, null);
+  assert.equal(after.repo.listStyleFeedback().length, 0);
+  assert.equal(after.sent.length, 0);
 });
 
 it("restart quarantines a real adapter send interrupted before receipt", async (t) => {

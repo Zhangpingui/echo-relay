@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
-import { AX_PREWRITE_HOLD, type AxHealth, type BridgeMessageReceivedFrame } from "@echo-relay/shared";
+import { AX_BUTTON_UNAVAILABLE, AX_PREWRITE_HOLD, type AxHealth, type BridgeMessageReceivedFrame } from "@echo-relay/shared";
 import type { WeComSendResult } from "./index.js";
 import { AxRecovery, type AnchorState } from "./ax-recovery.js";
 
@@ -27,6 +27,7 @@ export interface AxBinding {
   seq: number;
   trigger: string;
   tail: string;
+  sidebar_gap: "absent" | "verify" | null;
 }
 
 export interface ReadJob extends AxBinding {
@@ -109,13 +110,12 @@ export class AxState {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS ax2_sent_once ON ax2_attempts(binding,trigger) WHERE reserved=1;
     `);
-    if (
-      !db
-        .prepare("PRAGMA table_info(ax2_bindings)")
-        .all()
-        .some((row) => row.name === "dot")
-    ) {
+    const columns = db.prepare("PRAGMA table_info(ax2_bindings)").all();
+    if (!columns.some((row) => row.name === "dot")) {
       db.exec("ALTER TABLE ax2_bindings ADD COLUMN dot INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!columns.some((row) => row.name === "sidebar_gap")) {
+      db.exec("ALTER TABLE ax2_bindings ADD COLUMN sidebar_gap TEXT");
     }
     this.recovery = new AxRecovery(db);
     // No process may resume an outstanding send just because it happened to
@@ -199,7 +199,7 @@ export class AxState {
     return this.db
       .prepare(
         `SELECT * FROM ax2_bindings
-         WHERE observed = (SELECT tick FROM ax2_clock)
+         WHERE observed = (SELECT tick FROM ax2_clock) AND sidebar_gap IS NULL
          ORDER BY selected DESC, name ASC`,
       )
       .all() as unknown as Array<AxBinding & { selected: number }>;
@@ -210,7 +210,7 @@ export class AxState {
   bindingRevision(): string | undefined {
     if (this.recovery.paused || !this.hasRecentSidebar()) return undefined;
     const ids = this.db
-      .prepare("SELECT id FROM ax2_bindings WHERE observed=(SELECT tick FROM ax2_clock) ORDER BY id")
+      .prepare("SELECT id FROM ax2_bindings WHERE observed=(SELECT tick FROM ax2_clock) AND sidebar_gap IS NULL ORDER BY id")
       .all().map((row) => row.id).join("\n");
     if (this.roster?.ids !== ids) this.roster = { ids, revision: randomUUID() };
     return this.roster.revision;
@@ -232,6 +232,31 @@ export class AxState {
     this.db.prepare("DELETE FROM ax2_bindings WHERE id=?").run(id);
   }
 
+  // Passive samples do not advance the normal scan clock. Remember omissions
+  // across restart, but never treat a missing/empty accessibility tree as a list.
+  private noteMissingRows(rows: SidebarRow[], counts: Map<string, number>) {
+    if (!rows.length) return;
+    const previous = this.db.prepare(
+      "SELECT id,lookup,name,hint,window,sidebar_gap FROM ax2_bindings WHERE observed=(SELECT tick FROM ax2_clock)",
+    ).all();
+    const known = new Map(previous.map((row) => [row.lookup, row]));
+    // A minimized tree may expose only part of the original sidebar. In
+    // that case a suspended approval can still be checked against its full
+    // transcript. A single phrase (including repetitions) is not an anchor.
+    const subset = rows.length < previous.length && rows.every((row) => {
+      const old = known.get(nameKey(row.name));
+      return old?.name === row.name && old.hint === row.hint && counts.get(nameKey(row.name)) === 1;
+    });
+    const mark = this.db.prepare("UPDATE ax2_bindings SET sidebar_gap=? WHERE id=?");
+    for (const old of previous) {
+      if (old.sidebar_gap === "absent" || counts.has(String(old.lookup))) continue;
+      const verify = subset && this.recovery.passiveReview(String(old.id)) &&
+        new Set(JSON.parse(String(old.window))).size > 1;
+      const gap = verify ? "verify" : "absent";
+      if (gap !== old.sidebar_gap) mark.run(gap, old.id);
+    }
+  }
+
   interrupt(reason: "minimized" | "unavailable", context?: string, rows: SidebarRow[] = []) {
     this.transaction(() => {
       this.recovery.pause(reason);
@@ -244,6 +269,7 @@ export class AxState {
       }
       const counts = new Map<string, number>();
       for (const row of rows) counts.set(nameKey(row.name), (counts.get(nameKey(row.name)) ?? 0) + 1);
+      if (clock?.context === context) this.noteMissingRows(rows, counts);
       for (const row of rows) {
         const key = nameKey(row.name);
         const old = this.binding(row.name);
@@ -309,7 +335,12 @@ export class AxState {
       for (const [lookup, candidates] of grouped) {
         const row = candidates[0];
         let old = this.binding(row.name);
-        const reappeared = old && old.observed !== tick - 1;
+        const preview = digest(row.preview);
+        const reappeared = old && (
+          old.observed !== tick - 1 || old.sidebar_gap === "absent" ||
+          (old.sidebar_gap === "verify" &&
+            (row.unread > 0 || row.dot || preview !== old.preview || !this.recovery.passiveReview(old.id)))
+        );
         const changedIdentity =
           old && (candidates.length !== 1 || old.name !== row.name || old.hint !== row.hint);
         const unfinished =
@@ -334,6 +365,10 @@ export class AxState {
           this.db.prepare("DELETE FROM ax2_due WHERE binding=?").run(old.id);
         }
         if (old && (changedIdentity || reappeared)) {
+          // The badge may already be cleared by another client. A changed
+          // preview across an observed omission still needs an owner check.
+          if (old.sidebar_gap && !changedIdentity && !row.unread && !row.dot && preview !== old.preview)
+            this.recovery.note(old.id, 0, "window_gap");
           this.retire(old.id);
           old = undefined;
         }
@@ -342,7 +377,6 @@ export class AxState {
           continue;
         }
         const id = old?.id ?? "ax2_" + randomUUID();
-        const preview = digest(row.preview);
         const changed = !!old && old.preview !== preview;
         const dot = !!row.dot && !row.unread && !!old && !old.dot && !old.unread;
         this.db
@@ -384,6 +418,7 @@ export class AxState {
         const recovering =
           dot ||
           resumed ||
+          old?.sidebar_gap === "verify" ||
           watch !== null ||
           !!unfinished ||
           !!reappeared ||
@@ -461,6 +496,7 @@ export class AxState {
     const old = this.binding(row.name);
     if (
       !old?.selected ||
+      old.sidebar_gap ||
       old.window === "[]" ||
       old.context !== context ||
       old.name !== row.name ||
@@ -609,10 +645,19 @@ export class AxState {
   ) {
     return this.transaction(() => {
       if (!this.stillDue(job)) return [];
+      // Only the selected, double-read suspended trigger can re-establish
+      // the previous identity. Neither a partial redraw nor a new row may
+      // publish frames under the old authorization.
+      if (job.sidebar_gap && (!job.selected || gap || partial || frames.length || !trigger ||
+          trigger !== this.recovery.passiveReview(job.id))) {
+        gap = true;
+        frames = [];
+        trigger = tail = "";
+      }
       const insert = this.db.prepare("INSERT INTO ax2_outbox (event_id,binding,payload) VALUES (?,?,?)");
       for (const f of frames) insert.run(f.event_id, job.id, JSON.stringify(f));
       this.db
-        .prepare("UPDATE ax2_bindings SET window=?, seq=seq+?, trigger=?, tail=? WHERE id=?")
+        .prepare("UPDATE ax2_bindings SET window=?, seq=seq+?, trigger=?, tail=?, sidebar_gap=NULL WHERE id=?")
         .run(JSON.stringify(keys), frames.length, trigger, tail, job.id);
       this.db.prepare("DELETE FROM ax2_due WHERE ticket=?").run(job.ticket);
       // A background sample may observe changes, but cannot renew an old
@@ -653,11 +698,25 @@ export class AxState {
     return this.db
       .prepare(
         `SELECT * FROM ax2_bindings b WHERE b.id=? AND b.trigger=? AND b.tail<>''
-      AND b.observed=(SELECT tick FROM ax2_clock)
+      AND b.observed=(SELECT tick FROM ax2_clock) AND b.sidebar_gap IS NULL
       AND NOT EXISTS(SELECT 1 FROM ax2_due WHERE binding=b.id)
       AND NOT EXISTS(SELECT 1 FROM ax2_outbox WHERE binding=b.id)`,
       )
       .get(intent.binding, intent.trigger) as AxBinding | undefined;
+  }
+
+  // A pending read is not usable for dispatch. It can only explain why
+  // an otherwise matching review has to wait for a fresh proof.
+  waitingForRead(binding: string, trigger: string, name: string, hint: string): boolean {
+    // The scan and per-chat reads take separate turns on the owner lock.
+    // Even a normal read with zero failures can still be queued here.
+    return !!this.db.prepare(`
+      SELECT 1 FROM ax2_bindings b
+      WHERE b.id=? AND b.trigger=? AND b.name=? AND b.hint=? AND b.tail<>''
+      AND b.observed=(SELECT tick FROM ax2_clock) AND b.sidebar_gap IS NULL
+      AND (EXISTS(SELECT 1 FROM ax2_due WHERE binding=b.id)
+        OR EXISTS(SELECT 1 FROM ax2_outbox WHERE binding=b.id))
+    `).get(binding, trigger, name, hint);
   }
 
   canApprove(binding: string, trigger: string): boolean {
@@ -698,11 +757,16 @@ export class AxState {
 
   // The original command must remain a refusal even after the window returns.
   // Also prevent another countdown from reclaiming this exact incoming message.
-  holdBeforeReservation(intent: Intent): WeComSendResult {
+  holdBeforeReservation(
+    intent: Intent,
+    reason?: typeof AX_BUTTON_UNAVAILABLE.code | "AX_APPROVAL_BUSY" | "AX_APPROVAL_WAITING",
+  ): WeComSendResult {
     return this.transaction(() => {
       const existing = this.replay(intent);
       if (existing) return existing;
-      const receipt = prewriteHold();
+      const receipt = !reason ? prewriteHold() : reason === AX_BUTTON_UNAVAILABLE.code
+        ? { ...blocked(reason), errorMessage: AX_BUTTON_UNAVAILABLE.message }
+        : blocked(reason);
       this.db.prepare(
         "INSERT INTO ax2_attempts(key,digest,binding,trigger,receipt,reserved) VALUES (?,?,?,?,?,0)",
       ).run(intent.key, intent.digest, intent.binding, intent.trigger, JSON.stringify(receipt));

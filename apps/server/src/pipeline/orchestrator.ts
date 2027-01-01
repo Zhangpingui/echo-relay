@@ -721,6 +721,7 @@ export class EchoRelayOrchestrator {
     const nowMs = this.nowProvider().getTime();
     const ECHO_DEDUP_WINDOW_MS = 15 * 60_000;
     const recentOutbounds = this.repo.listRecentOutboundMessages(channel.id, contact.id, 20);
+    const nativeBinding = isWeComAxBinding(channel.id, contact.externalId);
 
     for (const prev of recentOutbounds) {
       if (prev.rawMeta?.syncedNativeMsgId === externalMsgId) {
@@ -754,9 +755,11 @@ export class EchoRelayOrchestrator {
       const prevStrippedNorm = normalizeOutboundText(
         stripReplyDisclosureTag(prev.content, settings.replyDisclosureTag),
       );
+      // AX exposes the full bubble, including the required assistant tag.
+      // An untagged repeat by the owner must still disarm the next countdown.
       const textMatched =
         (incomingRawNorm.length > 0 && prevRawNorm === incomingRawNorm) ||
-        (incomingStrippedNorm.length > 0 && prevStrippedNorm === incomingStrippedNorm);
+        (!nativeBinding && incomingStrippedNorm.length > 0 && prevStrippedNorm === incomingStrippedNorm);
 
       if (textMatched) {
         const linked =
@@ -798,11 +801,10 @@ export class EchoRelayOrchestrator {
     // assistant bubble proves that the owner edited the draft.
     const uncertainAuthor =
       recovered || this.repo.hasUnresolvedSend(contact.id) ||
-      (isWeComAxBinding(channel.id, contact.externalId) &&
+      (nativeBinding &&
         (cleanHumanFinalText !== input.content.trim() || input.content.includes("【AI助手代回】")));
     const openActions = this.repo.listOpenActionsForContact(contact.id);
     const resolvedActionIds: string[] = [];
-    const nativeBinding = isWeComAxBinding(channel.id, contact.externalId);
     // One observed owner message can supply at most one training example.
     const mostRecentDraft = openActions.at(-1);
 
@@ -1350,9 +1352,6 @@ export class EchoRelayOrchestrator {
         uncertaintyReason: superseded
           ? "会话已更新，原回复未发送，审批已失效。"
           : hold?.message ?? result.errorMessage ?? "本次未发送，请重新核对。",
-        ...(hold && params.mode === "human_approved" && {
-          selectedDraft: stripReplyDisclosureTag(params.text, settings.replyDisclosureTag),
-        }),
         ...(hold && !superseded && result.errorCode === AX_PREWRITE_HOLD.code && !hasPrewriteHold(action) && {
           policyHits: [...action.policyHits, prewriteHit],
         }),
@@ -1712,15 +1711,15 @@ export class EchoRelayOrchestrator {
     }
   }
 
-  // Once a pre-write hold has reserved an immutable bridge key, only a
-  // decision on the current version may dispatch under a fresh key.
+  // Keep the initial one-shot API compatible. A changed native draft, held
+  // command or stopped countdown requires a fresh, versioned decision.
   checkApprovalVersion(action: PendingAction, expectedUpdatedAt?: string): boolean {
-    const held = hasPrewriteHold(action) &&
+    const versioned = (hasPrewriteHold(action) || action.updatedAt !== action.createdAt) &&
       isWeComAxBinding(action.channelId, this.repo.getContactById(action.contactId)?.externalId ?? "");
-    if ((held || expectedUpdatedAt !== undefined) && expectedUpdatedAt !== action.updatedAt) {
+    if ((versioned || expectedUpdatedAt !== undefined) && expectedUpdatedAt !== action.updatedAt) {
       throw new HttpStatusError(409, "待办已变化，请刷新后重新核对。", "ACTION_STALE");
     }
-    return held;
+    return versioned;
   }
 
   async approveAction(actionId: string, req: ApproveActionRequest): Promise<ApproveActionResult> {
@@ -1729,7 +1728,7 @@ export class EchoRelayOrchestrator {
     if (!action) {
       throw new HttpStatusError(404, `Action '${actionId}' not found`);
     }
-    const prewriteRetry = this.checkApprovalVersion(action, req.expectedUpdatedAt);
+    const versioned = this.checkApprovalVersion(action, req.expectedUpdatedAt);
     if (
       this.activeDispatches.has(actionId) ||
       action.status === "sending" ||
@@ -1766,6 +1765,7 @@ export class EchoRelayOrchestrator {
         riskLevel: "L3",
         status: "pending",
         bufferSendAt: null,
+        selectedDraft: stripReplyDisclosureTag(formatted.text, settings.replyDisclosureTag),
         policyHits: [...action.policyHits, ...risks],
         uncertaintyReason: risks.map((h) => h.reason).join("；"),
       }, action.updatedAt);
@@ -1859,8 +1859,10 @@ export class EchoRelayOrchestrator {
 
     this.clearBufferTimer(action.id);
 
-    // P0-1: Atomic SQLite claim ('pending'|'buffering' -> 'sending') + in-flight lock
-    if (!this.repo.claimActionForDispatch(action.id, ["pending", "buffering"], action.updatedAt)) {
+    // Commit the reviewed text with the claim. Even a crash before the receipt
+    // must leave the actual edit for verification, without recording success.
+    const cleanHumanFinalText = stripReplyDisclosureTag(formatted.text, settings.replyDisclosureTag);
+    if (!this.repo.claimActionForDispatch(action.id, ["pending", "buffering"], action.updatedAt, cleanHumanFinalText)) {
       if (isWeComAxBinding(channel.id, contact.externalId)) {
         throw new HttpStatusError(
           409,
@@ -1879,7 +1881,7 @@ export class EchoRelayOrchestrator {
     try {
       const sendRes = await this.sendClaimed(adapter, action, settings, {
         actionId: action.id,
-        idempotencyKey: prewriteRetry ? action.id + ":" + action.updatedAt : action.id,
+        idempotencyKey: versioned ? action.id + ":" + action.updatedAt : action.id,
         triggerExternalMsgId: action.triggerExternalMsgId,
         channel,
         contact,
@@ -1936,12 +1938,6 @@ export class EchoRelayOrchestrator {
           errorMessage: sendRes.errorMessage,
         };
       }
-
-      // Clean human text without boilerplate disclosure tag for style learning
-      const cleanHumanFinalText = stripReplyDisclosureTag(
-        formatted.text,
-        settings.replyDisclosureTag,
-      );
 
       // FR-07.1: Capture AI original draft vs human final text diff into style_feedback
       const aiOriginalDraft = action.draftCandidates[0] ?? action.selectedDraft;
@@ -2156,6 +2152,7 @@ export class EchoRelayOrchestrator {
       throw new HttpStatusError(404, `Action '${actionId}' not found`);
     }
     // P0-1 & P1-4: Reject polish on sending or terminal statuses with 409
+    this.checkApprovalVersion(action, req.expectedUpdatedAt);
     if (
       this.activeDispatches.has(actionId) ||
       action.status === "sending" ||
@@ -2201,7 +2198,7 @@ export class EchoRelayOrchestrator {
         status: "pending",
         bufferSendAt: null,
         riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
-      });
+      }, action.updatedAt);
       if (!cancelled) {
         throw new HttpStatusError(
           409,

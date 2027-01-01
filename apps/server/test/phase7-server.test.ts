@@ -285,6 +285,7 @@ it("TC-711 explicit preflight refusal permits a fresh human decision, thrown dis
   });
   const refused = await s.orchestrator.approveAction(action!.id, confirm);
   assert(!refused.ok);
+  assert.equal(refused.action.selectedDraft, confirm.finalText);
   assert(!refused.action.policyHits.some((h) => h.code === "SEND_OUTCOME_UNKNOWN"));
   const retry = await s.orchestrator.draftLatestForContact(contact.id);
   s.bridgeGateway.sendMessage = async () => {
@@ -292,6 +293,8 @@ it("TC-711 explicit preflight refusal permits a fresh human decision, thrown dis
   };
   const unknown = await s.orchestrator.approveAction(retry.id, confirm);
   assert.equal(unknown.errorCode, "SEND_OUTCOME_UNKNOWN");
+  assert.equal(unknown.action.selectedDraft, confirm.finalText);
+  assert.equal(unknown.action.finalSentText, null);
   assert(!JSON.stringify(unknown).includes("private-tail-secret"));
   await assert.rejects(s.orchestrator.draftLatestForContact(contact.id), { statusCode: 409 });
 });
@@ -338,6 +341,30 @@ it("TC-711 a delayed AX outbound after an unknown attempt is not an owner edit o
   assert.equal(s.repo.getPendingActionById(later.action!.id)?.status, "expired");
   assert.equal(s.repo.listStyleFeedback().length, 0);
   assert(!JSON.stringify(s.repo.listAuditLogs()).includes(late));
+});
+
+it("a native owner reply matching an older assistant reply stops L1 even before its echo arrives", async (t) => {
+  const s = await setup(t);
+  const { action, contact } = await s.ingest("one");
+  const sent = await s.orchestrator.approveAction(action!.id, { ...confirm, expectedUpdatedAt: action!.updatedAt });
+  assert(sent.ok);
+  assert.notEqual(sent.outboundMessage!.content, confirm.finalText);
+  s.repo.updateContact(contact.id, { replyMode: "auto", autoWhitelist: true });
+  const second = (await s.ingest("two")).action!;
+  assert.equal(second.status, "buffering");
+  const native = (externalMsgId: string, content: string) => s.orchestrator.handleNativeOutbound({
+    ...origin, externalMsgId, content, chatType: "direct",
+  });
+  const owner = await native("owner", confirm.finalText);
+  assert.equal(owner.deduplicated, false);
+  assert.equal(owner.message.content, confirm.finalText);
+  assert.equal(s.repo.getPendingActionById(second.id)?.status, "resolved_by_owner");
+  await s.orchestrator.autoSendBufferedAction(second.id);
+  assert.equal(s.sends.length, 1);
+  const echo = await native("late-echo", sent.outboundMessage!.content);
+  assert.equal(echo.deduplicated, true);
+  assert.equal(echo.message.id, sent.outboundMessage!.id);
+  assert.equal(s.repo.listRecentOutboundMessages(channelId, contact.id).length, 2);
 });
 
 it("TC-713 an unmarked genuine manual AX reply can teach once without copying the body to audit", async (t) => {

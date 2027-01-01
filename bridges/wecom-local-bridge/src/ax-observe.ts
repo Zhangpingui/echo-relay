@@ -97,6 +97,10 @@ export function verifiedMessages(
     (res.partial_window === true && res.tail_token !== "") ||
     !Array.isArray(messages) ||
     (res.recent_window !== undefined && typeof res.recent_window !== "boolean") ||
+    (res.recent_tail_token !== undefined && (
+      res.recent_window !== false || res.partial_window !== false || messages.length < 3 ||
+      !res.tail_token || typeof res.recent_tail_token !== "string" || !/^[a-f0-9]{64}$/.test(res.recent_tail_token)
+    )) ||
     (res.recent_window === true && (res.partial_window === true || messages.length !== 3 ||
       !["image", "text"].includes(messages[0]?.msg_type) || messages.slice(1).some((m) => m?.msg_type !== "text"))) ||
     !messages.length ||

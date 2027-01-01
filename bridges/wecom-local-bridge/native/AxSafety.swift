@@ -764,6 +764,29 @@ struct AxSendResult: Equatable {
     static let hold = Self(state: "not_attempted", code: "AX_PREWRITE_HOLD")
     static let checkDraft = Self(state: "not_attempted", code: "AX_CHECK_DRAFT")
 
+    fileprivate static func validTail(_ token: String) -> Bool {
+        token.utf8.count == 64 && token.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    // A minimized window cannot verify the tail or issue a write context.
+    // A hold preserves manual review only. Any later send verifies anew.
+    static func minimizedRefusal(_ args: [String], epoch: String?, readText: () -> String?,
+                                 current: (String) -> Bool, now: () -> Double) -> Self {
+        let changed = Self(state: "not_attempted", code: "AX_CONTEXT_CHANGED")
+        guard validSendArguments(args), verifiedOptionIndex(args, "--dry-run") == nil,
+              let context = verifiedOptionIndex(args, "--context-id"),
+              let expected = verifiedOptionIndex(args, "--expected-tail"),
+              let deadline = verifiedOptionIndex(args, "--deadline-ms"),
+              let until = Double(args[deadline + 1]) else { return .denied }
+        guard let epoch, epoch == args[context + 1] else { return changed }
+        guard validTail(args[expected + 1]), !args[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              hold.checkingDeadline(until, now: now()) == .hold,
+              let text = readText(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return .denied }
+        guard current(epoch) else { return changed }
+        return hold.checkingDeadline(until, now: now())
+    }
+
     // A partial read cannot issue a token. Still reject a known reply or
     // any visible change to the previously confirmed suffix.
     fileprivate static func unmatched(_ view: AxObservation, previous: AxObservation? = nil) -> Self {
@@ -788,8 +811,7 @@ func guardedSend(_ ui: AxControls, _ target: AxTarget, expectedTail: String, tex
     -> AxSendResult
 {
     let unknown = AxSendResult(state: "unknown", code: "SEND_OUTCOME_UNKNOWN")
-    guard expectedTail.utf8.count == 64,
-          expectedTail.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+    guard AxSendResult.validTail(expectedTail),
           !target.context.isEmpty, !target.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         return .denied

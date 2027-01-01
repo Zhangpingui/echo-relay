@@ -918,7 +918,7 @@ impl AxObservation {
     }
 
     /// A larger viewport after a repaint does not change the comparison width.
-    fn pinned(&self, required: ObservationScope) -> Option<Self> {
+    pub(crate) fn pinned(&self, required: ObservationScope) -> Option<Self> {
         if self.partial {
             return None;
         }
@@ -1166,6 +1166,43 @@ impl AxSendResult {
     const HOLD: Self = Self { state: "not_attempted", code: "AX_PREWRITE_HOLD" };
     const CHECK_DRAFT: Self = Self { state: "not_attempted", code: "AX_CHECK_DRAFT" };
 
+    fn valid_tail(token: &str) -> bool {
+        token.len() == 64 && token.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    // A minimized window cannot verify the tail or issue a write context.
+    // A hold preserves manual review only. Any later send verifies anew.
+    pub fn minimized_refusal(
+        args: &[String],
+        epoch: Option<&str>,
+        read_text: impl FnOnce() -> Option<String>,
+        current: impl FnOnce(&str) -> bool,
+        now: impl Fn() -> f64,
+    ) -> Self {
+        let changed = Self { state: "not_attempted", code: "AX_CONTEXT_CHANGED" };
+        if !valid_send_arguments(args) || verified_option_index(args, "--dry-run").is_some() {
+            return Self::DENIED;
+        }
+        let option = |name| verified_option_index(args, name).and_then(|i| args.get(i + 1)).map(String::as_str);
+        let Some(epoch) = epoch.filter(|id| Some(*id) == option("--context-id")) else {
+            return changed;
+        };
+        let Some(until) = option("--deadline-ms").and_then(|v| v.parse::<f64>().ok()) else {
+            return Self::DENIED;
+        };
+        if !option("--expected-tail").is_some_and(Self::valid_tail)
+            || args[1].trim().is_empty()
+            || Self::HOLD.checking_deadline(until, now()) != Self::HOLD
+            || !read_text().is_some_and(|text| !text.trim().is_empty())
+        {
+            return Self::DENIED;
+        }
+        if !current(epoch) {
+            return changed;
+        }
+        Self::HOLD.checking_deadline(until, now())
+    }
+
     // A partial read cannot issue a token. Still reject a known reply or
     // any visible change to the previously confirmed suffix.
     fn unmatched(view: &AxObservation, previous: Option<&AxObservation>) -> Self {
@@ -1203,8 +1240,7 @@ pub fn guarded_send(
         state: "unknown",
         code: "SEND_OUTCOME_UNKNOWN",
     };
-    if expected_tail.len() != 64
-        || !expected_tail.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    if !AxSendResult::valid_tail(expected_tail)
         || target.context.is_empty() || target.name.trim().is_empty() || text.trim().is_empty()
     {
         return AxSendResult::DENIED;
@@ -1373,6 +1409,52 @@ mod tests {
             assert_eq!(failure["delivery_state"], "unknown");
             assert_eq!(failure.as_object().unwrap().len(), 5);
             assert!(failure["observation_reason"].as_str().unwrap().chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        }
+    }
+
+    #[test]
+    fn minimized_send_holds_only_a_live_bound_prewrite_request() {
+        use std::cell::Cell;
+        let epoch = "e".repeat(64);
+        let base = ["send-verified", "甲", "--subtitle", "--dry-run", "--context-id", &epoch,
+            "--expected-tail", &"a".repeat(64), "--deadline-ms", "2000", "--current-only",
+            "--recent-window"].map(String::from);
+        let refuse = |args: &[String], text: Option<&str>, current: bool, after_check: f64| {
+            let checked = Cell::new(false);
+            let result = AxSendResult::minimized_refusal(args, Some(&epoch),
+                || text.map(String::from),
+                |id| {
+                    assert_eq!(id, epoch);
+                    checked.set(true);
+                    current
+                },
+                || if checked.get() { after_check } else { 1000.0 });
+            assert_eq!(result.state, "not_attempted");
+            assert!(result != AxSendResult::HOLD || checked.get());
+            result
+        };
+        let reply = Some("reply");
+        assert_eq!(refuse(&base, reply, true, 1000.0), AxSendResult::HOLD);
+        assert_eq!(refuse(&base, reply, false, 1000.0).code, "AX_CONTEXT_CHANGED");
+        assert_eq!(refuse(&base, reply, true, 1900.0), AxSendResult::DENIED);
+        for text in [None, Some(""), Some("  \n")] {
+            assert_eq!(refuse(&base, text, true, 1000.0), AxSendResult::DENIED);
+        }
+        for probe in [None, Some("c".repeat(64))] {
+            let result = AxSendResult::minimized_refusal(&base, probe.as_deref(),
+                || panic!("unbound window must not read a payload"), |_| false, || 1000.0);
+            assert_eq!(result.state, "not_attempted");
+            assert_eq!(result.code, "AX_CONTEXT_CHANGED");
+        }
+        for (i, value) in [(0, "read-verified"), (1, " "), (7, "tail"), (9, "1100"), (9, "nan")] {
+            let mut bad = base.clone();
+            bad[i] = value.to_string();
+            assert_eq!(refuse(&bad, reply, true, 1000.0), AxSendResult::DENIED);
+        }
+        for flag in ["--dry-run", "--recent-window", "--verified-return"] {
+            let mut bad = base.to_vec();
+            bad.push(flag.to_string());
+            assert_eq!(refuse(&bad, reply, true, 1000.0), AxSendResult::DENIED);
         }
     }
 

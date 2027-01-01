@@ -15,7 +15,7 @@ mod imp {
         watch_header_frame, AxObservation, AxTarget, MessageTail, ParsedMessage, Rect,
         inline_attachment_marker, recent_window_requested, ObservationScope, SidebarEvidence,
         valid_send_arguments, verified_option_index, BottomIssue, BottomProof, PassiveReadRequest,
-        WatchComposer, WatchRow,
+        AxSendResult, WatchComposer, WatchRow,
     };
     use crate::win_guard::{
         capture_only_enabled, check_uipi_accessible, current_tick_ms, parent_connected,
@@ -186,7 +186,7 @@ mod imp {
     fn unique_main_wxwork_window(
         candidates: &[WeComWindowCandidate],
         writing: bool,
-        watch: bool,
+        allow_missing_minimized_frame: bool,
     ) -> Option<WeComWindowCandidate> {
         let mut by_pid: BTreeMap<u32, Vec<&WeComWindowCandidate>> = BTreeMap::new();
         for c in candidates {
@@ -212,7 +212,7 @@ mod imp {
         let titles: Vec<String> = wins.iter().map(|w| w.title.clone()).collect();
         let win_idx = unique_main_window_index(&titles)?;
         let chosen = wins[win_idx];
-        if chosen.frame.is_null_or_empty() && !(watch && chosen.minimized) {
+        if chosen.frame.is_null_or_empty() && !(allow_missing_minimized_frame && chosen.minimized) {
             return None;
         }
         Some((*chosen).clone())
@@ -243,16 +243,29 @@ mod imp {
     }
 
     fn watch_window_unchanged(win: &WeComWindowCandidate, epoch: &str) -> bool {
+        window_unchanged(win, epoch, false)
+    }
+
+    fn bound_window(win: &WeComWindowCandidate, epoch: &str, writing: bool) -> Option<WeComWindowCandidate> {
         let live = discover_wxwork();
-        let Some(current) = unique_main_wxwork_window(&live.visible_windows, false, true) else {
+        if writing && live.all_pids.len() != 1 {
+            return None;
+        }
+        let current = unique_main_wxwork_window(&live.visible_windows, writing, true)?;
+        (current.hwnd == win.hwnd
+            && current.pid == win.pid
+            && probe_context_id(&current).as_deref() == Some(epoch)
+            && live.all_pids.iter().all(|&pid| check_uipi_accessible(pid)))
+            .then_some(current)
+    }
+
+    fn window_unchanged(win: &WeComWindowCandidate, epoch: &str, writing: bool) -> bool {
+        let Some(current) = bound_window(win, epoch, writing) else {
             return false;
         };
-        current.hwnd == win.hwnd
-            && current.minimized == win.minimized
+        current.minimized == win.minimized
             && (current.frame == win.frame
                 || (win.minimized && current.frame.is_null_or_empty() && win.frame.is_null_or_empty()))
-            && probe_context_id(&current).as_deref() == Some(epoch)
-            && live.all_pids.iter().all(|&pid| check_uipi_accessible(pid))
     }
 
     fn rect_of(el: &IUIAutomationElement) -> Option<Rect> {
@@ -1938,7 +1951,7 @@ mod imp {
         }
 
         let watch = cmd == "chats" && has_flag(args, "--watch");
-        let chosen = unique_main_wxwork_window(&candidates, writing, watch || cmd == "read-passive");
+        let chosen = unique_main_wxwork_window(&candidates, writing, watch || cmd == "read-passive" || writing);
         if !candidates.is_empty() && chosen.is_none() {
             let mut obj = json!({
                 "ok": false,
@@ -2029,6 +2042,30 @@ mod imp {
                 1,
             );
         }
+        // Never acquire a UIA control or resume the send, even if the window
+        // restores while the minimized refusal is being checked.
+        let refuse_minimized_send = |win: &WeComWindowCandidate| {
+            let result = AxSendResult::minimized_refusal(
+                args,
+                probe_context_id(win).as_deref(),
+                read_send_text_from_stdin,
+                |epoch| window_unchanged(win, epoch, true) && !capture_only_enabled(home) && parent_connected(),
+                LiveControls::now_ms,
+            );
+            (json!({"ok":false, "delivery_state":result.state, "error_code":result.code}), 0)
+        };
+        if writing && win.minimized {
+            return refuse_minimized_send(&win);
+        }
+        // A minimize can also invalidate the root or sidebar between discovery
+        // and lookup. Only those two failures precede all interactive operations.
+        let minimized_after_lookup_failure = || {
+            if !writing {
+                return None;
+            }
+            let current = bound_window(&win, &probe_context_id(&win)?, true)?;
+            current.minimized.then(|| refuse_minimized_send(&current))
+        };
         let root = unsafe { uia.ElementFromHandle(win.hwnd) };
         if cmd == "read-passive" {
             let Some(request) = PassiveReadRequest::parse(args) else {
@@ -2067,7 +2104,8 @@ mod imp {
             return (minimized_watch_snapshot(&probe, rows), 0);
         }
         let Ok(root_el) = root else {
-            return fail("WINDOW_NOT_FOUND", "无法获取企业微信 UIA 窗口根元素。", writing);
+            return minimized_after_lookup_failure().unwrap_or_else(||
+                fail("WINDOW_NOT_FOUND", "无法获取企业微信 UIA 窗口根元素。", writing));
         };
 
         match cmd {
@@ -2133,7 +2171,8 @@ mod imp {
                     return fail("AX_CONTEXT_CHANGED", "企微上下文不可核对。", true);
                 };
                 let Some(chat_list) = find_chat_list_container(&uia, &root_el, win.frame) else {
-                    return fail("AX_CONTEXT_CHANGED", "企微上下文不可核对。", true);
+                    return minimized_after_lookup_failure().unwrap_or_else(||
+                        fail("AX_CONTEXT_CHANGED", "企微上下文不可核对。", true));
                 };
                 let target = AxTarget {
                     context: context.clone(),
@@ -2255,6 +2294,15 @@ mod imp {
                 });
                 if controls.recent_window {
                     response["recent_window"] = json!(read.scope == ObservationScope::Recent);
+                    // Use exactly the comparison scope guarded_send accepts.
+                    if read.scope == ObservationScope::Full {
+                        if let Some(short) = read.pinned(ObservationScope::Recent) {
+                            let proof = short.tail_token();
+                            if !proof.is_empty() {
+                                response["recent_tail_token"] = json!(proof);
+                            }
+                        }
+                    }
                 }
                 (response, 0)
             }

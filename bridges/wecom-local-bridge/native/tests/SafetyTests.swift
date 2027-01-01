@@ -126,6 +126,45 @@ struct SafetyTests {
         precondition(pressed.log == ["write", "press"])
     }
 
+    static func minimizedSendChecks() {
+        let epoch = String(repeating: "e", count: 64)
+        let base = ["send-verified", "甲", "--subtitle", "--dry-run", "--context-id", epoch,
+                    "--expected-tail", String(repeating: "a", count: 64), "--deadline-ms", "2000",
+                    "--current-only", "--recent-window"]
+        func refuse(_ args: [String], _ probe: String?, text: String? = "reply",
+                    current: Bool = true, afterCheck: Double = 1000) -> AxSendResult {
+            var checked = false
+            let result = AxSendResult.minimizedRefusal(args, epoch: probe, readText: { text }, current: {
+                precondition($0 == epoch)
+                checked = true
+                return current
+            }, now: { checked ? afterCheck : 1000 })
+            precondition(result.state == "not_attempted")
+            if result == .hold { precondition(checked) }
+            return result
+        }
+        precondition(refuse(base, epoch) == .hold)
+        precondition(refuse(base + ["--verified-return"], epoch) == .hold)
+        precondition(refuse(base, epoch, current: false).code == "AX_CONTEXT_CHANGED")
+        precondition(refuse(base, epoch, afterCheck: 1900) == .denied)
+        for text in [nil, "", "   \n"] {
+            precondition(refuse(base, epoch, text: text) == .denied)
+        }
+        for probe in [nil, String(repeating: "c", count: 64)] {
+            let result = AxSendResult.minimizedRefusal(base, epoch: probe,
+                readText: { preconditionFailure("unbound window must not read a payload") },
+                current: { _ in false }, now: { 1000 })
+            precondition(result.state == "not_attempted" && result.code == "AX_CONTEXT_CHANGED")
+        }
+        for (index, value) in [(0, "read-verified"), (1, " "), (7, "tail"), (9, "1100"), (9, "nan")] {
+            var bad = base
+            bad[index] = value
+            precondition(refuse(bad, epoch) == .denied)
+        }
+        precondition(refuse(base + ["--dry-run"], epoch) == .denied)
+        precondition(refuse(base + ["--recent-window"], epoch) == .denied)
+    }
+
     static func sendArgumentChecks() {
         let base = ["send-verified", "甲", "--subtitle", "一组", "--context-id", "epoch",
                     "--expected-tail", "tail", "--deadline-ms", "1000000"]
@@ -607,6 +646,7 @@ struct SafetyTests {
 
     static func main() {
         prewriteChecks()
+        minimizedSendChecks()
         sidebarUnreadChecks()
         sendArgumentChecks()
         staleResizedTableChecks()

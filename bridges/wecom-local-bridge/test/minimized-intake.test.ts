@@ -77,14 +77,14 @@ function rig(t: TestContext) {
     calls.length = 0;
     test.minimized = true;
   };
-  const send = (id: string, binding: string, auto = false) =>
+  const send = (id: string, binding: string, auto = false, revision = "") =>
     tr.sendText(
       { externalId: binding, displayName: "小甲", disambiguationHint: "一组" },
       "测试",
       auto ? "auto_whitelist" : "human_approved",
       {
         triggerExternalMsgId: id,
-        idempotencyKey: String(auto) + id,
+        idempotencyKey: String(auto) + id + revision,
         deadlineMs: Date.now() + 5000,
         isCurrent: () => true,
       },
@@ -117,7 +117,8 @@ it("an already selected bound chat can receive while minimized without switching
   assert.deepEqual(await sample(), []);
   assert.equal(tr.getAxHealth().continuity?.passiveVerifiedAt, undefined);
   assert.equal((await send(id, binding, true)).deliveryState, "not_attempted");
-  assert.equal((await send(id, binding)).deliveryState, "local_visible");
+  assert.equal((await send(id, binding)).deliveryState, "not_attempted");
+  assert.equal((await send(id, binding, false, ":review-2")).deliveryState, "local_visible");
   assert.equal(ax.writes.length, 1);
 });
 
@@ -252,10 +253,9 @@ for (const issue of ["late-preview", "partial", "narrow"]) {
       (await send(fresh.external_msg_id, fresh.contact.external_id, true)).deliveryState,
       "not_attempted",
     );
-    assert.equal(
-      (await send(fresh.external_msg_id, fresh.contact.external_id)).deliveryState,
-      "local_visible",
-    );
+    assert.equal((await send(fresh.external_msg_id, fresh.contact.external_id)).deliveryState, "not_attempted");
+    assert.equal((await send(fresh.external_msg_id, fresh.contact.external_id, false, ":review-2")).deliveryState,
+      "local_visible");
     assert.equal(ax.writes.length, 1);
   });
 }

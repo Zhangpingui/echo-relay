@@ -775,6 +775,7 @@ export const PolishRequestSchema = z.object({
   preset: PolishPresetSchema.default("polite"),
   instruction: z.string().optional(),
   currentText: z.string().min(1),
+  expectedUpdatedAt: z.string().min(1).optional(),
 });
 export type PolishRequest = z.infer<typeof PolishRequestSchema>;
 
@@ -836,7 +837,7 @@ export type QuickDraftPolishResponse = z.infer<typeof QuickDraftPolishResponseSc
 
 export const ApproveActionRequestSchema = z.object({
   finalText: z.string().min(1),
-  // Required for a fresh decision following an AX pre-write interruption.
+  // A changed approval needs a decision on the version the operator saw.
   expectedUpdatedAt: z.string().min(1).optional(),
   polishTag: z.string().optional(),
   userInstruction: z.string().optional(),
@@ -859,6 +860,8 @@ export const TraySummaryItemSchema = z.object({
   policyHitLabels: z.array(z.string()),
   redacted: z.boolean(),
   createdAt: z.string(),
+  // A tray click must refer to the actual draft the operator saw.
+  updatedAt: z.string().optional(),
 });
 export type TraySummaryItem = z.infer<typeof TraySummaryItemSchema>;
 

@@ -152,7 +152,7 @@ struct WindowInfo {
     let minimized: Bool
 }
 
-func findMainWeComWindow(appElement: AXUIElement, watch: Bool = false) -> WindowInfo? {
+func findMainWeComWindow(appElement: AXUIElement, allowMissingMinimizedFrame: Bool = false) -> WindowInfo? {
     guard let rawWins = axCopyValue(appElement, kAXWindowsAttribute as String) as? [AXUIElement] else {
         return nil
     }
@@ -160,7 +160,7 @@ func findMainWeComWindow(appElement: AXUIElement, watch: Bool = false) -> Window
     guard let index = uniqueMainWindowIndex(titles),
           let minimized = axBool(rawWins[index], kAXMinimizedAttribute as String) else { return nil }
     let frame = axFrame(rawWins[index]) ?? .zero
-    guard (frame.width > 0 && frame.height > 0) || (watch && minimized) else { return nil }
+    guard (frame.width > 0 && frame.height > 0) || (allowMissingMinimizedFrame && minimized) else { return nil }
     return WindowInfo(element: rawWins[index], frame: frame, title: titles[index], minimized: minimized)
 }
 
@@ -756,15 +756,22 @@ func contextID(_ app: NSRunningApplication, _ window: WindowInfo) -> String? {
     return probeContextID(app, window)
 }
 
-// Window discovery and AX traversal are not atomic. A restore, replacement
-// window or process switch must discard the entire in-flight sample.
-func watchWindowUnchanged(_ app: NSRunningApplication, _ window: WindowInfo, _ epoch: String) -> Bool {
-    guard let live = uniqueWeComProcess(weComProcesses(), writing: false),
+func boundWindow(_ app: NSRunningApplication, _ window: WindowInfo, _ epoch: String,
+                 writing: Bool) -> WindowInfo? {
+    guard let live = uniqueWeComProcess(weComProcesses(), writing: writing),
           live.processIdentifier == app.processIdentifier,
           let current = findMainWeComWindow(appElement: AXUIElementCreateApplication(live.processIdentifier),
-                                            watch: true) else { return false }
-    return CFEqual(current.element, window.element) && current.minimized == window.minimized &&
-        current.frame == window.frame && probeContextID(live, current) == epoch
+                                            allowMissingMinimizedFrame: true),
+          CFEqual(current.element, window.element), probeContextID(live, current) == epoch else { return nil }
+    return current
+}
+
+// Window discovery and AX traversal are not atomic. A restore, replacement
+// window or process switch must discard the entire in-flight sample.
+func watchWindowUnchanged(_ app: NSRunningApplication, _ window: WindowInfo, _ epoch: String,
+                          writing: Bool = false) -> Bool {
+    guard let current = boundWindow(app, window, epoch, writing: writing) else { return false }
+    return current.minimized == window.minimized && current.frame == window.frame
 }
 
 // A minimized, already selected chat has a separate read-only path. It has
@@ -1182,6 +1189,12 @@ func hasFlag(_ name: String) -> Bool {
     return verifiedOptionIndex(args, name) != nil
 }
 
+func readSendTextFromStdin() -> String? {
+    guard let line = readLine(),
+          let body = try? JSONDecoder().decode([String: String].self, from: Data(line.utf8)) else { return nil }
+    return body["text"]
+}
+
 @main
 struct WeComAx {
     static func main() {
@@ -1287,9 +1300,21 @@ struct WeComAx {
 
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
         let watch = cmd == "chats" && hasFlag("--watch")
-        guard let win = findMainWeComWindow(appElement: appEl, watch: watch) else {
+        guard let win = findMainWeComWindow(appElement: appEl, allowMissingMinimizedFrame: watch || writing) else {
             failJSON("WINDOW_NOT_FOUND", "无法确认唯一的企业微信主窗口，请检查窗口状态。")
         }
+        // A minimized send is a terminal refusal, even if the window restores
+        // while reading stdin. Never enter the interactive path on this request.
+        func refuseMinimizedSend(_ win: WindowInfo) -> Never {
+            let result = AxSendResult.minimizedRefusal(
+                args, epoch: probeContextID(app, win), readText: readSendTextFromStdin,
+                current: { epoch in
+                    watchWindowUnchanged(app, win, epoch, writing: true) &&
+                        AXIsProcessTrusted() && !captureOnlyEnabled(home) && parentConnected()
+                }, now: { Date().timeIntervalSince1970 * 1000 })
+            writeJSON(["ok":false, "delivery_state":result.state, "error_code":result.code])
+        }
+        if writing && win.minimized { refuseMinimizedSend(win) }
 
         switch cmd {
         case "inspect":
@@ -1415,7 +1440,13 @@ struct WeComAx {
             let sending = cmd == "send-verified"
             let deadline = flagValue("--deadline-ms").flatMap(Double.init)
             guard args.count >= 2, let context = contextID(app, win), context == flagValue("--context-id"),
-                  let chatList = findChatListContainer(win: win), let subtitle = flagValue("--subtitle") else {
+                  let subtitle = flagValue("--subtitle") else {
+                failJSON("AX_CONTEXT_CHANGED", "企微上下文不可核对。", extra: ["delivery_state":"not_attempted"])
+            }
+            guard let chatList = findChatListContainer(win: win) else {
+                if sending, let current = boundWindow(app, win, context, writing: true), current.minimized {
+                    refuseMinimizedSend(current)
+                }
                 failJSON("AX_CONTEXT_CHANGED", "企微上下文不可核对。", extra: ["delivery_state":"not_attempted"])
             }
             let target = AxTarget(context: context, name: args[1], subtitle: subtitle)
@@ -1426,8 +1457,7 @@ struct WeComAx {
                                         archive: archive, recentWindow: recent)
             if sending {
                 guard let until = deadline, until.isFinite, let expected = flagValue("--expected-tail"),
-                      let line = readLine(), let body = try? JSONDecoder().decode([String: String].self, from: Data(line.utf8)),
-                      let text = body["text"] else {
+                      let text = readSendTextFromStdin() else {
                     failJSON("AX_GUARD_REQUIRED", "发送凭据缺失。", extra: ["delivery_state":"not_attempted"])
                 }
                 if hasFlag("--verified-return") {
@@ -1458,7 +1488,15 @@ struct WeComAx {
                 "chat_name":target.name, "subtitle":target.subtitle, "active_header":read.header,
                 "messages":messages, "count":messages.count, "tail_token":read.token, "partial_window":read.partial,
             ]
-            if recent { response["recent_window"] = read.scope == .recent }
+            if recent {
+                response["recent_window"] = read.scope == .recent
+                // A complete repaint may expose a longer history. Only the
+                // same strict suffix accepted by matching(token:) can
+                // corroborate an already-issued short proof.
+                if read.scope == .full, let short = read.pinned(to: .recent), !short.token.isEmpty {
+                    response["recent_tail_token"] = short.token
+                }
+            }
             writeJSON(response)
 
         default:

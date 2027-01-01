@@ -438,7 +438,9 @@ export class NativeAxWeComTransport implements WeComTransport {
         });
       }
       const scope = this.selectedChat;
-      if (scope) {
+      // A minimized client may expose no controls at all. Preserve the
+      // checkpoint, but pass no rows or write authority to the watcher.
+      if (scope && !(passive && (!res.chat_list_found || !view.rows.length))) {
         const matches = rows.filter((r) => nameKey(r.name) === nameKey(scope.name));
         const match = matches[0];
         if (
@@ -768,7 +770,7 @@ export class NativeAxWeComTransport implements WeComTransport {
       if (mode === "human_approved" && this.state.recovery.passiveReview(intent.binding) === intent.trigger) {
         // No dispatch or reservation occurred. The same action may be
         // confirmed again only after the user has reopened this exact chat.
-        return blocked("AX_APPROVAL_WAITING");
+        return this.state.holdBeforeReservation(intent, "AX_APPROVAL_WAITING");
       }
       if (this.state.recovery.paused || this.state.recovery.offBottom || this.state.recovery.stale()) {
         return this.state.holdBeforeReservation(intent);
@@ -777,6 +779,10 @@ export class NativeAxWeComTransport implements WeComTransport {
         return blocked();
       }
       const binding = this.state.eligible(intent);
+      if (!binding && this.state.waitingForRead(
+        intent.binding, intent.trigger, target.displayName, target.disambiguationHint,
+      ))
+        return this.state.holdBeforeReservation(intent);
       if (!binding || binding.name !== target.displayName || binding.hint !== target.disambiguationHint)
         return blocked();
       // The click that approved the message can still be in the 1.5s HID
@@ -788,7 +794,8 @@ export class NativeAxWeComTransport implements WeComTransport {
           Math.max(1, Math.min(3000, guard.deadlineMs - Date.now())),
         ).catch(() => null);
         if (!current()) return blocked("AX_EXPIRED");
-        if (idle?.ok !== true || idle.approval_idle !== true) return blocked("AX_APPROVAL_BUSY");
+        if (idle?.ok !== true || idle.approval_idle !== true)
+          return this.state.holdBeforeReservation(intent, "AX_APPROVAL_BUSY");
       }
       const visible = await this.sidebar(
         Math.max(1, Math.min(6000, guard.deadlineMs - Date.now())),
@@ -815,7 +822,7 @@ export class NativeAxWeComTransport implements WeComTransport {
       // Refuse before reserving an idempotency key or passing any text to the helper.
       // A different target still needs its own native checks after selection.
       if (matches[0].selected && visible.buttonUnavailable) {
-        return { ...blocked(AX_BUTTON_UNAVAILABLE.code), errorMessage: AX_BUTTON_UNAVAILABLE.message };
+        return this.state.holdBeforeReservation(intent, AX_BUTTON_UNAVAILABLE.code);
       }
       const args = [
         "send-verified",
@@ -958,6 +965,8 @@ export class NativeAxWeComTransport implements WeComTransport {
         !again ||
         !confirm ||
         confirm.tail_token !== result.tail_token ||
+        confirm.recent_tail_token !== result.recent_tail_token ||
+        confirm.recent_window !== result.recent_window ||
         (confirm.partial_window === true) !== partial ||
         again.length !== messages.length ||
         again.some((m, i) => buildVisibleMessageKey(m) !== buildVisibleMessageKey(messages[i]))
@@ -973,6 +982,8 @@ export class NativeAxWeComTransport implements WeComTransport {
       messages,
       result.tail_token,
       partial,
+      result.recent_window === true,
+      typeof result.recent_tail_token === "string" ? result.recent_tail_token : undefined,
     );
   }
 
@@ -1017,6 +1028,7 @@ export class NativeAxWeComTransport implements WeComTransport {
       res.window_minimized !== true ||
       res.context_id !== undefined ||
       res.tail_token !== undefined ||
+      res.recent_tail_token !== undefined ||
       res.probe_context_id !== old.context ||
       res.partial_window !== false
     )
@@ -1073,9 +1085,12 @@ export class NativeAxWeComTransport implements WeComTransport {
     messages: WeComAxMessageItem[],
     token: string,
     partial: boolean,
+    recent: boolean,
+    recentToken?: string,
   ): BridgeMessageReceivedFrame[] {
     const previous = JSON.parse(job.window) as string[];
-    let keys = messages.map((m) => digest(buildVisibleMessageKey(m)));
+    const observed = messages.map((m) => digest(buildVisibleMessageKey(m)));
+    let keys = observed;
     let start = messages.length;
     let gap = false;
     const hint = this.badgeHint;
@@ -1153,32 +1168,60 @@ export class NativeAxWeComTransport implements WeComTransport {
       trigger = "";
     const pendingReview = job.selected && !gap && !last && this.state.recovery.passiveReview(job.id);
     if (pendingReview) {
+      const fingerprint = this.state.recovery.reviewFingerprint(job.id);
+      const verified = !fingerprint || digest(token) === fingerprint ? token
+        : recentToken && digest(recentToken) === fingerprint ? recentToken : "";
+      // If a short proof was pinned before an interruption the stored
+      // transcript may now include older rows. A native proof over exactly
+      // those three bubbles is enough only for that original, short scope.
+      const short = !!fingerprint && !!verified && (recent || verified === recentToken);
+      const width = short ? Math.min(previous.length, observed.length) : previous.length;
+      const suffix = previous.slice(-width);
+      if (job.sidebar_gap && !partial && !job.unread && !job.dot &&
+          token.trim() && previewMatchesTail(job.sidebarPreview, lastRow)) {
+        // The selection and table have been sampled twice. A smaller
+        // consistent suffix can wait for expansion. Contradictory history
+        // cannot restore the missing identity, even with an identical last
+        // line. Leave the replacement visible for explicit binding.
+        const shared = Math.min(previous.length, observed.length);
+        const contradicted = previous.slice(-shared).some((key, i) => key !== observed[observed.length - shared + i]);
+        if (contradicted || (!verified && !recent && recentToken && observed.length === previous.length))
+          return this.state.commitRead(job, observed, [], "", "", true);
+      }
       // Do not consume a pending approval on a partial repaint or a late
       // preview. Only a fresh, complete proof of the same suffix can arm it.
       if (
         partial ||
         job.unread ||
         job.dot ||
-        !token.trim() ||
+        !verified.trim() ||
         lastRow.direction !== "inbound" ||
         normalizeMsgType(lastRow.msg_type) !== "text" ||
-        messages.length < previous.length ||
-        !previous.every((key, i) => key === keys[keys.length - previous.length + i]) ||
+        observed.length < width ||
+        !suffix.every((key, i) => key === observed[observed.length - width + i]) ||
+        (job.sidebar_gap && new Set(suffix).size < 2) ||
         !previewMatchesTail(job.sidebarPreview, lastRow)
       ) {
         this.state.retry(job);
         return [];
       }
-      tail = token;
+      tail = verified;
       trigger = pendingReview;
     } else if (!gap && !partial && token.trim()) {
       if (last?.direction === "inbound" && last.msg_type === "text") {
         tail = token;
         trigger = last.external_msg_id;
-      } else if (!last && job.tail === token) {
+      } else if (!last && (job.tail === token || job.tail === recentToken)) {
         tail = job.tail;
         trigger = job.trigger;
       }
+    }
+    if (!last && !gap && !trigger && job.trigger && job.tail) {
+      // Same visible text without the original proof is not a new approval.
+      // Keep the cursor and suspend dispatch. A new message can still
+      // supersede it, even while the viewport is narrower.
+      this.state.retry(job);
+      return [];
     }
     const committed = this.state.commitRead(
       pendingReview ? { ...job, recovery: true } : job,

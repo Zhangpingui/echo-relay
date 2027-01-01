@@ -62,13 +62,13 @@ function setup(t: TestContext, dryRun = false) {
     transport.close();
     transport = open();
   };
-  const send = (binding: string, trigger: string, mode: "auto_whitelist" | "human_approved") =>
+  const send = (binding: string, trigger: string, mode: "auto_whitelist" | "human_approved", revision = "") =>
     transport.sendText(
       { externalId: binding, displayName: "小甲", disambiguationHint: "一组" },
       "仅测试",
       mode,
       {
-        idempotencyKey: mode + trigger,
+        idempotencyKey: mode + trigger + revision,
         triggerExternalMsgId: trigger,
         deadlineMs: Date.now() + 5000,
         isCurrent: () => true,
@@ -270,10 +270,11 @@ for (const variant of ["selected", "restart", "takeover", "new-message", "unrela
         f.ax.chats[0].preview = "需确认";
         await f.poll();
         await f.poll();
+        assert.equal((await f.send(id, trigger, "human_approved")).deliveryState, "not_attempted");
       }
       const accepted = ["selected", "restart", "late-preview"].includes(variant);
       assert.equal(
-        (await f.send(id, trigger, "human_approved")).deliveryState,
+        (await f.send(id, trigger, "human_approved", ":new-review")).deliveryState,
         accepted ? "local_visible" : "not_attempted",
       );
       assert.equal(f.ax.writes.length, Number(accepted));
@@ -397,7 +398,8 @@ it("returning to the bottom clears a long selected retry delay without restoring
   assert.equal(calls.filter(([cmd]) => cmd === "read-verified").length, 2);
   assert.equal(f.active().canApprove(id, row.external_msg_id), true);
   assert.equal((await f.send(id, row.external_msg_id, "auto_whitelist")).deliveryState, "not_attempted");
-  assert.equal((await f.send(id, row.external_msg_id, "human_approved")).deliveryState, "local_visible");
+  assert.equal((await f.send(id, row.external_msg_id, "human_approved")).deliveryState, "not_attempted");
+  assert.equal((await f.send(id, row.external_msg_id, "human_approved", ":new-review")).deliveryState, "local_visible");
   assert.equal(f.ax.writes.length, 1);
 });
 

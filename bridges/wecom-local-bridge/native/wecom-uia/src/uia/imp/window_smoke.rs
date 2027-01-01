@@ -317,6 +317,26 @@ fn inspect(pid: u32, hwnd: HWND) {
         unsafe { IsIconic(hwnd) }.as_bool(),
         "metadata inspection restored the fixture"
     );
+    // Exercise the CLI's refusal before the inner UI guard. This fixture
+    // owns a synthetic epoch and never calls production process discovery.
+    let until = (LiveControls::now_ms() + 10000.0).to_string();
+    let args = [
+        "send-verified", &target.name, "--subtitle", &target.subtitle,
+        "--context-id", &target.context, "--expected-tail", &token,
+        "--deadline-ms", &until, "--current-only",
+    ].map(String::from);
+    let entry = AxSendResult::minimized_refusal(
+        &args,
+        Some(&target.context),
+        || Some(REPLY.into()),
+        |id| {
+            check_owner(hwnd, pid);
+            id == target.context && unsafe { IsIconic(hwnd) }.as_bool()
+        },
+        LiveControls::now_ms,
+    );
+    assert_eq!((entry.state, entry.code), ("not_attempted", "AX_PREWRITE_HOLD"));
+    assert!(unsafe { IsIconic(hwnd) }.as_bool());
     let minimized = send(&mut ui);
     assert_eq!(minimized.state, "not_attempted");
     assert_eq!(minimized.code, "AX_PREWRITE_HOLD");

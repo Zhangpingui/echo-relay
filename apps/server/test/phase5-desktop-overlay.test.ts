@@ -158,6 +158,10 @@ describe("Phase 5 · Desktop Tray Summary, L3 Hard Gate, Privacy Redaction & Ses
       assert.ok(expanded.items[0].incomingSnippet.includes("内部核心项目"));
       assert.ok(expanded.items[0].selectedDraft.length > 0);
       assert.equal(expanded.items[0].redacted, false);
+      const current = srv.repo.getPendingActionById(expanded.items[0].actionId)!;
+      for (const summary of [expanded, senderOnly, countOnly]) {
+        assert.equal(summary.items[0].updatedAt, current.updatedAt);
+      }
     } finally {
       await srv.close();
     }

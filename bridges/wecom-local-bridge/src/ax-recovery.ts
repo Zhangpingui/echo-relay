@@ -53,6 +53,10 @@ export class AxRecovery {
         binding TEXT PRIMARY KEY REFERENCES ax2_bindings(id) ON DELETE CASCADE ON UPDATE CASCADE,
         event_message TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS ax2_review_proofs (
+        binding TEXT PRIMARY KEY REFERENCES ax2_passive_review(binding) ON DELETE CASCADE ON UPDATE CASCADE,
+        fingerprint TEXT NOT NULL
+      );
     `);
     if (
       !db
@@ -121,6 +125,17 @@ export class AxRecovery {
         WHERE b.trigger<>'' AND b.tail<>'' AND NOT EXISTS (
           SELECT 1 FROM ax2_attempts a WHERE a.binding=b.id AND a.trigger=b.trigger AND a.reserved=1
         );
+    `);
+    // Keep a comparison hash only. The previous send token must be erased,
+    // and a passive arrival with no earlier proof must not inherit one.
+    const fingerprint = this.db.prepare("INSERT OR IGNORE INTO ax2_review_proofs VALUES(?,?)");
+    const reviews = this.db.prepare(`
+      SELECT b.id,b.tail FROM ax2_bindings b JOIN ax2_passive_review r
+        ON r.binding=b.id AND r.event_message=b.trigger WHERE b.tail<>''
+    `).all();
+    for (const r of reviews)
+      fingerprint.run(r.id, createHash("sha256").update(String(r.tail)).digest("hex"));
+    this.db.exec(`
         UPDATE ax2_bindings SET trigger='',tail='' WHERE trigger<>'' OR tail<>'';
         DELETE FROM ax2_manual_triggers;
         UPDATE ax2_outbox SET payload=json_set(payload,'$.meta.wecom_recovered',json('true'));
@@ -224,6 +239,11 @@ export class AxRecovery {
   passiveReview(binding: string): string | undefined {
     const row = this.db.prepare("SELECT event_message FROM ax2_passive_review WHERE binding=?").get(binding);
     return row ? String(row.event_message) : undefined;
+  }
+
+  reviewFingerprint(binding: string): string | undefined {
+    const row = this.db.prepare("SELECT fingerprint FROM ax2_review_proofs WHERE binding=?").get(binding);
+    return row ? String(row.fingerprint) : undefined;
   }
 
   manualOnly(binding: string, trigger: string) {

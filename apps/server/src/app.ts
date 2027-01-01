@@ -724,6 +724,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           policyHitLabels: a.riskLevel === "L3" ? ["命中高危风控规则"] : [],
           redacted: true,
           createdAt: a.createdAt,
+          updatedAt: a.updatedAt,
         };
       }
       if (!includeDrafts && privacyMode === "sender_only") {
@@ -742,6 +743,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           policyHitLabels: a.riskLevel === "L3" ? policyHitLabels : [],
           redacted: true,
           createdAt: a.createdAt,
+          updatedAt: a.updatedAt,
         };
       }
       return {
@@ -759,6 +761,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         policyHitLabels,
         redacted: false,
         createdAt: a.createdAt,
+        updatedAt: a.updatedAt,
       };
     });
 
@@ -936,7 +939,10 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .send({ error: "Invalid approve payload", details: parsed.error.issues });
     }
     const action = repo.getPendingActionById(req.params.id, false);
-    if (action) orchestrator.checkApprovalVersion(action, parsed.data.expectedUpdatedAt);
+    // Keep the actionable offline/minimized diagnostic for older clients.
+    // approveAction enforces the required version again before any change.
+    if (action && parsed.data.expectedUpdatedAt !== undefined)
+      orchestrator.checkApprovalVersion(action, parsed.data.expectedUpdatedAt);
     if (
       action?.channelId === "wecom-local" &&
       (action.status === "pending" || action.status === "buffering") &&

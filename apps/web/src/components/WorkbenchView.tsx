@@ -60,6 +60,7 @@ import {
   weComSendHold,
   type WeComDeliveryReport,
 } from "@/lib/labels";
+import { DraftConflict, hasDraftConflict, resolveDraftChoice } from "./DraftConflict";
 
 interface WorkbenchViewProps {
   actions: PendingAction[];
@@ -93,6 +94,7 @@ interface DraftSnapshot {
 
 interface ActionEditorState {
   text: string;
+  sourceDraft: string;
   undoStack: DraftSnapshot[];
   activeCandidateIdx: number | null;
   lastPolishTag?: string;
@@ -174,7 +176,7 @@ export function WorkbenchView({
     null,
   );
 
-  const autoCancelPromisesRef = useRef<Map<string, Promise<boolean>>>(
+  const autoCancelPromisesRef = useRef<Map<string, Promise<PendingAction | null>>>(
     new Map(),
   );
   const fallbackPollTimersRef = useRef<
@@ -276,6 +278,7 @@ export function WorkbenchView({
     );
     return {
       text: action.selectedDraft || action.draftCandidates[0] || "",
+      sourceDraft: action.selectedDraft,
       undoStack: [],
       activeCandidateIdx:
         candidateIdx >= 0
@@ -296,14 +299,14 @@ export function WorkbenchView({
       const current = prev[action.id] ?? getEditorState(action);
       return {
         ...prev,
-        [action.id]: updater(current),
+        [action.id]: updater({ ...current, sourceDraft: action.selectedDraft }),
       };
     });
   };
 
   const ensureBufferCancelled = useCallback(
-    async (action: PendingAction, notifyText: string): Promise<boolean> => {
-      if (action.status !== "buffering") return true;
+    async (action: PendingAction, notifyText: string): Promise<PendingAction | null> => {
+      if (action.status !== "buffering") return action;
       const existingPromise = autoCancelPromisesRef.current.get(action.id);
       if (existingPromise) return existingPromise;
 
@@ -312,22 +315,29 @@ export function WorkbenchView({
         try {
           const { action: updated } = await cancelBufferAction(action.id);
           onActionUpdated(updated);
+          if (updated.id !== action.id || updated.status !== "pending" || updated.selectedDraft !== action.selectedDraft) {
+            onNotify("待办已变化，请核对最新草稿。", "info");
+            return null;
+          }
           onNotify(notifyText, "info");
-          return true;
+          return updated;
         } catch {
           try {
             const { action: latest } = await getAction(action.id);
             onActionUpdated(latest);
-            if (latest.status === "pending") return true;
+            if (latest.status === "pending") {
+              onNotify("已转为人工处理，请核对最新草稿。", "info");
+              return null;
+            }
             if (latest.status !== "buffering") {
               onNotify(`未撤回，当前状态为「${actionOutcomeLabel(latest)}」。`, "info");
-              return false;
+              return null;
             }
           } catch {
             // ignore
           }
           onNotify("未确认撤回，原草稿仍可能自动发出。请先核对发送状态。", "error");
-          return false;
+          return null;
         } finally {
           autoCancelPromisesRef.current.delete(action.id);
           setCancellingBufferId((curr) => (curr === action.id ? null : curr));
@@ -423,26 +433,22 @@ export function WorkbenchView({
       onNotify("请输入改写要求", "error");
       return;
     }
-    if (action.status === "buffering") {
-      const cancelled = await ensureBufferCancelled(
-        action,
-        "已撤回自动发送，转为人工编辑",
-      );
-      if (!cancelled) return;
-    }
-
     setPolishingByActionId((prev) => ({ ...prev, [action.id]: preset }));
     try {
+      const reviewed = await ensureBufferCancelled(action, "已撤回自动发送，转为人工编辑");
+      if (!reviewed) return;
       const trimmedInstruction = instruction?.trim();
       const res = await polishAction(action.id, {
         preset,
         instruction: preset === "custom" ? trimmedInstruction : undefined,
         currentText,
+        expectedUpdatedAt: reviewed.updatedAt,
       });
 
       updateEditorState(action, (prev) => ({
         ...prev,
         text: res.polishedText,
+        sourceDraft: res.action?.selectedDraft ?? res.polishedText,
         undoStack: [
           ...prev.undoStack,
           {
@@ -463,6 +469,8 @@ export function WorkbenchView({
       }
       onNotify("润色完成", "success");
     } catch (err) {
+      const latest = await getAction(action.id).catch(() => null);
+      if (latest) onActionUpdated(latest.action);
       onNotify(err instanceof Error ? err.message : "润色失败", "error");
     } finally {
       setPolishingByActionId((prev) => {
@@ -509,7 +517,7 @@ export function WorkbenchView({
       }
       const res = await approveAction(action.id, {
         finalText,
-        expectedUpdatedAt: action.channelId === "wecom-local" ? action.updatedAt : undefined,
+        expectedUpdatedAt: action.updatedAt,
         polishTag: polishTag || undefined,
         userInstruction: editor.lastInstruction || undefined,
         l3Confirmed:
@@ -957,9 +965,10 @@ export function WorkbenchView({
   const cancellingBuffer = cancellingBufferId === selectedAction.id;
   const { remainingSec, progressPct } = bufferCountdown(selectedAction, nowMs, l1BufferSeconds);
   const bufferExpired = selectedAction.status === "buffering" && remainingSec <= 0;
+  const conflict = hasDraftConflict(selectedAction.selectedDraft, selectedEditor);
   const draftBusy = selectedSubmittingSend || selectedSubmittingReject ||
     selectedPolishingPreset !== null || refreshingWorkActionId === selectedAction.id ||
-    checkingStatus || bufferExpired;
+    checkingStatus || bufferExpired || conflict;
   const awaitingCancellation = selectedAction.status === "buffering" &&
     (cancellingBuffer || selectedEditor.text !== selectedAction.selectedDraft);
   const binding = selectedContact ? contactBindingKind(selectedContact, contacts) : null;
@@ -1164,6 +1173,7 @@ export function WorkbenchView({
                             ...prev,
                             [selectedAction.id]: {
                               text: nextText,
+                              sourceDraft: res.action.selectedDraft,
                               undoStack:
                                 prevText && prevText !== nextText
                                   ? [
@@ -1395,10 +1405,10 @@ export function WorkbenchView({
                   {inspectorReason || "未收到成功回执，请检查通道并核对原会话。"}
                 </p>
               )}
-              {selectedAction.status === "failed" && selectedEditor.text && (
+              {selectedAction.status === "failed" && selectedAction.selectedDraft && (
                 <details className="mt-2 text-[12.5px]">
                   <summary className="cursor-pointer">查看草稿（仅供核对）</summary>
-                  <p className="mt-1 select-text whitespace-pre-wrap break-words">{selectedEditor.text}</p>
+                  <p className="mt-1 select-text whitespace-pre-wrap break-words">{selectedAction.selectedDraft}</p>
                 </details>
               )}
               {selectedAction.finalSentText && (
@@ -1421,6 +1431,13 @@ export function WorkbenchView({
               <p role="status" className="rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] leading-5 text-amber-900">
                 未发送，草稿已保留。上次未能在写入前核验窗口、输入框或发送控件。请核对企微原会话和最新来信后重新确认。
               </p>
+            )}
+            {conflict && !checkingStatus && !selectedSubmittingSend && !selectedPolishingPreset && (
+              <DraftConflict latest={selectedAction.selectedDraft} onChoose={(choice) => {
+                setConfirmedApproval(null);
+                setEditorMap((prev) =>
+                  resolveDraftChoice(prev, selectedAction.id, selectedAction.selectedDraft, choice));
+              }} />
             )}
             {checkingStatus ? (
               <div role="alert" className="flex items-center justify-between gap-2 rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900">
