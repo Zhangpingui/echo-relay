@@ -145,14 +145,15 @@ struct WindowInfo {
     let minimized: Bool
 }
 
-func findMainWeComWindow(appElement: AXUIElement) -> WindowInfo? {
+func findMainWeComWindow(appElement: AXUIElement, watch: Bool = false) -> WindowInfo? {
     guard let rawWins = axCopyValue(appElement, kAXWindowsAttribute as String) as? [AXUIElement] else {
         return nil
     }
     let titles = rawWins.map { axString($0, kAXTitleAttribute as String) }
     guard let index = uniqueMainWindowIndex(titles),
-          let frame = axFrame(rawWins[index]), frame.width > 0, frame.height > 0,
           let minimized = axBool(rawWins[index], kAXMinimizedAttribute as String) else { return nil }
+    let frame = axFrame(rawWins[index]) ?? .zero
+    guard (frame.width > 0 && frame.height > 0) || (watch && minimized) else { return nil }
     return WindowInfo(element: rawWins[index], frame: frame, title: titles[index], minimized: minimized)
 }
 
@@ -232,15 +233,54 @@ func collectListContainers(_ root: AXUIElement, maxDepth: Int = 10, depth: Int =
     }
 }
 
+// Use roles and geometry, never names or message text, to distinguish
+// an icon-only navigation rail, conversation rows and the message pane.
+func sidebarCandidates(win: WindowInfo, lists: [PaneContainer]) -> [(PaneContainer, SidebarEvidence)] {
+    let boundary = win.frame.minX + win.frame.width * 0.45
+    return lists.compactMap { list in
+        let clip = viewport(list, window: win)
+        guard !clip.isEmpty, clip.minX < boundary, clip.width <= win.frame.width * 0.48 else { return nil }
+        let right = lists.contains {
+            $0.frame.minX >= clip.maxX - 15 && $0.frame.width >= 240 &&
+                win.frame.intersects($0.frame) && $0.frame.maxY > clip.minY && $0.frame.minY < clip.maxY
+        }
+        let rows = axRows(list.element)
+        let selected = rows.filter { axBool($0, kAXSelectedAttribute as String) == true }.count
+        var textRows = 0
+        var layered = 0
+        var sampled = 0
+        for row in rows {
+            if sampled == 8 { break }
+            guard let frame = axFrame(row), sidebarRowVisible(frame, in: clip) else { continue }
+            sampled += 1
+            var positions: [CGFloat] = []
+            func labels(_ node: AXUIElement, _ depth: Int) {
+                guard depth <= 5 else { return }
+                let role = axRole(node)
+                if role == (kAXStaticTextRole as String) || role == (kAXTextFieldRole as String) ||
+                    role == (kAXTextAreaRole as String) {
+                    if let box = axFrame(node), frame.intersects(box) { positions.append(box.minY) }
+                    return
+                }
+                for child in axChildren(node) { labels(child, depth + 1) }
+            }
+            labels(row, 0)
+            if let first = positions.min(), let last = positions.max() {
+                textRows += 1
+                if last - first > 8 { layered += 1 }
+            }
+        }
+        return (list, SidebarEvidence(textRows: textRows, layeredRows: layered, selectedRows: selected, rightPane: right))
+    }
+}
+
 func findChatListContainer(win: WindowInfo) -> PaneContainer? {
+    guard !win.frame.isEmpty else { return nil }
     var lists: [PaneContainer] = []
     collectListContainers(win.element, out: &lists)
-    let leftBoundary = win.frame.minX + win.frame.width * 0.45
-    let leftLists = lists.filter { $0.frame.minX < leftBoundary && $0.frame.width <= win.frame.width * 0.48 }
-    return leftLists.sorted { a, b in
-        if a.frame.height != b.frame.height { return a.frame.height > b.frame.height }
-        return a.rowCount > b.rowCount
-    }.first
+    let candidates = sidebarCandidates(win: win, lists: lists)
+    guard let index = sidebarIndex(candidates.map { $0.1 }) else { return nil }
+    return candidates[index].0
 }
 
 func findMessageListContainer(win: WindowInfo, chatList: PaneContainer?) -> PaneContainer? {
@@ -253,8 +293,8 @@ func findMessageListContainer(win: WindowInfo, chatList: PaneContainer?) -> Pane
     }.first
 }
 
-func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bool = false) -> AXUIElement? {
-    var found: [(AXUIElement, CGRect)] = []
+func visitComposerFields(win: WindowInfo, chatList: PaneContainer?,
+                         visit: (AXUIElement, String, CGRect) -> Void) {
     func walk(_ el: AXUIElement, depth: Int) {
         if depth > 12 { return }
         let role = axRole(el)
@@ -264,15 +304,7 @@ func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bo
                 let minX = (chatList?.frame.maxX ?? (win.frame.minX + win.frame.width * 0.25)) - 20
                 let minY = win.frame.minY + win.frame.height * 0.48
                 guard f.minX >= minX && f.minY >= minY else { return }
-                let enabled = axBool(el, kAXEnabledAttribute as String)
-                var settable: DarwinBoolean = false
-                let check = enabled == nil && forRead
-                let writable = check && AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
-                if readableComposer(enabled: enabled, textArea: role == (kAXTextAreaRole as String),
-                                    writable: writable, readable: check && axCopyValue(el, kAXValueAttribute as String) is String,
-                                    forRead: forRead) {
-                    found.append((el, f))
-                }
+                visit(el, role, f)
             }
         }
         for c in axChildren(el) {
@@ -280,10 +312,45 @@ func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bo
         }
     }
     walk(win.element, depth: 0)
-    return found.count == 1 ? found.first?.0 : nil
 }
 
-func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?) -> String {
+func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bool = false,
+                          metadataOnly: Bool = false) -> AXUIElement? {
+    var found: [AXUIElement] = []
+    visitComposerFields(win: win, chatList: chatList) { el, role, _ in
+        let enabled = axBool(el, kAXEnabledAttribute as String)
+        var settable: DarwinBoolean = false
+        let check = enabled == nil && forRead
+        let writable = check && AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable) == .success && settable.boolValue
+        let readable = check && (metadataOnly
+            ? axCopyValue(el, kAXNumberOfCharactersAttribute as String) is NSNumber
+            : axCopyValue(el, kAXValueAttribute as String) is String)
+        if readableComposer(enabled: enabled, textArea: role == (kAXTextAreaRole as String),
+                            writable: writable, readable: readable, forRead: forRead) {
+            found.append(el)
+        }
+    }
+    return found.count == 1 ? found.first : nil
+}
+
+func visitComposerButtons(win: WindowInfo, bounds: CGRect, visit: (AXUIElement, CGRect, Bool) -> Void) {
+    func walk(_ element: AXUIElement, depth: Int) {
+        if depth > 12 { return }
+        let role = axRole(element)
+        if role == (kAXTableRole as String) || role == (kAXListRole as String) || role == (kAXOutlineRole as String) { return }
+        if role == (kAXButtonRole as String), let frame = axFrame(element),
+           frame.minY >= bounds.minY - 20, frame.minX >= bounds.minX,
+           frame.width > 0, frame.height > 0, win.frame.intersects(frame) {
+            let title = axString(element, kAXTitleAttribute as String)
+            let label = title.isEmpty ? axString(element, kAXDescriptionAttribute as String) : title
+            visit(element, frame, isSendControlLabel(label))
+        }
+        for child in axChildren(element) { walk(child, depth: depth + 1) }
+    }
+    walk(win.element, depth: 0)
+}
+
+func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?, staticOnly: Bool = false) -> String {
     let minX = (chatList?.frame.maxX ?? (win.frame.minX + win.frame.width * 0.25)) - 10
     let maxY = win.frame.minY + 88
     var headerTexts: [TextNode] = []
@@ -293,6 +360,7 @@ func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?) -> String {
     func walkHeader(_ el: AXUIElement, depth: Int) {
         if depth > 7 { return }
         let role = axRole(el)
+        if staticOnly && (role == (kAXTextFieldRole as String) || role == (kAXTextAreaRole as String)) { return }
         if role == (kAXScrollAreaRole as String)
             || role == (kAXTableRole as String)
             || role == (kAXOutlineRole as String)
@@ -340,6 +408,61 @@ struct ChatRowInfo {
     let hasUnreadDot: Bool
     let selected: Bool
     let frame: CGRect
+}
+
+// A minimized provider may expose only a combined row description. Never
+// request it or fall back to preview, message, composer or header controls.
+func watchSidebarRows(_ list: PaneContainer, window: WindowInfo, limit: Int) -> [WatchRow] {
+    let visible = axCopyValue(list.element, kAXVisibleRowsAttribute as String) as? [AXUIElement]
+    let clip = viewport(list, window: window, requireScroll: visible == nil)
+    guard !clip.isEmpty else { return [] }
+    var result: [WatchRow] = []
+    for row in visible ?? axRows(list.element) {
+        if result.count >= limit { break }
+        guard let frame = axFrame(row), sidebarRowVisible(frame, in: clip) else { continue }
+        var labels: [(CGRect, String)] = []
+        var unread = 0
+        var dot = false
+        func walk(_ node: AXUIElement, _ depth: Int) {
+            guard depth <= 8 else { return }
+            let role = axRole(node)
+            if role == (kAXStaticTextRole as String) || role == (kAXButtonRole as String) ||
+                role == (kAXImageRole as String) {
+                guard let box = axFrame(node), watchHeaderFrame(box, row: frame) else { return }
+                let isText = role == (kAXStaticTextRole as String)
+                guard isText || box.width < 46 else { return }
+                let value = isText ? axString(node, kAXValueAttribute as String) : ""
+                let raw = value.isEmpty ? axString(node, kAXTitleAttribute as String) : value
+                guard raw.rangeOfCharacter(from: .newlines) == nil else { return }
+                let text = raw.trimmingCharacters(in: .whitespaces)
+                if box.width < 46, let count = parseUnreadBadge(text) {
+                    unread = max(unread, count)
+                } else if role == (kAXButtonRole as String),
+                          isUnreadDot(xOffset: box.minX - frame.minX, size: box.size, title: text) {
+                    dot = true
+                } else if isText && !text.isEmpty && !isTimeLikeText(text) {
+                    labels.append((box, text))
+                }
+                return
+            }
+            for child in axChildren(node) { walk(child, depth + 1) }
+        }
+        for child in axChildren(row) { walk(child, 0) }
+        labels.sort { $0.0.minX < $1.0.minX }
+        guard let (box, name) = labels.first else { continue }
+        let subtitle = labels.dropFirst().first { abs($0.0.minY - box.minY) <= 8 && $0.1.count <= 24 }?.1 ?? ""
+        result.append(WatchRow(name: name, subtitle: subtitle,
+            selected: axBool(row, kAXSelectedAttribute as String) == true, unreadCount: unread, hasUnreadDot: dot))
+    }
+    return result
+}
+
+func watchComposer(win: WindowInfo, list: PaneContainer) -> WatchComposer {
+    guard let field = findComposerTextArea(win: win, chatList: list, forRead: true, metadataOnly: true)
+    else { return .missing }
+    guard let count = axCopyValue(field, kAXNumberOfCharactersAttribute as String) as? NSNumber,
+          count.intValue >= 0 else { return .unknown }
+    return count.intValue == 0 ? .empty : .draft
 }
 
 func parseChatRows(chatList: PaneContainer, window: WindowInfo, limit: Int) -> [ChatRowInfo] {
@@ -483,8 +606,8 @@ func viewport(_ list: PaneContainer, window: WindowInfo, requireScroll: Bool = f
     return requireScroll ? .null : clip
 }
 
-func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: String, limit: Int,
-                   allowPartial: Bool) -> (rows: [ParsedMessage], partial: Bool)? {
+func messageViewport(messageList: PaneContainer, window: WindowInfo, trace: ReadDiagnostics?, requireSuffix: Bool = false)
+    -> (CGRect, [AXUIElement])? {
     let clip = viewport(messageList, window: window)
     let visible = axRows(messageList.element).filter { row in
         guard let frame = axFrame(row), frame.width > 0, frame.height > 0 else { return false }
@@ -492,11 +615,43 @@ func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: Str
     }
     // Require the actual last row of the AX table to be on-screen and fully
     // revealed at the lower edge. AXVisibleRows alone cannot establish this.
-    guard let last = visible.last, let lastFrame = axFrame(last), lastFrame.maxY <= clip.maxY + 2,
-          let all = axCopyValue(messageList.element, kAXRowsAttribute as String) as? [AXUIElement],
-          let end = all.last, CFEqual(last, end) else { return nil }
+    trace?.failure.visibleRows = visible.count
+    trace?.failure.bottomVerified = false
+    guard let last = visible.last, let lastFrame = axFrame(last) else {
+        trace?.failure.reason = .no_visible_rows
+        return nil
+    }
+    guard lastFrame.maxY <= clip.maxY + 2 else {
+        trace?.failure.reason = .last_row_clipped
+        return nil
+    }
+    guard let all = axCopyValue(messageList.element, kAXRowsAttribute as String) as? [AXUIElement],
+          let end = all.last else {
+        trace?.failure.reason = .table_rows_unavailable
+        return nil
+    }
+    trace?.failure.totalRows = all.count
+    guard CFEqual(last, end) else { trace?.failure.reason = .not_at_bottom; return nil }
+    if requireSuffix {
+        guard all.count >= visible.count,
+              zip(all.suffix(visible.count), visible).allSatisfy({ CFEqual($0.0, $0.1) }) else {
+            trace?.failure.reason = .noncontiguous_rows
+            return nil
+        }
+    }
+    trace?.failure.bottomVerified = true
+    return (clip, visible)
+}
+
+func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: String, limit: Int,
+                   allowPartial: Bool, recentWindow: Bool, trace: ReadDiagnostics?) -> (rows: [ParsedMessage], partial: Bool)? {
+    trace?.failure.partialAllowed = allowPartial || recentWindow
+    guard let (clip, visible) = messageViewport(messageList: messageList, window: window, trace: trace,
+                                              requireSuffix: recentWindow)
+    else { return nil }
     var tail = MessageTail()
-    for row in visible.suffix(limit + 10) {
+    let windowRows = visible.suffix(limit + 10)
+    func acceptRow(_ row: AXUIElement, rowsAfter: Int) -> Bool {
         var nodes: [TextNode] = []
         collectTextNodes(row, maxDepth: 9, out: &nodes)
         var parts = nodes.filter { node in
@@ -504,6 +659,13 @@ func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: Str
         }.sorted { a,b in
             if a.frame.minY != b.frame.minY { return a.frame.minY < b.frame.minY }
             return a.frame.minX < b.frame.minX
+        }
+        if recentWindow {
+            guard let box = axFrame(row), clip.contains(box),
+                  parts.allSatisfy({ box.contains($0.frame) && clip.contains($0.frame) }) else {
+                trace?.failure.reason = .invalid_frame
+                return false
+            }
         }
         let clockOnly = parts.count == 1 && parts[0].role == (kAXStaticTextRole as String) &&
             classifyBubble(parts[0].frame, in: clip, text: parts[0].text) == "divider"
@@ -515,25 +677,31 @@ func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: Str
                 let children = axChildren(cells[0])
                 let images = children.filter { axRole($0) == (kAXImageRole as String) }
                 if !images.isEmpty {
+                    trace?.failure.imageCount = images.count
+                    trace?.failure.reason = allowPartial ? .image_layout : .strict_image
                     guard standaloneImageAllowed(readOnly: allowPartial, images: images.count,
                                                  children: children.count, labels: parts.count),
                           let rect = axFrame(images[0]), let rowFrame = axFrame(row),
-                          let side = imageBubbleSide(rect, row: rowFrame, pane: clip) else { return nil }
+                          let side = imageBubbleSide(rect, row: rowFrame, pane: clip) else { return false }
                     if let label = parts.first {
                         guard children.contains(where: { CFEqual($0, label.element) }),
                               inlineTimeLabel(label.frame, in: clip, text: label.text,
                                               isStatic: label.role == (kAXStaticTextRole as String),
-                                              bodyTop: rect.minY) else { return nil }
+                                              bodyTop: rect.minY) else { return false }
                         tail.time = label.text
                     }
                     tail.rows.append(ParsedMessage(direction: side,
                         sender: side == "inbound" ? chatName : "Me",
                         text: "[图片]", msgType: "image", timeText: tail.time))
-                    continue
+                    return true
                 }
-                if clockOnly && (children.count != 1 || !CFEqual(children[0], parts[0].element)) { return nil }
+                if clockOnly && (children.count != 1 || !CFEqual(children[0], parts[0].element)) {
+                    trace?.failure.reason = .ambiguous_divider
+                    return false
+                }
             } else if clockOnly && (cells.count != 1 || !CFEqual(cells[0], parts[0].element)) {
-                return nil
+                trace?.failure.reason = .ambiguous_divider
+                return false
             }
         }
         if parts.count > 1, let label = parts.first,
@@ -544,46 +712,121 @@ func parseMessages(messageList: PaneContainer, window: WindowInfo, chatName: Str
         }
         guard let primary = parts.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else {
             let description = axString(row, kAXDescriptionAttribute as String)
-            if isTimeLikeText(description) { tail.time = description; continue }
+            if isTimeLikeText(description) { tail.time = description; return true }
             // A WeCom row can contain only an unlabelled control. Never
             // merge the text from its two sides into one continuous window.
             guard nodes.isEmpty, description.isEmpty,
-                  tail.cutBeforeUnreadable(allowPartial: allowPartial) else { return nil }
-            continue
+                  tail.cutBeforeUnreadable(allowed: allowPartial, rowsAfter: rowsAfter) else {
+                trace?.failure.reason = .opaque_row
+                return false
+            }
+            return true
         }
         let direction = classifyBubble(primary.frame, in: clip, text: primary.text)
         if parts.count == 1 && direction == "divider" {
             tail.time = primary.text
-            continue
+            return true
         }
-        guard direction == "inbound" || direction == "outbound" else { return nil }
+        guard direction == "inbound" || direction == "outbound" else {
+            trace?.failure.reason = .unknown_direction
+            return false
+        }
         var sender = direction == "outbound" ? "Me" : chatName
         var body: [String] = []
         for part in parts {
-            guard part.frame.width > 0 && part.frame.height > 0 else { return nil }
+            guard part.frame.width > 0 && part.frame.height > 0 else { trace?.failure.reason = .invalid_frame; return false }
             if direction == "inbound" && parts.count > 1 && body.isEmpty &&
                 part.frame.height <= 22 && part.frame.minY < primary.frame.minY - 6 {
                 sender = part.text
                 continue
             }
             let side = classifyBubble(part.frame, in: clip, text: part.text)
-            guard side == direction else { return nil }
+            guard side == direction else { trace?.failure.reason = .mixed_direction; return false }
             body.append(part.text)
         }
         let normalized = normalizeInlineAttachments(body.joined(separator: "\n"))
-        guard !normalized.text.isEmpty else { return nil }
+        guard !normalized.text.isEmpty else { trace?.failure.reason = .empty_body; return false }
+        let marker = recentWindow && parts.count == 1
+            ? inlineAttachmentMarker(primary.text, textArea: primary.role == (kAXTextAreaRole as String)) : nil
         tail.rows.append(ParsedMessage(direction: direction, sender: sender, text: normalized.text,
-            msgType: inferMediaType(normalized.text, onlyAttachment: normalized.onlyAttachment), timeText: tail.time))
+            msgType: inferMediaType(normalized.text, onlyAttachment: normalized.onlyAttachment), timeText: tail.time,
+            inlineMarker: marker))
+        return true
     }
-    return tail.window(limit: limit)
+    for (index, row) in windowRows.enumerated() {
+        let rowsAfter = windowRows.count - index - 1
+        trace?.failure.rowsAfterBlocker = rowsAfter
+        trace?.failure.imageCount = nil
+        if !acceptRow(row, rowsAfter: rowsAfter) {
+            guard tail.cutBeforeUnreadable(allowed: recentWindow, rowsAfter: rowsAfter) else { return nil }
+        }
+    }
+    trace?.failure.rowsAfterBlocker = nil
+    trace?.failure.imageCount = nil
+    guard let result = tail.window(limit: limit) else { trace?.failure.reason = .empty_tail; return nil }
+    trace?.failure.reason = .invalid_observation
+    return result
 }
 
-func contextID(_ app: NSRunningApplication, _ window: WindowInfo) -> String? {
+func probeContextID(_ app: NSRunningApplication, _ window: WindowInfo) -> String? {
     guard !app.isTerminated, let start = app.launchDate, let bundle = app.bundleIdentifier,
-          knownWeComBundleIDs.contains(bundle), !window.minimized, isMainWeComTitle(window.title) else { return nil }
+          knownWeComBundleIDs.contains(bundle), isMainWeComTitle(window.title) else { return nil }
     let epoch = localDigest([[bundle, String(app.processIdentifier),
                               String(start.timeIntervalSince1970), axIdentifier(window.element)]])
     return epoch.isEmpty ? nil : epoch
+}
+
+func contextID(_ app: NSRunningApplication, _ window: WindowInfo) -> String? {
+    guard !window.minimized else { return nil }
+    return probeContextID(app, window)
+}
+
+// Window discovery and AX traversal are not atomic. A restore, replacement
+// window or process switch must discard the entire in-flight sample.
+func watchWindowUnchanged(_ app: NSRunningApplication, _ window: WindowInfo, _ epoch: String) -> Bool {
+    guard let live = uniqueWeComProcess(weComProcesses(), writing: false),
+          live.processIdentifier == app.processIdentifier,
+          let current = findMainWeComWindow(appElement: AXUIElementCreateApplication(live.processIdentifier),
+                                            watch: true) else { return false }
+    return CFEqual(current.element, window.element) && current.minimized == window.minimized &&
+        current.frame == window.frame && probeContextID(live, current) == epoch
+}
+
+// A minimized, already selected chat has a separate read-only path. It has
+// no access to a composer, focus operations, activation, selection or send.
+func readPassive(_ request: PassiveReadRequest, app: NSRunningApplication, win: WindowInfo) throws -> [String: Any] {
+    guard win.minimized else { throw PassiveReadError.restored }
+    let target = request.target
+    guard probeContextID(app, win) == target.context else { throw PassiveReadError.context }
+    func confirmCurrent() throws -> PaneContainer {
+        guard watchWindowUnchanged(app, win, target.context) else { throw PassiveReadError.context }
+        guard let list = findChatListContainer(win: win) else { throw PassiveReadError.sidebar }
+        let clip = viewport(list, window: win)
+        let visible = axRows(list.element).filter { row in
+            guard let frame = axFrame(row) else { return false }
+            return sidebarRowVisible(frame, in: clip)
+        }
+        let rows = watchSidebarRows(list, window: win, limit: 200)
+        // A row without a separate title could hide a same-named contact.
+        guard !rows.isEmpty, rows.count == visible.count,
+              visible.allSatisfy({ axBool($0, kAXSelectedAttribute as String) != nil })
+        else { throw PassiveReadError.sidebar }
+        let header = findActiveChatHeader(win: win, chatList: list, staticOnly: true)
+        guard request.matches(rows: rows, header: header) else { throw PassiveReadError.selection }
+        guard watchWindowUnchanged(app, win, target.context) else { throw PassiveReadError.context }
+        return list
+    }
+    return try request.verify(sample: {
+        let list = try confirmCurrent()
+        guard let pane = findMessageListContainer(win: win, chatList: list),
+              let result = parseMessages(messageList: pane, window: win, chatName: target.name,
+                                         limit: request.limit, allowPartial: false, recentWindow: true, trace: nil)
+        else { throw PassiveReadError.incomplete }
+        let again = try confirmCurrent()
+        guard CFEqual(again.element, list.element) else { throw PassiveReadError.unstable }
+        return AxObservation(target: target, header: target.name, atBottom: true,
+                             messages: result.rows, partial: result.partial).withRecentWindow()
+    }, pause: { usleep(75_000) })
 }
 
 func parentConnected() -> Bool {
@@ -594,6 +837,7 @@ func parentConnected() -> Bool {
 }
 
 final class LiveControls: AxControls {
+    var trace: ReadDiagnostics?
     let app: NSRunningApplication
     let window: WindowInfo
     let list: PaneContainer
@@ -601,10 +845,11 @@ final class LiveControls: AxControls {
     let limit: Int
     let deadline: Double?
     let archive: Bool
+    let recentWindow: Bool
     let allowPartial: Bool
     let started = ProcessInfo.processInfo.systemUptime
 
-    init(_ app: NSRunningApplication, _ window: WindowInfo, _ list: PaneContainer, _ context: String, _ limit: Int, _ deadline: Double?, archive: Bool) {
+    init(_ app: NSRunningApplication, _ window: WindowInfo, _ list: PaneContainer, _ context: String, _ limit: Int, _ deadline: Double?, archive: Bool, recentWindow: Bool) {
         self.app = app
         self.window = window
         self.list = list
@@ -612,6 +857,7 @@ final class LiveControls: AxControls {
         self.limit = limit
         self.deadline = deadline
         self.archive = archive
+        self.recentWindow = recentWindow
         allowPartial = deadline == nil && captureOnlyEnabled(ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())
     }
 
@@ -656,9 +902,12 @@ final class LiveControls: AxControls {
     func select(_ target: AxTarget) -> Bool {
         let candidates = rows().filter { $0.name.lowercased() == target.name.lowercased() }
         guard target.context == context, candidates.count == 1, let row = candidates.first,
-              row.name == target.name, row.subtitle == target.subtitle, !row.selected,
-              (!archive || archiveMaySelect(unread: row.unreadCount, hasDot: row.hasUnreadDot)),
-              composer() == "", mayAct() else { return false }
+              row.name == target.name, row.subtitle == target.subtitle, !row.selected else { return false }
+        guard !archive || archiveMaySelect(unread: row.unreadCount, hasDot: row.hasUnreadDot) else {
+            trace?.failure.reason = .archive_unread
+            return false
+        }
+        guard composer() == "", mayAct() else { return false }
         if axActions(row.element).contains(kAXPressAction as String) {
             return mayAct() && AXUIElementPerformAction(row.element, kAXPressAction as CFString) == .success
         }
@@ -667,11 +916,20 @@ final class LiveControls: AxControls {
 
     func sample(_ target: AxTarget) -> AxObservation? {
         let header = findActiveChatHeader(win: window, chatList: list)
-        guard headerMatchesTarget(header, target.name),
-              let pane = findMessageListContainer(win: window, chatList: list),
-              let messages = parseMessages(messageList: pane, window: window, chatName: target.name, limit: limit, allowPartial: allowPartial),
-              header == findActiveChatHeader(win: window, chatList: list) else { return nil }
-        return AxObservation(target: target, header: header, atBottom: true, messages: messages.rows, partial: messages.partial)
+        guard headerMatchesTarget(header, target.name) else { trace?.failure.reason = .header_mismatch; return nil }
+        guard let pane = findMessageListContainer(win: window, chatList: list) else {
+            trace?.failure.reason = .no_message_table
+            return nil
+        }
+        guard let messages = parseMessages(messageList: pane, window: window, chatName: target.name,
+                                           limit: limit, allowPartial: allowPartial,
+                                           recentWindow: recentWindow, trace: trace) else { return nil }
+        guard header == findActiveChatHeader(win: window, chatList: list) else {
+            trace?.failure.reason = .header_mismatch
+            return nil
+        }
+        let view = AxObservation(target: target, header: header, atBottom: true, messages: messages.rows, partial: messages.partial)
+        return recentWindow ? view.withRecentWindow() : view
     }
 
     // Resolve both controls before each final message check. No slow
@@ -679,8 +937,25 @@ final class LiveControls: AxControls {
     private var fieldForAction: AXUIElement?
     private var buttonForAction: AXUIElement?
     private var expectedDraft: String?
+    // Opt-in mode on versions with a plain Return preference and no send
+    // button. Never select this action as a fallback after a failed press.
+    var returnIntent: (target: AxTarget, token: String)?
+    private var verifiedReturn: VerifiedReturn?
+    private func ownsReturn(_ expected: String) -> Bool {
+        guard let intent = returnIntent, mayAct(), selected() == intent.target,
+              let value = sample(intent.target), value.valid(for: intent.target),
+              value.matching(token: intent.token) != nil else { return false }
+        let application = AXUIElementCreateApplication(app.processIdentifier)
+        guard selected() == intent.target, let field = fieldForAction,
+              let focus = axCopyValue(application, kAXFocusedUIElementAttribute as String),
+              CFEqual(focus, field), let current = composer(),
+              current.utf8.elementsEqual(expected.utf8) else { return false }
+        return mayAct()
+    }
+
     private func input() -> AXUIElement? {
-        fieldForAction ?? findComposerTextArea(win: window, chatList: list, forRead: deadline == nil)
+        fieldForAction ?? findComposerTextArea(win: window, chatList: list,
+                                               forRead: deadline == nil || returnIntent != nil)
     }
 
     func composer() -> String? {
@@ -692,39 +967,45 @@ final class LiveControls: AxControls {
         guard let field = fieldForAction, axCopyValue(field, kAXValueAttribute as String) as? String == "",
               mayAct() else { return false }
         expectedDraft = text
+        if returnIntent != nil {
+            return verifiedReturn?.write(text, owner: { self.ownsReturn("") }) == true
+        }
         return AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, text as CFString) == .success
     }
 
     private func button() -> AXUIElement? {
         guard let field = input(), let bounds = axFrame(field) else { return nil }
         var candidates: [AXUIElement] = []
-        func walk(_ element: AXUIElement, depth: Int) {
-            if depth > 12 { return }
-            let role = axRole(element)
-            if role == (kAXTableRole as String) || role == (kAXListRole as String) || role == (kAXOutlineRole as String) { return }
-            if role == (kAXButtonRole as String), let frame = axFrame(element),
-               frame.minY >= bounds.minY - 20, frame.minX >= bounds.minX,
-               frame.width > 0, frame.height > 0, window.frame.intersects(frame) {
-                let title = axString(element, kAXTitleAttribute as String)
-                let label = title.isEmpty ? axString(element, kAXDescriptionAttribute as String) : title
-                if (label == "发送" || label.lowercased() == "send" || label.hasPrefix("发送(")),
-                    axActions(element).contains(kAXPressAction as String) {
-                    candidates.append(element)
-                }
-            }
-            for child in axChildren(element) { walk(child, depth: depth + 1) }
+        visitComposerButtons(win: window, bounds: bounds) { element, _, matches in
+            if matches && axActions(element).contains(kAXPressAction as String) { candidates.append(element) }
         }
-        walk(window.element, depth: 0)
         return candidates.count == 1 ? candidates.first : nil
     }
 
     func hasButton() -> Bool {
+        if returnIntent != nil {
+            guard deadline != nil, !archive, let field = findComposerTextArea(
+                win: window, chatList: list, forRead: true, metadataOnly: true) else { return false }
+            if let verifiedReturn {
+                guard CFEqual(verifiedReturn.composer, field), let text = expectedDraft else { return false }
+                return verifiedReturn.ready(text, owner: mayAct)
+            }
+            guard expectedDraft == nil, let action = VerifiedReturn(
+                enabled: true, app: app, window: window.element, composer: field) else { return false }
+            verifiedReturn = action
+            fieldForAction = field
+            return action.ready("", owner: mayAct)
+        }
         fieldForAction = findComposerTextArea(win: window, chatList: list)
         buttonForAction = fieldForAction != nil ? button() : nil
         return buttonForAction != nil
     }
 
     func press() -> Bool {
+        if returnIntent != nil {
+            guard let text = expectedDraft, composer() == text else { return false }
+            return verifiedReturn?.press(text, owner: { self.ownsReturn(text) }) == true
+        }
         guard let control = buttonForAction, let text = expectedDraft, composer() == text,
               axBool(control, kAXEnabledAttribute as String) == true, mayAct() else { return false }
         return AXUIElementPerformAction(control, kAXPressAction as CFString) == .success
@@ -732,6 +1013,152 @@ final class LiveControls: AxControls {
 }
 
 // MARK: - Privacy-Safe AX Tree Inspector
+
+// The side of a rectangle alone does not establish message direction.
+// Never ask for the contents of a control in this diagnostic.
+func inspectMessageLayout(win: WindowInfo, list: PaneContainer?) -> [String: Any] {
+    guard let list, let pane = findMessageListContainer(win: win, chatList: list) else {
+        return ["bottom_verified": false, "reason": "no_message_table"]
+    }
+    let trace = ReadDiagnostics()
+    trace.begin(.target_messages, .no_visible_rows)
+    guard let (clip, visible) = messageViewport(messageList: pane, window: win, trace: trace) else {
+        return trace.payload
+    }
+    func geometry(_ f: CGRect) -> [Int] {
+        [Int(f.minX - clip.minX), Int(f.minY - clip.minY), Int(f.width), Int(f.height)]
+    }
+    let recent = visible.suffix(6)
+    let rows: [[String: Any]] = recent.enumerated().map { index, row in
+        var parts: [[String: Any]] = []
+        func scan(_ node: AXUIElement, depth: Int) {
+            guard depth <= 9 && parts.count < 16 else { return }
+            let role = axRole(node)
+            if [kAXStaticTextRole, kAXTextFieldRole, kAXTextAreaRole, kAXImageRole, kAXButtonRole]
+                .contains(where: { role == $0 as String }) {
+                guard let frame = axFrame(node) else { parts.append(["role": role, "geometry": "missing"]); return }
+                parts.append(["role": role, "box": geometry(frame),
+                              "geometric_side": classifyBubble(frame, in: clip, text: ""),
+                              "clipped": !clip.contains(frame)])
+            }
+            for child in axChildren(node) { scan(child, depth: depth + 1) }
+        }
+        scan(row, depth: 0)
+        let frame = axFrame(row) ?? .zero
+        return ["rows_after": recent.count - index - 1, "box": geometry(frame),
+                "top_clipped": frame.minY < clip.minY, "bottom_clipped": frame.maxY > clip.maxY + 2,
+                "parts": parts]
+    }
+    return ["bottom_verified": true, "pane_size": [Int(clip.width), Int(clip.height)],
+            "visible_rows": visible.count, "rows": rows]
+}
+
+// Inspect eligibility without querying the draft value, traversing message
+// content, exposing a control label or carrying out a write/press test.
+func inspectControls(app: AXUIElement, win: WindowInfo, list: PaneContainer?) -> [String: Any] {
+    func relativeFrame(_ box: CGRect) -> [Int] {
+        [Int(box.minX - win.frame.minX), Int(box.minY - win.frame.minY), Int(box.width), Int(box.height)]
+    }
+    func enabledInfo(_ el: AXUIElement) -> (Bool?, Int32) {
+        var value: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(el, kAXEnabledAttribute as CFString, &value)
+        return ((value as? NSNumber)?.boolValue, status.rawValue)
+    }
+    // Query only the menu structure already provided by the application.
+    // Avoid the Window, Contacts and Recent submenus (user data).
+    var menuAvailable = false
+    var sendMenus: [[String: Any]] = []
+    if let bar = axCopyValue(app, kAXMenuBarAttribute as String),
+       CFGetTypeID(bar) == AXUIElementGetTypeID() {
+        menuAvailable = true
+        let allowed: Set<String> = ["编辑", "会话", "聊天", "消息", "edit", "chat", "conversation", "messages"]
+        for group in axChildren(bar as! AXUIElement) where axRole(group) == (kAXMenuBarItemRole as String) {
+            guard allowed.contains(axString(group, kAXTitleAttribute as String).lowercased()) else { continue }
+            for menu in axChildren(group) where axRole(menu) == (kAXMenuRole as String) {
+                for entry in axChildren(menu) where axRole(entry) == (kAXMenuItemRole as String) {
+                    guard isSendHint(axString(entry, kAXTitleAttribute as String)) else { continue }
+                    let shortcut = sendShortcutKind(
+                        character: axString(entry, kAXMenuItemCmdCharAttribute as String),
+                        virtualKey: (axCopyValue(entry, kAXMenuItemCmdVirtualKeyAttribute as String) as? NSNumber)?.intValue,
+                        modifiers: (axCopyValue(entry, kAXMenuItemCmdModifiersAttribute as String) as? NSNumber)?.intValue)
+                    sendMenus.append(["shortcut": shortcut,
+                        "enabled": enabledInfo(entry).0.map { $0 as Any } ?? NSNull(),
+                        "supports_press": axActions(entry).contains(kAXPressAction as String)])
+                }
+            }
+        }
+    }
+    var sendButtons: [[String: Any]] = []
+    func scanButtons(_ element: AXUIElement, depth: Int) {
+        guard depth <= 12 else { return }
+        let role = axRole(element)
+        if [kAXTableRole, kAXListRole, kAXOutlineRole, kAXTextAreaRole, kAXTextFieldRole].contains(where: { role == $0 as String }) {
+            return
+        }
+        if role == (kAXButtonRole as String) {
+            let title = axString(element, kAXTitleAttribute as String)
+            let label = title.isEmpty ? axString(element, kAXDescriptionAttribute as String) : title
+            guard isSendHint(label) else { return }
+            let frame = axFrame(element)
+            let hidden = axBool(element, kAXHiddenAttribute as String)
+            let visibility: String
+            if hidden == true { visibility = "hidden" }
+            else if let frame {
+                visibility = frame.isEmpty || !win.frame.intersects(frame) ? "outside_window" : "in_window"
+            } else { visibility = "unknown" }
+            sendButtons.append([
+                "visibility": visibility, "strict_label": isSendControlLabel(label),
+                "frame": frame.map(relativeFrame) ?? [], "enabled": enabledInfo(element).0.map { $0 as Any } ?? NSNull(),
+                "supports_press": axActions(element).contains(kAXPressAction as String),
+            ])
+            return
+        }
+        for child in axChildren(element) { scanButtons(child, depth: depth + 1) }
+    }
+    scanButtons(win.element, depth: 0)
+    var fields: [[String: Any]] = []
+    var strict = 0
+    var watch = 0
+    visitComposerFields(win: win, chatList: list) { el, role, bounds in
+        let (enabled, status) = enabledInfo(el)
+        var settable: DarwinBoolean = false
+        let settableStatus = AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+        let writable = settableStatus == .success && settable.boolValue
+        let lengthKnown = axCopyValue(el, kAXNumberOfCharactersAttribute as String) is NSNumber
+        let textArea = role == (kAXTextAreaRole as String)
+        let watchEligible = readableComposer(enabled: enabled, textArea: textArea, writable: writable,
+                                              readable: lengthKnown, forRead: true)
+        let strictEligible = readableComposer(enabled: enabled, textArea: textArea, writable: writable,
+                                               readable: lengthKnown, forRead: false)
+        if strictEligible { strict += 1 }
+        if watchEligible { watch += 1 }
+        var buttons: [[String: Any]] = []
+        var matchingActions = 0
+        visitComposerButtons(win: win, bounds: bounds) { element, frame, matches in
+            let (buttonEnabled, buttonStatus) = enabledInfo(element)
+            let supportsPress = axActions(element).contains(kAXPressAction as String)
+            if matches && supportsPress { matchingActions += 1 }
+            buttons.append([
+                "frame": relativeFrame(frame), "send_label_match": matches,
+                "enabled": buttonEnabled.map { $0 as Any } ?? NSNull(),
+                "enabled_status": buttonStatus, "supports_press": supportsPress,
+            ])
+        }
+        let actions = axActions(el)
+        fields.append([
+            "role": role, "frame": relativeFrame(bounds), "enabled": enabled.map { $0 as Any } ?? NSNull(),
+            "supports_confirm": actions.contains(kAXConfirmAction as String),
+            "supports_press": actions.contains(kAXPressAction as String),
+            "enabled_status": status, "value_settable": writable, "value_settable_status": settableStatus.rawValue,
+            "character_count_available": lengthKnown, "watch_candidate": watchEligible,
+            "strict_candidate": strictEligible, "matching_send_actions": matchingActions, "buttons": buttons,
+        ])
+    }
+    return ["chat_list_found": list != nil, "composer_found": strict == 1, "watch_composer_found": watch == 1,
+            "message_layout": inspectMessageLayout(win: win, list: list),
+            "fields": fields, "send_buttons": sendButtons,
+            "menu_bar_available": menuAvailable, "send_menu_items": sendMenus]
+}
 
 func inspectTree(_ element: AXUIElement, depth: Int, maxDepth: Int, showLabels: Bool) -> [String: Any] {
     var node: [String: Any] = [
@@ -773,19 +1200,23 @@ let args = Array(CommandLine.arguments.dropFirst())
 let cmd = args.first ?? "status"
 
 func flagValue(_ name: String) -> String? {
-    if let idx = args.firstIndex(of: name), idx + 1 < args.count {
+    if let idx = verifiedOptionIndex(args, name), idx + 1 < args.count {
         return args[idx + 1]
     }
     return nil
 }
 
 func hasFlag(_ name: String) -> Bool {
-    return args.contains(name)
+    return verifiedOptionIndex(args, name) != nil
 }
 
 @main
 struct WeComAx {
     static func main() {
+        let writing = cmd == "send-verified"
+        if writing && !validSendArguments(args) {
+            failJSON("AX_GUARD_REQUIRED", "发送参数不匹配。", extra: ["delivery_state":"not_attempted"])
+        }
         let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
         guard acquireAxLease(home) != nil else {
             failJSON("AX_OWNER_BUSY", "本机桥正在执行其他操作。", extra: ["delivery_state":"not_attempted"])
@@ -798,7 +1229,6 @@ struct WeComAx {
             return AXIsProcessTrusted()
         }()
         let candidates = weComProcesses()
-        let writing = cmd == "send-verified"
         if writing && (captureOnlyEnabled(home) || candidates.count != 1) {
             failJSON("AX_READ_ONLY", "当前只允许读取。", extra: ["delivery_state":"not_attempted"])
         }
@@ -879,7 +1309,8 @@ struct WeComAx {
         }
 
         let appEl = AXUIElementCreateApplication(app.processIdentifier)
-        guard let win = findMainWeComWindow(appElement: appEl) else {
+        let watch = cmd == "chats" && hasFlag("--watch")
+        guard let win = findMainWeComWindow(appElement: appEl, watch: watch) else {
             failJSON("WINDOW_NOT_FOUND", "无法确认唯一的企业微信主窗口，请检查窗口状态。")
         }
 
@@ -887,11 +1318,30 @@ struct WeComAx {
         case "inspect":
             let depth = Int(flagValue("--depth") ?? "6") ?? 6
             let showLabels = hasFlag("--show-labels")
+            if hasFlag("--controls-only") {
+                guard !win.minimized else { failJSON("AX_CONTEXT_CHANGED", "企微窗口未就绪。") }
+                let list = findChatListContainer(win: win)
+                var controls = inspectControls(app: appEl, win: win, list: list)
+                let field = findComposerTextArea(win: win, chatList: list, forRead: true, metadataOnly: true)
+                controls["verified_return"] = VerifiedReturn.diagnostic(app: app, window: win.element,
+                    composer: field, owner: { candidates.count == 1 }).rawValue
+                controls["input_checks"] = VerifiedReturn.summary(app: app, window: win.element, composer: field)
+                writeJSON(["ok": true, "ax_trusted": axTrusted, "capture_only": captureOnlyEnabled(home),
+                           "single_process": candidates.count == 1, "detected": controls])
+            }
             let chatList = findChatListContainer(win: win)
             let msgList = findMessageListContainer(win: win, chatList: chatList)
             let composer = findComposerTextArea(win: win, chatList: chatList)
             var lists: [PaneContainer] = []
             collectListContainers(win.element, out: &lists)
+            let candidates: [[String: Any]] = sidebarCandidates(win: win, lists: lists).map { pane, evidence in
+                let frame = pane.frame
+                return ["frame": [Int(frame.minX - win.frame.minX), Int(frame.minY - win.frame.minY),
+                                  Int(frame.width), Int(frame.height)],
+                        "row_count": pane.rowCount, "sample_text_rows": evidence.textRows,
+                        "sample_layered_rows": evidence.layeredRows, "selected_rows": evidence.selectedRows,
+                        "right_pane": evidence.rightPane]
+            }
             let chatListFrame: [Int] = chatList.map { [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)] } ?? []
             let msgListFrame: [Int] = msgList.map { [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)] } ?? []
             let composerFrame: [Int] = composer.flatMap { axFrame($0) }.map { [Int($0.minX), Int($0.minY), Int($0.width), Int($0.height)] } ?? []
@@ -906,6 +1356,7 @@ struct WeComAx {
                 "composer_found": composer != nil,
                 "composer_frame": composerFrame,
                 "all_lists_count": lists.count,
+                "sidebar_candidates": candidates,
             ]
             let inspectPayload: [String: Any] = [
                 "ok": true,
@@ -918,14 +1369,22 @@ struct WeComAx {
             writeJSON(inspectPayload)
 
         case "chats":
+            let limit = max(1, min(Int(flagValue("--limit") ?? "40") ?? 40, 200))
+            if isMinimizedWatch(args, minimized: win.minimized) {
+                guard let probe = probeContextID(app, win) else {
+                    failJSON("AX_CONTEXT_CHANGED", "企微窗口未就绪。")
+                }
+                let rows = findChatListContainer(win: win).map { watchSidebarRows($0, window: win, limit: limit) }
+                guard watchWindowUnchanged(app, win, probe) else { failJSON("AX_CONTEXT_CHANGED", "企微窗口状态已变化。") }
+                writeJSON(minimizedWatchSnapshot(probe: probe, rows: rows))
+            }
             guard let context = contextID(app, win) else {
                 failJSON("AX_CONTEXT_CHANGED", "企微窗口未就绪。")
             }
-            let limit = Int(flagValue("--limit") ?? "40") ?? 40
             guard let chatList = findChatListContainer(win: win) else {
                 failJSON("CHAT_LIST_NOT_FOUND", "未定位到企业微信左侧会话列表，请运行 wecom-ax inspect 协助适配")
             }
-            let rows = parseChatRows(chatList: chatList, window: win, limit: max(1, min(limit, 200)))
+            let rows = parseChatRows(chatList: chatList, window: win, limit: limit)
             let items: [[String: Any]] = rows.map { r in
                 [
                     "name": r.name,
@@ -937,13 +1396,32 @@ struct WeComAx {
                     "selected": r.selected,
                 ]
             }
-            writeJSON([
+            let header = findActiveChatHeader(win: win, chatList: chatList)
+            var payload: [String: Any] = [
                 "ok": true,
                 "context_id": context,
-                "active_chat": findActiveChatHeader(win: win, chatList: chatList),
+                "active_chat": header,
                 "count": items.count,
                 "chats": items,
-            ])
+            ]
+            if watch {
+                let count = findMessageListContainer(win: win, chatList: chatList)?.rowCount ?? 0
+                payload["anchor_state"] = watchAnchorState(rows.map { ($0.name, $0.selected) }, header: header,
+                    composer: watchComposer(win: win, list: chatList), hasMessages: count > 0)
+                guard watchWindowUnchanged(app, win, context) else { failJSON("AX_CONTEXT_CHANGED", "企微窗口状态已变化。") }
+            }
+            writeJSON(payload)
+
+        case "read-passive":
+            guard let request = PassiveReadRequest(args) else {
+                failJSON(PassiveReadError.invalid.rawValue, "被动读取参数不可核对。")
+            }
+            do { writeJSON(try readPassive(request, app: app, win: win)) }
+            catch let error as PassiveReadError {
+                failJSON(error.rawValue, "无法核实最小化窗口的当前会话，等待恢复后补读。")
+            } catch {
+                failJSON(PassiveReadError.incomplete.rawValue, "无法核实当前会话。")
+            }
 
         case "read-verified", "send-verified":
             let sending = cmd == "send-verified"
@@ -955,30 +1433,44 @@ struct WeComAx {
             let target = AxTarget(context: context, name: args[1], subtitle: subtitle)
             let archive = !sending && hasFlag("--archive")
             let limit = max(1, min(Int(flagValue("--limit") ?? "20") ?? 20, archive ? 200 : 20))
-            let controls = LiveControls(app, win, chatList, context, limit, sending ? deadline : nil, archive: archive)
+            let recent = recentWindowRequested(args)
+            let controls = LiveControls(app, win, chatList, context, limit, sending ? deadline : nil,
+                                        archive: archive, recentWindow: recent)
             if sending {
                 guard let until = deadline, until.isFinite, let expected = flagValue("--expected-tail"),
                       let line = readLine(), let body = try? JSONDecoder().decode([String: String].self, from: Data(line.utf8)),
                       let text = body["text"] else {
                     failJSON("AX_GUARD_REQUIRED", "发送凭据缺失。", extra: ["delivery_state":"not_attempted"])
                 }
-                let result = guardedSend(controls, target, expectedTail: expected, text: text, dryRun: hasFlag("--dry-run"))
+                if hasFlag("--verified-return") {
+                    guard recent, args.suffix(2).elementsEqual(["--recent-window", "--verified-return"]) else {
+                        failJSON("AX_GUARD_REQUIRED", "发送参数不匹配。", extra: ["delivery_state":"not_attempted"])
+                    }
+                    controls.returnIntent = (target, expected)
+                }
+                let result = guardedSend(controls, target, expectedTail: expected, text: text,
+                                         dryRun: hasFlag("--dry-run"), currentOnly: hasFlag("--current-only"))
                 if result.state == "local_visible" {
                     writeJSON(["ok":true, "delivery_state":result.state, "external_sent_id":"ax_local_" + UUID().uuidString])
                 }
                 writeJSON(["ok":false, "delivery_state":result.state, "error_code":result.code])
             }
-            guard let read = guardedRead(controls, target, currentOnly: hasFlag("--current-only"), restore: hasFlag("--restore")) else {
-                failJSON("AX_OBSERVATION_INCOMPLETE", "用户正在操作或缺少连续的会话证据。")
+            let trace = ReadDiagnostics()
+            controls.trace = trace
+            guard let read = guardedRead(controls, target, currentOnly: hasFlag("--current-only"),
+                                         restore: hasFlag("--restore"), trace: trace) else {
+                failJSON("AX_OBSERVATION_INCOMPLETE", "用户正在操作或缺少连续的会话证据。", extra: trace.payload)
             }
             let messages = read.messages.map { m in
                 ["direction":m.direction, "sender":m.sender, "text":m.text, "msg_type":m.msgType, "time_text":m.timeText]
             }
-            writeJSON([
+            var response: [String: Any] = [
                 "ok":true, "verified":true, "at_bottom":read.atBottom, "context_id":context,
                 "chat_name":target.name, "subtitle":target.subtitle, "active_header":read.header,
                 "messages":messages, "count":messages.count, "tail_token":read.token, "partial_window":read.partial,
-            ])
+            ]
+            if recent { response["recent_window"] = read.scope == .recent }
+            writeJSON(response)
 
         default:
             failJSON("AX_GUARD_REQUIRED", "请使用与当前版本匹配的企微桥。旧版读写指令已停用。")

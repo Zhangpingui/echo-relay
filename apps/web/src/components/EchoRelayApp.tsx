@@ -58,6 +58,7 @@ import {
   Sidebar,
 } from "@/components/TopBar";
 import { WorkbenchView } from "@/components/WorkbenchView";
+import { useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
 import {
   formatQuickDraftShortcut,
   getClientPlatformInfo,
@@ -795,6 +796,12 @@ export function EchoRelayApp() {
     });
   }, [sortedActions, queueFilter]);
 
+  const inboxAction = selectedActionId ? actions.find((item) => item.id === selectedActionId) : filteredActions[0];
+  const { diagnostics: inboxWeCom, refresh: refreshInboxWeCom } = useWeComDiagnostics(
+    activeTab === "workbench" && channels.some((channel) => channel.id === "wecom-local" && channel.status === "online"),
+    simulatedMessage ? undefined : inboxAction,
+  );
+
   // P2-5: Keep selection synced when filter changes or nothing is selected yet
   useEffect(() => {
     const filterChanged = prevFilterRef.current !== queueFilter;
@@ -1130,7 +1137,11 @@ export function EchoRelayApp() {
                   : "hidden"
               }
             >
+              {inboxWeCom && <WeComContinuity surface="inbox" bridgeOnline={inboxWeCom.bridgeOnline}
+                axHealth={inboxWeCom.axHealth} />}
               <WorkbenchView
+                weComDiagnostics={inboxWeCom}
+                onRefreshWeCom={refreshInboxWeCom}
                 actions={actions}
                 contacts={contacts}
                 channels={channels}

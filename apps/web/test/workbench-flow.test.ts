@@ -4,6 +4,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   MASKED_API_KEY_PLACEHOLDER,
+  type AxContinuity,
+  type AxHealth,
   type Channel,
   type Contact,
   type PendingAction,
@@ -12,18 +14,18 @@ import {
 } from "@echo-relay/shared";
 import { autoReplyHold, ContactsView } from "../src/components/ContactsView";
 import { mergeAction, mergeActionList } from "../src/components/EchoRelayApp";
-import { overlayCanApprove } from "../src/components/OverlayView";
+import { overlayCanApprove, overlaySendHold } from "../src/components/OverlayView";
 import {
   changeOneBotUrl, feishuFormFromConfig, oneBotFormFromConfig, quickModelProfile, quickModelTargets,
   changeWeComIdentity, weComAppFormFromConfig, weComCallbackError,
 } from "../src/components/SettingsAuditView";
 import { resolveSimulatorTarget, SimulatorDrawer } from "../src/components/SimulatorDrawer";
 import { approvalKey, WorkbenchView } from "../src/components/WorkbenchView";
-import { connectFeishu, connectWeComApp } from "../src/lib/api";
+import { connectFeishu, connectWeComApp, getWeComLocalDiagnostics } from "../src/lib/api";
 import { listenForOverlayRefresh } from "../src/lib/desktop-bridge";
 import {
   actionOutcomeLabel, ambiguousRecipient, bufferCountdown, channelSendHold,
-  hasRealModelBinding, weComCallbackConfigured,
+  hasRealModelBinding, weComCallbackConfigured, type WeComDeliveryReport,
 } from "../src/lib/labels";
 
 const noop = () => {};
@@ -231,6 +233,151 @@ it("a read-only bridge offers a draft copy without consuming the approval", () =
   assert.doesNotMatch(button(html, "复制草稿"), / disabled=""/);
   const highRisk = renderWorkbench({ ...realPending, riskLevel: "L3" });
   assert.match(button(highRisk, "复制草稿"), / disabled=""/);
+});
+
+it("the inbox flags recovered WeCom content before opening details and preserves stronger risk warnings", () => {
+  const recovered = {
+    ...realPending,
+    policyHits: [{ code: "WECOM_RECOVERED" as const, severity: "L2" as const, reason: "补读" }],
+  };
+  const html = renderWorkbench(recovered);
+  assert.match(html, /中断期间补读，请人工核对/);
+  assert.doesNotMatch(html, /WECOM_RECOVERED|即将自动发/);
+  assert.match(button(html, ">发送<"), / disabled=""/);
+  const blocked = renderWorkbench({ ...recovered, riskLevel: "L3", policyHits: [
+    ...recovered.policyHits, { code: "MONEY_OR_PAYMENT_RISK", severity: "L3", reason: "风险" },
+  ] });
+  assert.match(blocked, /资金与付款红线/);
+  assert.match(blocked, /中断期间补读，请人工核对/);
+});
+
+it("diagnostics pass one encoded action ID only on approval reads", async (t) => {
+  const queries: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    queries.push(new URL(url).search);
+    return Response.json({});
+  });
+  await getWeComLocalDiagnostics();
+  await getWeComLocalDiagnostics("act_42&admin=true#x");
+  assert.deepEqual(queries, ["", "?approvalActionId=act_42%26admin%3Dtrue%23x"]);
+});
+
+it("local WeCom approvals require live recovery evidence, independent of old draft and whitelist settings", () => {
+  const active = { ...bridge, config: { capabilities: { ax_guard: true, send_text: true, dry_run: false } } };
+  const state: AxContinuity = {
+    phase: "watching", reason: "none", visible: 1, pendingHints: 0, unresolved: 0, offscreen: 0,
+    since: null, lastVerifiedAt: now,
+  };
+  const health: AxHealth = { status: "observing", pendingReads: 0, pendingAck: 0, continuity: state };
+  const live = { bridgeOnline: true, bridgeDryRun: false, axGuardNegotiated: true, axHealth: health };
+  function render(report: WeComDeliveryReport | null,
+                  channel: Channel = active, action = realPending) {
+    return renderToStaticMarkup(createElement(WorkbenchView, {
+      actions: [action], contacts: [realPerson, person], channels: [channel], settings, l1BufferSeconds: 8,
+      selectedActionId: action.id, fallbackActionId: action.id, nowMs: Date.parse(now),
+      onActionUpdated: noop, onApprovedSuccess: noop, onOpenSimulator: noop, onNotify: noop,
+      weComDiagnostics: report,
+    }));
+  }
+  const withState = (patch: Partial<AxContinuity>) => ({
+    ...live, axHealth: { ...health, continuity: { ...state, ...patch } },
+  });
+  const paused = withState({ phase: "paused", reason: "minimized", passiveVerifiedAt: now });
+  for (const report of [
+    null, paused, { ...live, bridgeOnline: false }, { ...live, axHealth: null },
+    { ...live, bridgeDryRun: true }, { ...live, axGuardNegotiated: false },
+    { ...live, axHealth: { ...health, ownerMode: "conflict" as const } },
+    { ...live, axHealth: { ...health, status: "sidebar_unavailable" as const } },
+    withState({ visible: 0 }), withState({ lastVerifiedAt: "invalid" }),
+    withState({ phase: "paused", reason: "unavailable" }),
+    withState({ phase: "recovering", reason: "offscreen" }),
+    withState({ phase: "blocked", reason: "user_draft" }),
+    withState({ phase: "review", reason: "window_gap" }),
+    withState({ lastVerifiedAt: null }), withState({ passiveVerifiedAt: now }),
+  ]) {
+    const html = render(report);
+    assert.match(button(html, ">发送<"), / disabled=""/);
+    assert.match(html, /恢复|还原/);
+    assert.match(html, /重新核对|重新核验/);
+    assert.doesNotMatch(button(html, "复制草稿"), / disabled=""/);
+  }
+  assert.match(render(paused), /最小化/);
+  assert.match(render(paused, { ...active, status: "offline" }), /消息通道未连接/);
+  assert.ok(button(render(live), ">发送<"));
+  assert.doesNotMatch(button(render(live), ">发送<"), / disabled=""/);
+  const simulator = render(paused, sim, pending);
+  assert.doesNotMatch(button(simulator, "模拟发送"), / disabled=""/);
+  assert.doesNotMatch(simulator, /企微.*还原|已最小化/);
+
+  // A valid check for one action may supersede another conversation's gap,
+  // never a pause, loss of the owner, or a prior revision of this action.
+  const approvalCheck = { actionId: realPending.id, updatedAt: realPending.updatedAt, ready: true };
+  const checked = { ...live, approvalCheck };
+  const otherGap: AxContinuity = { ...state, phase: "review", reason: "window_gap", unresolved: 3 };
+  const otherPending: AxContinuity = { ...state, phase: "recovering", reason: "offscreen", pendingHints: 5, offscreen: 1 };
+  for (const partial of [
+    { ...health, status: "identity_conflict" as const },
+    { ...health, status: "gap" as const, continuity: otherGap },
+    { ...health, status: "read_pending" as const, pendingReads: 5, continuity: otherPending },
+    { ...health, status: "observation_incomplete" as const, continuity: otherPending },
+  ]) {
+    assert.match(button(render({ ...live, axHealth: partial }), ">发送<"), / disabled=""/);
+    const eligible = button(render({ ...checked, axHealth: partial }), ">发送<");
+    assert.ok(eligible);
+    assert.doesNotMatch(eligible, / disabled=""/);
+  }
+  for (const invalid of [
+    { ...approvalCheck, ready: false },
+    { ...approvalCheck, updatedAt: "2024-12-28T00:00:00.000Z" },
+    { ...approvalCheck, actionId: "act_other" },
+  ]) {
+    const html = render({ ...live, approvalCheck: invalid });
+    assert.match(button(html, ">发送<"), / disabled=""/);
+    assert.match(html, /打开.*会话.*刷新.*重新核对/);
+  }
+  for (const globalHold of [
+    paused, { ...live, bridgeOnline: false }, { ...live, bridgeDryRun: true },
+    { ...live, axGuardNegotiated: false }, { ...live, axHealth: null },
+    { ...live, axHealth: { ...health, ownerMode: "conflict" as const } },
+    { ...live, axHealth: { ...health, status: "sidebar_unavailable" as const } },
+    { ...live, axHealth: { ...health, status: "waiting" as const } },
+    withState({ phase: "paused", reason: "unavailable" }), withState({ phase: "blocked", reason: "user_draft" }),
+    withState({ phase: "blocked", reason: "unverified_anchor" }), withState({ visible: 0 }),
+    withState({ passiveVerifiedAt: now }),
+  ]) assert.match(button(render({ ...globalHold, approvalCheck }), ">发送<"), / disabled=""/);
+  assert.match(button(render(checked, bridge), ">发送<"), / disabled=""/);
+  assert.match(button(render(checked, active, { ...realPending, riskLevel: "L3" }), "核验发送"), / disabled=""/);
+});
+
+it("overlay checks a local WeCom approval against diagnostics without touching other channels", async (t) => {
+  const active = {
+    ...bridge, config: { capabilities: { ax_guard: true, send_text: true, dry_run: false } },
+  };
+  const request = { ...realPending, channel: active };
+  const paths: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    const parsed = new URL(url);
+    paths.push(parsed.pathname + parsed.search);
+    if (paths.length > 1) return Response.json({
+      bridgeOnline: true, bridgeDryRun: false, axGuardNegotiated: true,
+      approvalCheck: { actionId: realPending.id, updatedAt: now, ready: true },
+      axHealth: { status: "gap", continuity: { phase: "review", reason: "window_gap", visible: 1, unresolved: 1 } },
+    });
+    return Response.json({
+      bridgeOnline: true, bridgeDryRun: false, axGuardNegotiated: true,
+      axHealth: { continuity: { phase: "paused", reason: "minimized", passiveVerifiedAt: now } },
+    });
+  });
+  assert.equal(await overlaySendHold(pending), null);
+  assert.equal(await overlaySendHold({ ...request, channelId: "wecom-app",
+    channel: { ...active, id: "wecom-app" } }), null);
+  assert.match(await overlaySendHold(realPending) ?? "", /只读/);
+  assert.match(await overlaySendHold({ ...request, channel: { ...active, status: "offline" } }) ?? "", /通道未连接/);
+  assert.deepEqual(paths, []);
+  assert.match(await overlaySendHold(request) ?? "", /最小化.*重新核对/);
+  assert.equal(await overlaySendHold(request), null);
+  assert.match(await overlaySendHold({ ...request, updatedAt: "2026-01-02T00:00:00.000Z" }) ?? "", /重新核对/);
+  assert.deepEqual(paths, Array(3).fill("/api/v1/channels/wecom-local/diagnostics?approvalActionId=act_one"));
 });
 
 it("a high-risk decision only applies to the checked text, recipient and action revision", () => {

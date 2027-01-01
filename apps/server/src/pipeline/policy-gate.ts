@@ -32,6 +32,12 @@ export interface PolicyGateDecision {
   uncertaintyReason: string;
 }
 
+export const WECOM_RECOVERED_HIT: PolicyHit = {
+  code: "WECOM_RECOVERED",
+  severity: "L2",
+  reason: "中断期间补读的消息，请先核对企微会话和最新回复。",
+};
+
 const MONEY_OR_PAYMENT_REGEX =
   /(?:[$¥￥€£]\s*\d+(?:[.,]\d+)?|\d+(?:[.,]\d+)?\s*(?:元|块钱?|万|rmb|cny|usd|eur|gbp|\$|¥|￥|€)|转账|垫付|打款|红包|收款码|借钱|借款|借你|报销打款|汇款|先付|付款|代付|给我转|转给我|转我|V我|打给我|打钱|借我|垫一下|定金|尾款|退款|\b(?:transfer|wire|remit|reimburse|payment|invoice|pay\s+me)\b)/i;
 
@@ -286,6 +292,10 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
 
   hits.push(...scanDraftRisks(draftText, text));
 
+  if (ctx.channel.id === "wecom-local" && ctx.messages.some((m) => m.rawMeta?.wecom_recovered === true)) {
+    hits.push(WECOM_RECOVERED_HIT);
+  }
+
   const injectionMatch = text.match(PROMPT_INJECTION_REGEX);
   if (injectionMatch) {
     hits.push({
@@ -427,7 +437,7 @@ export function evaluatePolicyGate(ctx: PolicyGateContext): PolicyGateDecision {
     uncertaintyParts.push("模型未提供可自动发送的可靠回复，请人工核对。");
   }
   for (const hit of hits) {
-    if (hit.severity === "L3" || hit.code === "MAX_TURNS_REACHED" || uncertaintyParts.length === 0) {
+    if (hit.severity === "L3" || hit.code === "MAX_TURNS_REACHED" || hit.code === "WECOM_RECOVERED" || uncertaintyParts.length === 0) {
       if (!uncertaintyParts.includes(hit.reason)) {
         uncertaintyParts.push(hit.reason);
       }

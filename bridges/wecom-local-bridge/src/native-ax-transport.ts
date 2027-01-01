@@ -4,7 +4,8 @@ import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { observeWindow, rejected, verifiedMessages, visibleRows, type Observation } from "./ax-observe.js";
-import { AxState, blocked, digest, nameKey, unknown, type ReadJob, type SidebarRow } from "./ax-state.js";
+import { AxState, blocked, digest, nameKey, unknown, type AxBinding, type ReadJob, type SidebarRow } from "./ax-state.js";
+import { anchorState, type AnchorState } from "./ax-recovery.js";
 import { resolveDefaultWeComNativeBinPath } from "./native-driver.js";
 import {
   isLikelyWeComGroupName,
@@ -13,6 +14,7 @@ import {
   type BridgeLiveWeComContact,
   type BridgeMessageReceivedFrame,
   type MsgType,
+  type WeComReviewRequest,
 } from "@echo-relay/shared";
 import type {
   WeComCandidate,
@@ -30,6 +32,12 @@ export interface WeComAxChatItem {
   unread_count?: number;
   selected?: boolean;
   has_unread_dot?: boolean;
+}
+
+interface Sidebar {
+  context: string;
+  rows: SidebarRow[];
+  anchor?: AnchorState;
 }
 
 export interface WeComAxMessageItem {
@@ -78,6 +86,10 @@ export interface NativeAxWeComTransportOptions {
   stateDbPath?: string;
   /** Default true: no sending or UI mutations from a send command. */
   dryRun?: boolean;
+  /** Opt in only after checking the client's plain Return preference. No implicit fallback. */
+  macSendAction?: "button" | "verified_return";
+  /** Restrict an isolated session to the already-selected direct chat. Does not grant any rights. */
+  selectedChat?: { name: string; hint: string };
   /** Local acceptance mode denies sends and automatic chat switches. */
   captureOnly?: boolean;
   /** Extra chat names to ignore in addition to built-in OA/broadcast filters. */
@@ -194,6 +206,16 @@ export function findWindowNewStartIndex(previous: string[], current: string[]): 
   return -1;
 }
 
+function isEarlierPage(previous: string[], keys: string[], overlap: number): boolean {
+  // An earlier page must never advance the baseline. Otherwise the next
+  // redraw at the real bottom can emit already acknowledged messages again.
+  if (overlap === keys.length || overlap === previous.length) return false;
+  for (let n = Math.min(keys.length, previous.length - 1); n > Math.max(1, overlap); n--) {
+    if (previous.slice(0, n).every((key, i) => key === keys[keys.length - n + i])) return true;
+  }
+  return false;
+}
+
 function previewMatchesTail(preview: string, last: WeComAxMessageItem): boolean {
   const normalize = (text: string) => text.trim().normalize("NFC").replace(/\s+/g, " ");
   let summary = normalize(preview);
@@ -236,6 +258,10 @@ export function defaultWeComAxBinPath(): string {
 export class NativeAxWeComTransport implements WeComTransport {
   readonly isDryRun: boolean;
   private readonly archiveCurrentOnly: boolean;
+  private readonly verifiedReturn: boolean;
+  private readonly selectedChat?: { name: string; hint: string };
+  private connectionGeneration = 0;
+  private passiveBadge?: { id: string; seq: number; at: number };
   private readonly axBinPath: string;
   private readonly stateDbPath: string;
   private readonly ignoreChats: string[];
@@ -279,6 +305,9 @@ export class NativeAxWeComTransport implements WeComTransport {
       join(process.cwd(), "data", "wecom_native_ax_state.db");
     this.archiveCurrentOnly = options.dryRun ?? true;
     this.isDryRun = this.archiveCurrentOnly || options.captureOnly === true;
+    this.verifiedReturn =
+      !this.isDryRun && process.platform === "darwin" && options.macSendAction === "verified_return";
+    if (options.selectedChat) this.selectedChat = { ...options.selectedChat };
     this.restoreActiveChat = options.restoreActiveChat ?? true;
     this.maxChatsPerPoll = Math.max(1, Math.min(options.maxChatsPerPoll ?? 5, 15));
     this.emitUnreadOnFirstPoll = options.emitUnreadOnFirstPoll ?? false;
@@ -290,10 +319,11 @@ export class NativeAxWeComTransport implements WeComTransport {
         .filter(Boolean);
 
     this.ownerMode = options.ownerMode;
-    const runner: AxCommandRunner = options.execRunner ??
-      ((args, timeout, input) => runHelper(this.axBinPath, args, timeout, input));
+    const runner: AxCommandRunner =
+      options.execRunner ?? ((args, timeout, input) => runHelper(this.axBinPath, args, timeout, input));
     this.execRunner = (args, timeout, input) => {
-      if (this.conflict()) return Promise.resolve({ ...rejected("AX_OWNER_BUSY"), delivery_state:"not_attempted" });
+      if (this.conflict())
+        return Promise.resolve({ ...rejected("AX_OWNER_BUSY"), delivery_state: "not_attempted" });
       return runner(args, timeout, input);
     };
     if (this.stateDbPath !== ":memory:") mkdirSync(dirname(this.stateDbPath), { recursive: true });
@@ -302,6 +332,11 @@ export class NativeAxWeComTransport implements WeComTransport {
 
   close(): void {
     this.state.close();
+  }
+  interruptConnection() {
+    this.connectionGeneration += 1;
+    this.passiveBadge = undefined;
+    this.state.interrupt("unavailable");
   }
   private conflict() {
     return this.ownerMode?.() === "conflict";
@@ -315,7 +350,7 @@ export class NativeAxWeComTransport implements WeComTransport {
     const ownerMode = this.ownerMode();
     if (ownerMode === "conflict") return { ...health, ownerMode, status: "waiting" };
     const probe = Date.now() - this.lastProbeAt <= 60_000 ? this.lastProbe : undefined;
-    return { ...health, ownerMode, ...(probe ? { probe } : {}) };
+    return { ...health, ownerMode, continuity: this.state.recovery.health(), ...(probe ? { probe } : {}) };
   }
   pendingInbound(): BridgeMessageReceivedFrame[] {
     return this.conflict() ? [] : this.state.pendingInbound();
@@ -326,38 +361,130 @@ export class NativeAxWeComTransport implements WeComTransport {
 
   async getStatus(permissionOnly = false): Promise<WeComAxStatusResult> {
     const args = permissionOnly ? ["status", "--permission-only"] : ["status"];
-    return this.withAxLock(async () => (await this.execRunner(args, 10_000)) as unknown as WeComAxStatusResult);
+    return this.withAxLock(
+      async () => (await this.execRunner(args, 10_000)) as unknown as WeComAxStatusResult,
+    );
   }
 
   async observe(request: Observation, current: () => boolean = () => true): Promise<Record<string, unknown>> {
+    if (this.selectedChat && request.op !== "status" && request.op !== "window-state")
+      return rejected("AX_CURRENT_ONLY");
     try {
-      return await this.withAxLock(() => observeWindow(request, this.execRunner, this.archiveCurrentOnly, current));
+      return await this.withAxLock(() =>
+        observeWindow(request, this.execRunner, this.archiveCurrentOnly, current),
+      );
     } catch {
       return rejected("AX_UNAVAILABLE");
     }
   }
 
-  private async sidebar(timeout = 12_000): Promise<{ context: string; rows: SidebarRow[] } | null> {
+  private async sampleSidebar(
+    timeout: number,
+    watch: boolean,
+  ): Promise<(Sidebar & { passive: boolean }) | null> {
     try {
-      const res = await this.execRunner(["chats", "--limit", "60"], timeout);
-      const view = visibleRows(res);
-      if (!view) return null;
+      const res = await this.execRunner(["chats", "--limit", "60", ...(watch ? ["--watch"] : [])], timeout);
+      const passive = res.observe_only === true || res.window_minimized === true;
+      if (
+        passive &&
+        (!watch ||
+          res.observe_only !== true ||
+          res.window_minimized !== true ||
+          res.context_id !== undefined ||
+          typeof res.chat_list_found !== "boolean")
+      )
+        return null;
+      const view = visibleRows(passive ? { ...res, context_id: res.probe_context_id } : res);
+      if (!view || view.rows.length > 60 || this.conflict()) return null;
       const rows: SidebarRow[] = [];
       for (const row of view.rows) {
+        if (passive && res.chat_list_found !== true) break;
         const name = row.name.trim();
         if (isWeComSystemOrOaChat(name, undefined, this.ignoreChats)) continue;
         rows.push({
           name,
           hint: row.subtitle?.trim() ?? "",
-          preview: row.preview?.trim() ?? "",
+          preview: passive ? "" : (row.preview?.trim() ?? ""),
           selected: row.selected === true,
           unread: row.unread_count ?? 0,
+          dot: row.has_unread_dot === true,
         });
       }
-      return { context: view.context, rows };
+      const scope = this.selectedChat;
+      if (scope) {
+        const matches = rows.filter((r) => nameKey(r.name) === nameKey(scope.name));
+        const match = matches[0];
+        if (
+          matches.length !== 1 ||
+          match.name !== scope.name ||
+          match.hint !== scope.hint ||
+          !match.selected ||
+          view.rows.filter((r) => r.selected).length !== 1 ||
+          isLikelyWeComGroupName(match.name, false)
+        ) {
+          // A scoped client cannot follow another selection, even briefly.
+          const prior = this.state.binding(scope.name);
+          if (prior) this.state.retire(prior.id);
+          return null;
+        }
+        return { context: view.context, rows: [match], passive, anchor: anchorState(res.anchor_state) };
+      }
+      return { context: view.context, rows, passive, anchor: anchorState(res.anchor_state) };
     } catch {
       return null;
     }
+  }
+
+  // Lookups and dispatch never request, accept or persist a passive view.
+  private async sidebar(timeout = 12_000): Promise<Sidebar | null> {
+    const sample = await this.sampleSidebar(timeout, false);
+    return sample && !sample.passive ? sample : null;
+  }
+
+  // Only called under the AX owner lock. A single visible repaint cannot end
+  // a blind interval. The two snapshots must agree including the process epoch.
+  private async scanSidebar(
+    timeout: number,
+    onPassive?: (sample: Sidebar, current: () => boolean) => Promise<void>,
+  ): Promise<Sidebar | null> {
+    const generation = this.connectionGeneration;
+    if (!this.state.recovery.paused && this.state.recovery.stale()) this.state.interrupt("unavailable");
+    const deadline = Date.now() + timeout;
+    const sample = async () => {
+      const view = await this.sampleSidebar(Math.max(1, deadline - Date.now()), true);
+      if (generation !== this.connectionGeneration) return null;
+      if (!view) this.state.interrupt("unavailable");
+      else if (view.passive) {
+        this.state.interrupt("minimized", view.context, view.rows);
+        await onPassive?.(view, () => generation === this.connectionGeneration && !this.conflict());
+      } else return view;
+      return null;
+    };
+    const first = await sample();
+    if (generation !== this.connectionGeneration || !first) return null;
+    if (!this.state.recovery.paused) return first;
+    // Either sample may disprove an old identity. A transient duplicate or
+    // process change must survive even if the following sample looks normal.
+    const second = await sample();
+    if (generation !== this.connectionGeneration) return null;
+    if (!second) {
+      this.state.interrupt(
+        this.state.recovery.health().reason === "minimized" ? "minimized" : "unavailable",
+        first.context,
+        first.rows,
+      );
+      return null;
+    }
+    if (
+      first.context !== second.context ||
+      first.anchor !== second.anchor ||
+      JSON.stringify(first.rows) !== JSON.stringify(second.rows)
+    ) {
+      this.state.interrupt("unavailable", first.context, first.rows);
+      this.state.interrupt("unavailable", second.context, second.rows);
+      return null;
+    }
+    return second;
   }
 
   // Both native drivers reject a minimized context. A failed "chats" command
@@ -372,7 +499,11 @@ export class NativeAxWeComTransport implements WeComTransport {
       if (status.running === true && status.ax_trusted === true) {
         if (status.window_found === false) return "WINDOW_NOT_FOUND";
         if (status.window_found === true && status.window_minimized === true) return "AX_WINDOW_MINIMIZED";
-        if (status.window_found === true && status.window_minimized === false && status.chat_list_found === false) {
+        if (
+          status.window_found === true &&
+          status.window_minimized === false &&
+          status.chat_list_found === false
+        ) {
           return "CHAT_LIST_NOT_FOUND";
         }
       }
@@ -386,27 +517,29 @@ export class NativeAxWeComTransport implements WeComTransport {
     conflictCount: number;
     errorCode?: string | null;
   }> {
-    if (this.conflict()) {
-      return { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_OWNER_BUSY" };
-    }
+    const generation = this.connectionGeneration;
+    const stale = () => generation !== this.connectionGeneration || this.conflict();
+    const unavailable = { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_OWNER_BUSY" };
+    if (stale()) return unavailable;
     return this.withAxLock(async () => {
-      if (this.conflict()) {
-        return { ok: false, contacts: [], conflictCount: 0, errorCode: "AX_OWNER_BUSY" };
-      }
+      if (stale()) return unavailable;
       if (refresh || !this.state.hasRecentSidebar()) {
         // Leave room for a bounded status probe inside the 10s picker deadline.
-        const sidebar = await this.sidebar(7_000);
+        const sidebar = await this.scanSidebar(7_000);
+        if (stale()) return unavailable;
         if (!sidebar) {
-          this.state.diagnostic("last_ax_poll_status", "AX_SIDEBAR_UNAVAILABLE");
+          const errorCode = await this.sidebarFailureCode();
+          if (stale()) return unavailable;
+          if (errorCode === "AX_WINDOW_MINIMIZED") this.state.interrupt("minimized");
           return {
             ok: false,
             contacts: [],
             conflictCount: 0,
-            errorCode: await this.sidebarFailureCode(),
+            errorCode,
           };
         }
         // Limit=0 updates ax2_bindings and queues unread metadata without switching or reading chats.
-        this.state.scan(sidebar.context, sidebar.rows, 0, this.emitUnreadOnFirstPoll, true);
+        this.state.scan(sidebar.context, sidebar.rows, 0, this.emitUnreadOnFirstPoll, true, sidebar.anchor);
       }
       const rows = this.state.activeBindings();
       return {
@@ -449,12 +582,114 @@ export class NativeAxWeComTransport implements WeComTransport {
     });
   }
 
+  canApprove(binding: string, trigger: string): boolean {
+    if (this.conflict() || this.isDryRun || !this.state.hasRecentSidebar()) return false;
+    const phase = this.state.recovery.health().phase;
+    return phase !== "paused" && phase !== "blocked" && this.state.canApprove(binding, trigger);
+  }
+
+  async review(
+    request: WeComReviewRequest,
+    current: () => boolean,
+  ): Promise<{ ok: boolean; errorCode?: string }> {
+    const generation = this.connectionGeneration;
+    return this.withAxLock(async () => {
+      const denied = { ok: false, errorCode: "AX_REVIEW_UNAVAILABLE" };
+      const valid = () => generation === this.connectionGeneration && !this.conflict() && current();
+      if (!valid()) return denied;
+      if (request.kind === "acknowledge") {
+        return this.state.acknowledge(request.reviewId)
+          ? { ok: true }
+          : { ok: false, errorCode: "AX_REVIEW_STALE" };
+      }
+      // No historical, offscreen or name-based lookup. This operation cannot
+      // switch conversations, write anything, or make a trigger automatic.
+      const sample = await this.scanSidebar(4000);
+      if (!sample || !valid()) return denied;
+      this.state.scan(sample.context, sample.rows, 0, false, true, sample.anchor);
+      const selected = sample.rows.filter((c) => c.selected);
+      const row = selected[0];
+      if (
+        sample.anchor !== "ready" ||
+        selected.length !== 1 ||
+        !row ||
+        row.unread ||
+        row.dot ||
+        isLikelyWeComGroupName(row.name, false)
+      )
+        return denied;
+      const binding = this.state.binding(row.name);
+      if (!binding || binding.id !== request.externalId || !binding.selected) return denied;
+      const existing = { ok: false, errorCode: "AX_REVIEW_EXISTS" };
+      if (binding.seq !== 0) return existing;
+      const args = [
+        "read-verified",
+        row.name,
+        "--subtitle",
+        row.hint,
+        "--context-id",
+        binding.context,
+        "--limit",
+        "20",
+        "--recent-window",
+        "--current-only",
+      ];
+      const read = async () => {
+        const res = await this.execRunner(args, 5000);
+        const messages = verifiedMessages(res, binding, 20);
+        if (
+          !messages ||
+          res.partial_window ||
+          typeof res.tail_token !== "string" ||
+          !res.tail_token.trim() ||
+          !valid()
+        )
+          return null;
+        const last = messages.at(-1)!;
+        if (
+          last.direction !== "inbound" ||
+          last.msg_type !== "text" ||
+          !previewMatchesTail(row.preview, last)
+        )
+          return null;
+        return { last, keys: messages.map((m) => digest(buildVisibleMessageKey(m))), token: res.tail_token };
+      };
+      const first = await read();
+      if (!first) return denied;
+      const second = await read();
+      if (
+        !second ||
+        first.token !== second.token ||
+        JSON.stringify(first.keys) !== JSON.stringify(second.keys) ||
+        !valid()
+      )
+        return denied;
+      const id = "axm_" + binding.id.slice(4) + "_1";
+      const frame: BridgeMessageReceivedFrame = {
+        type: "message.received",
+        event_id: "evt_" + id,
+        external_msg_id: id,
+        contact: { external_id: binding.id, display_name: row.name, disambiguation_hint: row.hint },
+        chat_type: "direct",
+        direction: "inbound",
+        sender_name: second.last.sender?.trim() || row.name,
+        msg_type: "text",
+        content: second.last.text.trim(),
+        timestamp: new Date().toISOString(),
+        meta: { source: "wecom_native_ax", wecom_recovered: true },
+      };
+      return this.state.importSelected(binding, second.keys, frame, second.token) ? { ok: true } : existing;
+    });
+  }
+
   async sendText(
     target: WeComCandidate,
     text: string,
     mode: WeComSendMode = "human_approved",
     guard?: WeComSendGuard,
   ): Promise<WeComSendResult> {
+    const generation = this.connectionGeneration;
+    const interruption = this.state.recovery.interruption;
     return this.withAxLock(async () => {
       if (
         !guard ||
@@ -465,7 +700,12 @@ export class NativeAxWeComTransport implements WeComTransport {
         !target.externalId.startsWith("ax2_")
       )
         return blocked("AX_GUARD_REQUIRED");
-      const current = () => !this.conflict() && guard.isCurrent() && Date.now() < guard.deadlineMs;
+      const current = () =>
+        generation === this.connectionGeneration &&
+        interruption === this.state.recovery.interruption &&
+        !this.conflict() &&
+        guard.isCurrent() &&
+        Date.now() < guard.deadlineMs;
       if (!current()) return blocked("AX_EXPIRED");
       const intent = {
         key: guard.idempotencyKey,
@@ -485,6 +725,18 @@ export class NativeAxWeComTransport implements WeComTransport {
       if (this.isDryRun) return { ...blocked("AX_READ_ONLY"), deliveryState: "dry_run" };
       const replay = this.state.replay(intent);
       if (replay) return replay;
+      if (mode === "human_approved" && this.state.recovery.passiveReview(intent.binding) === intent.trigger) {
+        // No dispatch or reservation occurred. The same action may be
+        // confirmed again only after the user has reopened this exact chat.
+        return blocked("AX_APPROVAL_WAITING");
+      }
+      if (
+        this.state.recovery.paused ||
+        this.state.recovery.stale() ||
+        (mode === "auto_whitelist" && this.state.recovery.manualOnly(intent.binding, intent.trigger))
+      ) {
+        return blocked();
+      }
       const binding = this.state.eligible(intent);
       if (!binding || binding.name !== target.displayName || binding.hint !== target.disambiguationHint)
         return blocked();
@@ -513,6 +765,9 @@ export class NativeAxWeComTransport implements WeComTransport {
         binding.tail,
         "--deadline-ms",
         String(guard.deadlineMs),
+        ...(this.selectedChat ? ["--current-only"] : []),
+        "--recent-window",
+        ...(this.verifiedReturn ? ["--verified-return"] : []),
       ];
       const refusal = this.state.reserve(intent, binding.tail);
       if (refusal) return refusal;
@@ -554,39 +809,46 @@ export class NativeAxWeComTransport implements WeComTransport {
   }
 
   async pollNewMessages(_sinceIso?: string): Promise<BridgeMessageReceivedFrame[]> {
-    if (this.conflict()) return [];
+    // Capture before waiting for either the probe or the owner lock. A poll
+    // queued on an old socket cannot resume, switch or write on a new socket.
+    const generation = this.connectionGeneration;
+    const current = () => generation === this.connectionGeneration && !this.conflict();
+    if (!current()) return [];
     if (this.ownerMode && Date.now() - this.lastProbeAt > 30_000) {
       this.lastProbeAt = Date.now();
       this.lastProbe = undefined;
       const s = await this.getStatus(true).catch(() => null);
       if (s?.ok && typeof s.running === "boolean" && typeof s.ax_trusted === "boolean") {
-        this.lastProbe = { running:s.running, trusted:s.ax_trusted };
+        this.lastProbe = { running: s.running, trusted: s.ax_trusted };
       }
     }
-    if (this.conflict()) return [];
+    if (!current()) return [];
+    const frames: BridgeMessageReceivedFrame[] = [];
     const jobs = await this.withAxLock(async () => {
-      const sidebar = await this.sidebar();
-      if (!sidebar) {
-        this.state.diagnostic("last_ax_poll_status", "AX_SIDEBAR_UNAVAILABLE");
-        return [];
-      }
+      if (!current()) return [];
+      const sidebar = await this.scanSidebar(12_000, async (view, current) => {
+        frames.push(...(await this.readPassive(view, current)));
+      });
+      if (!current() || !sidebar) return [];
+      this.passiveBadge = undefined;
       return this.state.scan(
         sidebar.context,
         sidebar.rows,
         this.maxChatsPerPoll,
         this.emitUnreadOnFirstPoll,
-        this.isDryRun,
+        this.isDryRun || !!this.selectedChat,
+        sidebar.anchor,
       );
     });
-    const frames: BridgeMessageReceivedFrame[] = [];
     for (const job of jobs) {
-      if (this.conflict()) break;
-      frames.push(...(await this.withAxLock(() => this.read(job))));
+      if (!current()) break;
+      frames.push(...(await this.withAxLock(() => this.read(job, current))));
     }
-    return frames;
+    return current() ? frames : [];
   }
 
-  private async read(job: ReadJob): Promise<BridgeMessageReceivedFrame[]> {
+  private async read(job: ReadJob, current: () => boolean): Promise<BridgeMessageReceivedFrame[]> {
+    if (!current() || !this.state.stillDue(job)) return [];
     const args = [
       "read-verified",
       job.name,
@@ -596,6 +858,7 @@ export class NativeAxWeComTransport implements WeComTransport {
       job.context,
       "--limit",
       "20",
+      "--recent-window",
     ];
     if (job.selected || this.isDryRun) args.push("--current-only");
     else if (this.restoreActiveChat) args.push("--restore");
@@ -605,13 +868,135 @@ export class NativeAxWeComTransport implements WeComTransport {
     } catch {
       result = {};
     }
+    if (!current()) return [];
     const messages = verifiedMessages(result, job, 20);
     const partial = result.partial_window === true;
-    if (!messages || typeof result.tail_token !== "string" || (partial && !this.isDryRun)) {
+    if (
+      !messages ||
+      typeof result.tail_token !== "string" ||
+      (partial && !this.isDryRun && result.recent_window !== false)
+    ) {
       this.state.retry(job);
       return [];
     }
-    return this.accept(job, messages, result.tail_token, partial);
+    // A guarded switch already samples the table twice in native code.
+    // Re-sample selected conversations too, without any selection or write.
+    if (job.selected && (job.recovery || this.state.recovery.passiveReview(job.id))) {
+      const confirm = await this.execRunner(args, 5000).catch(() => null);
+      if (!current()) return [];
+      const again = confirm && verifiedMessages(confirm, job, 20);
+      if (
+        !again ||
+        !confirm ||
+        confirm.tail_token !== result.tail_token ||
+        (confirm.partial_window === true) !== partial ||
+        again.length !== messages.length ||
+        again.some((m, i) => buildVisibleMessageKey(m) !== buildVisibleMessageKey(messages[i]))
+      ) {
+        this.state.retry(job);
+        return [];
+      }
+    }
+    // Partial observations are safe for display only. No tail is accepted for
+    // them, even on a paired writable bridge.
+    return this.accept(
+      partial && !this.isDryRun ? { ...job, recovery: true } : job,
+      messages,
+      result.tail_token,
+      partial,
+    );
+  }
+
+  private frameRows(job: AxBinding, messages: WeComAxMessageItem[], start: number, manual: boolean) {
+    const frames: BridgeMessageReceivedFrame[] = [];
+    for (const msg of messages.slice(start)) {
+      const id = "axm_" + job.id.slice(4) + "_" + (job.seq + frames.length + 1);
+      const kind = normalizeMsgType(msg.msg_type);
+      frames.push({
+        type: "message.received",
+        event_id: "evt_" + id,
+        external_msg_id: id,
+        contact: { external_id: job.id, display_name: job.name, disambiguation_hint: job.hint },
+        chat_type: isLikelyWeComGroupName(job.name, false) ? "group" : "direct",
+        direction: msg.direction === "inbound" ? "inbound" : "outbound",
+        sender_name: msg.direction === "outbound" ? "Me" : msg.sender?.trim() || job.name,
+        msg_type: kind,
+        content: kind === "text" ? msg.text.trim() : "",
+        timestamp: new Date().toISOString(),
+        meta: { source: "wecom_native_ax", ...(manual ? { wecom_recovered: true } : {}) },
+      });
+    }
+    return frames;
+  }
+
+  private async readPassive(view: Sidebar, current: () => boolean) {
+    const previousBadge = this.passiveBadge;
+    this.passiveBadge = undefined;
+    this.state.recovery.passiveVerifiedAt = undefined;
+    const old = this.state.passiveBinding(view.context, view.rows);
+    const row = view.rows.find((item) => item.selected);
+    if (!old || !row || !current()) return [];
+    const res = await this.execRunner(
+      ["read-passive", old.name, "--subtitle", old.hint, "--probe-context", old.context, "--limit", "20"],
+      6000,
+    ).catch(() => null);
+    // In particular do not accept a normal authorized view from this endpoint.
+    if (
+      !res ||
+      !current() ||
+      res.observe_only !== true ||
+      res.window_minimized !== true ||
+      res.context_id !== undefined ||
+      res.tail_token !== undefined ||
+      res.probe_context_id !== old.context ||
+      res.partial_window !== false
+    )
+      return [];
+    const messages = verifiedMessages({ ...res, context_id: old.context, tail_token: "" }, old, 20);
+    if (!messages) return [];
+    const previous = JSON.parse(old.window) as string[];
+    const keys = messages.map((m) => digest(buildVisibleMessageKey(m)));
+    const start = findWindowNewStartIndex(previous, keys);
+    if (
+      start < 0 ||
+      isEarlierPage(previous, keys, start) ||
+      (start !== keys.length &&
+        keys.length < previous.length &&
+        previous.some((_, i) => keys.every((k, n) => previous[i + n] === k)))
+    )
+      return [];
+    const again = await this.sampleSidebar(3000, true);
+    if (!current() || !again) return [];
+    this.state.interrupt(again.passive ? "minimized" : "unavailable", again.context, again.rows);
+    if (
+      !again.passive ||
+      again.context !== old.context ||
+      this.state.passiveBinding(again.context, again.rows)?.id !== old.id
+    )
+      return [];
+    const latest = again.rows.find((item) => item.selected)!;
+    if (latest.unread !== row.unread || latest.dot !== row.dot) return [];
+    const lateBadge =
+      previousBadge?.id === old.id &&
+      previousBadge.seq === old.seq &&
+      performance.now() - previousBadge.at <= 15_000;
+    const frames = this.state.commitPassive(
+      old,
+      row,
+      keys,
+      this.frameRows(old, messages, start, true),
+      lateBadge,
+    );
+    if (
+      !row.dot &&
+      !row.unread &&
+      frames.length === 1 &&
+      frames[0].direction === "inbound" &&
+      frames[0].msg_type === "text"
+    ) {
+      this.passiveBadge = { id: old.id, seq: old.seq + 1, at: performance.now() };
+    }
+    return frames;
   }
 
   private accept(
@@ -621,25 +1006,54 @@ export class NativeAxWeComTransport implements WeComTransport {
     partial: boolean,
   ): BridgeMessageReceivedFrame[] {
     const previous = JSON.parse(job.window) as string[];
-    const keys = messages.map((m) => digest(buildVisibleMessageKey(m)));
+    let keys = messages.map((m) => digest(buildVisibleMessageKey(m)));
     let start = messages.length;
     let gap = false;
     const hint = this.badgeHint;
     const lastRow = messages.at(-1)!;
     const readOnlyText =
-      this.isDryRun && partial && !!job.selected && !token && !job.trigger && !job.tail &&
-      lastRow.direction === "inbound" && normalizeMsgType(lastRow.msg_type) === "text";
+      this.isDryRun &&
+      partial &&
+      !!job.selected &&
+      !token &&
+      !job.trigger &&
+      !job.tail &&
+      lastRow.direction === "inbound" &&
+      normalizeMsgType(lastRow.msg_type) === "text";
     if (previous.length) {
+      if (keys.length < previous.length) {
+        const matchesAt = (offset: number) => keys.every((key, i) => previous[offset + i] === key);
+        const suffix = matchesAt(previous.length - keys.length);
+        if (!suffix && previous.some((_key, i) => i + keys.length < previous.length && matchesAt(i))) {
+          // The client sometimes re-exposes a previous page during re-layout.
+          // A,B,C in [head,A,B,C,A,B] is not evidence of another C. Keep
+          // the committed history, do not replace it with the regressed view.
+          this.state.retry(job);
+          return [];
+        }
+        // A smaller viewport can be a legitimate redraw. Remember the longer
+        // suffix so the next redraw cannot turn old rows into fresh arrivals.
+        if (suffix && !job.pending) keys = previous;
+      }
       const overlap = findWindowNewStartIndex(previous, keys);
+      if (isEarlierPage(previous, keys, overlap)) {
+        this.state.retry(job);
+        return [];
+      }
       // Treat discontinuities as a new baseline. Never invent a last event.
       const newInbound = messages.slice(overlap).filter((m) => m.direction === "inbound").length;
       const lateBadge =
-        readOnlyText && job.sidebarPreview.trim() === lastRow.text.trim() &&
-        job.pending === 1 && hint?.id === job.id && hint.seq === job.seq &&
-        hint.tick + 1 === job.observed && hint.unread + 1 === job.unread &&
-        overlap === keys.length && keys.length === previous.length;
+        readOnlyText &&
+        job.sidebarPreview.trim() === lastRow.text.trim() &&
+        job.pending === 1 &&
+        hint?.id === job.id &&
+        hint.seq === job.seq &&
+        hint.tick + 1 === job.observed &&
+        hint.unread + 1 === job.unread &&
+        overlap === keys.length &&
+        keys.length === previous.length;
       if (overlap < 0 || (job.pending > newInbound && !lateBadge)) gap = true;
-      else start = overlap;
+      else start = Math.min(overlap, messages.length);
     } else if (job.pending && !partial) {
       // On a first unread there is no prior window to prove continuity.
       // A stale message table may already carry the correct new header.
@@ -660,29 +1074,35 @@ export class NativeAxWeComTransport implements WeComTransport {
         start--;
       if (messages.length - start < job.pending) gap = true;
     }
+    // A dot is evidence of activity but carries no count. A changed preview
+    // alone cannot certify a complete transcript either.
+    if (!previous.length && job.uncounted) gap = true;
 
-    const frames: BridgeMessageReceivedFrame[] = [];
-    for (const msg of messages.slice(start)) {
-      const id = "axm_" + job.id.slice(4) + "_" + (job.seq + frames.length + 1);
-      const kind = normalizeMsgType(msg.msg_type);
-      frames.push({
-        type: "message.received",
-        event_id: "evt_" + id,
-        external_msg_id: id,
-        contact: { external_id: job.id, display_name: job.name, disambiguation_hint: job.hint },
-        chat_type: isLikelyWeComGroupName(job.name, false) ? "group" : "direct",
-        direction: msg.direction === "inbound" ? "inbound" : "outbound",
-        sender_name: msg.direction === "outbound" ? "Me" : msg.sender?.trim() || job.name,
-        msg_type: kind,
-        content: kind === "text" ? msg.text.trim() : "",
-        timestamp: new Date().toISOString(),
-        meta: { source: "wecom_native_ax" },
-      });
-    }
+    const frames = this.frameRows(job, messages, start, job.recovery || gap || partial);
     const last = frames.at(-1);
     let tail = "",
       trigger = "";
-    if (!gap && token.trim()) {
+    const pendingReview = job.selected && !gap && !last && this.state.recovery.passiveReview(job.id);
+    if (pendingReview) {
+      // Do not consume a pending approval on a partial repaint or a late
+      // preview. Only a fresh, complete proof of the same suffix can arm it.
+      if (
+        partial ||
+        job.unread ||
+        job.dot ||
+        !token.trim() ||
+        lastRow.direction !== "inbound" ||
+        normalizeMsgType(lastRow.msg_type) !== "text" ||
+        messages.length < previous.length ||
+        !previous.every((key, i) => key === keys[keys.length - previous.length + i]) ||
+        !previewMatchesTail(job.sidebarPreview, lastRow)
+      ) {
+        this.state.retry(job);
+        return [];
+      }
+      tail = token;
+      trigger = pendingReview;
+    } else if (!gap && !partial && token.trim()) {
       if (last?.direction === "inbound" && last.msg_type === "text") {
         tail = token;
         trigger = last.external_msg_id;
@@ -691,7 +1111,15 @@ export class NativeAxWeComTransport implements WeComTransport {
         trigger = job.trigger;
       }
     }
-    const committed = this.state.commitRead(job, keys, frames, trigger, tail, gap, partial);
+    const committed = this.state.commitRead(
+      pendingReview ? { ...job, recovery: true } : job,
+      keys,
+      frames,
+      trigger,
+      tail,
+      gap,
+      partial,
+    );
     if (readOnlyText && !gap && !job.pending && committed.length === 1) {
       this.badgeHint = { id: job.id, tick: job.observed, seq: job.seq + 1, unread: job.unread };
     } else if (hint?.id === job.id) {

@@ -13,9 +13,10 @@ if (process.platform === "darwin") {
   const srcPath = join(pkgRoot, "native", "wecom-ax.swift");
   const safetyPath = join(pkgRoot, "native", "AxSafety.swift");
   const leasePath = join(pkgRoot, "native", "AxLease.swift");
+  const actionPath = join(pkgRoot, "native", "VerifiedReturn.swift");
   const outBin = join(distDir, "wecom-ax");
 
-  if (!existsSync(srcPath) || !existsSync(safetyPath) || !existsSync(leasePath)) {
+  if (!existsSync(srcPath) || !existsSync(safetyPath) || !existsSync(leasePath) || !existsSync(actionPath)) {
     console.error(`[wecom-ax] Missing Swift source at ${srcPath}`);
     process.exit(1);
   }
@@ -26,6 +27,7 @@ if (process.platform === "darwin") {
       statSync(srcPath).mtimeMs,
       statSync(safetyPath).mtimeMs,
       statSync(leasePath).mtimeMs,
+      statSync(actionPath).mtimeMs,
       statSync(fileURLToPath(import.meta.url)).mtimeMs,
     );
     const binMtime = statSync(outBin).mtimeMs;
@@ -59,7 +61,7 @@ if (process.platform === "darwin") {
     execFileSync(
       "swiftc",
       ["-O", ...(target ? ["-target", target] : []),
-        ...(requireNative ? ["-warnings-as-errors"] : []), safetyPath, leasePath, srcPath, "-o", outBin],
+        ...(requireNative ? ["-warnings-as-errors"] : []), safetyPath, leasePath, actionPath, srcPath, "-o", outBin],
       { stdio: "inherit" },
     );
     console.log(`[wecom-ax] Compiled macOS Accessibility helper -> ${outBin}`);

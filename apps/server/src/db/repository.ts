@@ -1310,6 +1310,10 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       UPDATE OR IGNORE pending_actions
       SET status='sending', updated_at=?, ax_claimed=(trigger_external_msg_id IS NOT NULL)
       WHERE id=? AND status IN (${placeholders}) AND ax_claimed=0 AND updated_at=?
+        AND NOT EXISTS (
+          SELECT 1 FROM wecom_local_profile_bindings b
+          WHERE b.contact_id=pending_actions.contact_id AND b.retired_at IS NOT NULL
+        )
         AND (?=0 OR trigger_external_msg_id=(
           SELECT CASE WHEN direction='inbound' THEN external_msg_id ELSE NULL END
           FROM messages WHERE contact_id=pending_actions.contact_id ORDER BY rowid DESC LIMIT 1
@@ -1336,8 +1340,13 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   hasUnresolvedSend(contactId: string): boolean {
     return !!this.db
       .prepare(
-        `SELECT 1 FROM pending_actions WHERE contact_id=? AND ax_claimed=1
-      AND status IN ('sending','failed') LIMIT 1`,
+        `SELECT 1 FROM pending_actions WHERE contact_id=? AND (
+          (ax_claimed=1 AND status IN ('sending','failed')) OR
+          (channel_id='wecom-local' AND (
+            status='sending' OR (ax_claimed=1 AND status IN ('pending','buffering')) OR
+            (status='failed' AND instr(policy_hits_json, '"SEND_OUTCOME_UNKNOWN"')>0)
+          ))
+        ) LIMIT 1`,
       )
       .get(contactId);
   }
@@ -1424,7 +1433,10 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     const rows = this.db
       .prepare(
         `
-        SELECT *
+        SELECT external_id, disambiguation_hint, EXISTS (
+          SELECT 1 FROM wecom_local_profile_bindings b
+          WHERE b.contact_id=contacts.id AND b.retired_at IS NOT NULL
+        ) AS retired
         FROM contacts
         WHERE channel_id = ? AND LOWER(TRIM(display_name)) = ? ORDER BY rowid DESC
       `,
@@ -1434,7 +1446,7 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     if (externalId && isWeComAxBinding(channelId, externalId)) {
       // Only the latest binding is a candidate. Historical records are not
       // live matches. The bridge must independently verify the visible rows.
-      const latest = rows.find((r) => isWeComAxBinding(channelId, String(r.external_id)));
+      const latest = rows.find((r) => !r.retired && isWeComAxBinding(channelId, String(r.external_id)));
       return (
         !latest || latest.external_id !== externalId || latest.disambiguation_hint !== disambiguationHint
       );
@@ -1615,6 +1627,160 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     return this.getChannelById(id);
   }
 
+  // ── WeCom local profiles and binding history ────────────────────────────────
+
+  listWeComLocalProfiles() {
+    const rows = this.db.prepare(`
+      SELECT b.contact_id, b.profile_id, b.retired_at, p.suggested_reply_mode, p.suggested_auto_whitelist
+      FROM wecom_local_profile_bindings b JOIN wecom_local_profiles p ON p.id=b.profile_id
+    `).all();
+    const profileIdByContactId: Record<string, string> = Object.create(null);
+    const currentContactIdByProfileId: Record<string, string> = Object.create(null);
+    const suggestedRulesByProfileId: Record<string, Pick<Contact, "replyMode" | "autoWhitelist">> =
+      Object.create(null);
+    for (const row of rows) {
+      const profileId = String(row.profile_id);
+      profileIdByContactId[String(row.contact_id)] = profileId;
+      if (row.retired_at !== null) continue;
+      currentContactIdByProfileId[profileId] = String(row.contact_id);
+      suggestedRulesByProfileId[profileId] = {
+        replyMode: row.suggested_reply_mode as ReplyMode,
+        autoWhitelist: row.suggested_auto_whitelist === 1,
+      };
+    }
+    return { profileIdByContactId, currentContactIdByProfileId, suggestedRulesByProfileId };
+  }
+
+  isRetiredWeComBinding(contactId: string): boolean {
+    return !!this.db.prepare(
+      "SELECT 1 FROM wecom_local_profile_bindings WHERE contact_id=? AND retired_at IS NOT NULL",
+    ).get(contactId);
+  }
+
+  isCurrentWeComBinding(contactId: string): boolean {
+    return !!this.db.prepare(
+      "SELECT 1 FROM wecom_local_profile_bindings WHERE contact_id=? AND retired_at IS NULL",
+    ).get(contactId);
+  }
+
+  // Contact PATCH can be the first deliberate configuration of a captured
+  // chat. Bindings created solely by inbound capture have no profile yet.
+  private saveWeComLocalRules(contact: Contact, saveSuggestion: boolean): string {
+    const binding = this.db.prepare(
+      "SELECT profile_id FROM wecom_local_profile_bindings WHERE contact_id=?",
+    ).get(contact.id);
+    if (binding) {
+      if (saveSuggestion) {
+        this.db.prepare(`
+          UPDATE wecom_local_profiles SET suggested_reply_mode=?, suggested_auto_whitelist=? WHERE id=?
+        `).run(contact.replyMode, Number(contact.autoWhitelist), binding.profile_id);
+      }
+      return String(binding.profile_id);
+    }
+    const profileId = `wcp_${randomUUID()}`;
+    this.db.prepare(`
+      INSERT INTO wecom_local_profiles (id, suggested_reply_mode, suggested_auto_whitelist, created_at)
+      VALUES (?, ?, ?, ?)
+    `).run(profileId, contact.replyMode, Number(contact.autoWhitelist), contact.updatedAt);
+    this.db.prepare(`
+      INSERT INTO wecom_local_profile_bindings (contact_id, profile_id, bound_at) VALUES (?, ?, ?)
+    `).run(contact.id, profileId, contact.updatedAt);
+    return profileId;
+  }
+
+  bindWeComLocalContact(
+    target: Pick<Contact,
+      "externalId" | "displayName" | "disambiguationHint" | "chatType" | "replyMode" | "autoWhitelist"
+    >,
+    rebind?: { fromContactId: string; activeIds: Set<string> },
+  ) {
+    const channelId = "wecom-local";
+    const matches = (c: Contact) =>
+      isWeComAxBinding(c.channelId, c.externalId) &&
+      c.displayName === target.displayName &&
+      c.disambiguationHint === target.disambiguationHint &&
+      c.chatType === target.chatType;
+    const conflict = (errorCode: string, error: string) => ({ ok: false as const, errorCode, error });
+    return this.transaction(() => {
+      const existing = this.getContactByExternalId(channelId, target.externalId);
+      if (!isWeComAxBinding(channelId, target.externalId) || (existing && !matches(existing))) {
+        return conflict("AX_IDENTITY_CHANGED", "会话身份已变化，请重新核对姓名、部门和会话类型。");
+      }
+      if (existing && this.isRetiredWeComBinding(existing.id)) {
+        return conflict("AX_BINDING_RETIRED", "该编号已被替换，请使用档案当前绑定。");
+      }
+      let previousProfileId: string | undefined;
+      if (rebind) {
+        const source = this.getContactById(rebind.fromContactId);
+        if (
+          !source || !matches(source) || source.externalId === target.externalId ||
+          rebind.activeIds.has(source.externalId) || !rebind.activeIds.has(target.externalId)
+        ) {
+          return conflict("AX_REBIND_MISMATCH", "旧会话仍可见或身份不匹配，请刷新并核对。");
+        }
+        const binding = this.db.prepare(`
+          SELECT profile_id FROM wecom_local_profile_bindings WHERE contact_id=? AND retired_at IS NULL
+        `).get(source.id);
+        if (!binding) {
+          return conflict("AX_REBIND_STALE", "原档案已变化，请刷新后从当前编号重新选择。");
+        }
+        previousProfileId = String(binding.profile_id);
+        if (
+          existing && (
+            existing.replyMode !== "draft" || existing.autoWhitelist || existing.customInstructions ||
+            existing.allowedProjectIds.length || existing.relationTag !== "unknown" ||
+            existing.tonePreset !== "natural" ||
+            this.db.prepare("SELECT 1 FROM wecom_local_profile_bindings WHERE contact_id=?").get(existing.id)
+          )
+        ) {
+          return conflict("AX_PROFILE_CONFLICT", "目标已有独立档案或授权，不能合并。");
+        }
+        if (this.hasUnresolvedSend(source.id) || (existing && this.hasUnresolvedSend(existing.id))) {
+          return conflict("AX_SEND_UNRESOLVED", "会话有正在发送或结果未知的回复，请先核对原会话。");
+        }
+      }
+
+      // No asynchronous work occurs between the checks above and COMMIT.
+      // BEGIN IMMEDIATE serializes concurrent rebinds, patches and send claims.
+      const contact = existing ?? this.upsertContact({ channelId, ...target });
+      const now = new Date().toISOString();
+      let expired: PendingAction[] = [];
+      if (rebind && previousProfileId) {
+        this.db.prepare(`
+          UPDATE wecom_local_profile_bindings SET retired_at=? WHERE contact_id=? AND retired_at IS NULL
+        `).run(now, rebind.fromContactId);
+        this.db.prepare(`
+          INSERT INTO wecom_local_profile_bindings (contact_id, profile_id, bound_at) VALUES (?, ?, ?)
+        `).run(contact.id, previousProfileId, now);
+        this.db.prepare(`
+          UPDATE contacts SET reply_mode='draft', auto_whitelist=0, updated_at=? WHERE id=?
+        `).run(now, rebind.fromContactId);
+        expired = this.db.prepare(`
+          UPDATE pending_actions
+          SET status='expired', buffer_send_at=NULL, updated_at=?, uncertainty_reason='企微会话已重新绑定，原审批已失效。'
+          WHERE contact_id=? AND status IN ('pending','buffering') AND ax_claimed=0
+          RETURNING *
+        `).all(now, rebind.fromContactId).map(mapPendingActionRow);
+      }
+      const grant = target.replyMode === "auto" && target.autoWhitelist;
+      const replyMode = rebind && !grant ? "draft" : target.replyMode;
+      const autoWhitelist = rebind ? grant : target.autoWhitelist;
+      this.db.prepare("UPDATE contacts SET reply_mode=?, auto_whitelist=?, updated_at=? WHERE id=?")
+        .run(replyMode, Number(autoWhitelist), now, contact.id);
+      const current = this.getContactById(contact.id)!;
+      const profileId = this.saveWeComLocalRules(current, !rebind || grant);
+      this.createAuditLog({
+        eventType: rebind ? "wecom_contact_rebound" : "wecom_contact_bound",
+        channelId,
+        detail: {
+          profileId, contactId: contact.id, chatType: current.chatType, replyMode, autoWhitelist,
+          ...(rebind && { previousContactId: rebind.fromContactId, expiredCount: expired.length }),
+        },
+      });
+      return { ok: true as const, contact: current, profileId, expired };
+    });
+  }
+
   // ── Contacts CRUD ───────────────────────────────────────────────────────────
 
   listContacts(channelId?: string): Contact[] {
@@ -1726,6 +1892,15 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   updateContact(id: string, patch: UpdateContactRequest): Contact | null {
     const existing = this.getContactById(id);
     if (!existing) return null;
+    const bound = isWeComAxBinding(existing.channelId, existing.externalId);
+    if (bound && !this.db.isTransaction) {
+      // Read again under the write lock so a concurrent retirement cannot
+      // slip between the check and a rules update on another connection.
+      return this.transaction(() => this.updateContact(id, patch));
+    }
+    if (bound && this.isRetiredWeComBinding(id)) {
+      throw new WorkValidationError("该企微编号已被替换，请在当前绑定上设置规则。");
+    }
 
     if (
       existing.channelId === "wecom-local" &&
@@ -1799,10 +1974,18 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
         id,
       );
 
-    return this.getContactById(id);
+    const updated = this.getContactById(id)!;
+    if (bound) {
+      this.saveWeComLocalRules(updated, patch.replyMode !== undefined || patch.autoWhitelist !== undefined);
+    }
+    return updated;
   }
 
   // ── Messages CRUD (with FTS5 + vector embedding sync) ───────────────────────
+
+  contactHasMessages(contactId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM messages WHERE contact_id=? LIMIT 1").get(contactId);
+  }
 
   getMessageByExternalId(channelId: string, externalMsgId: string): Message | null {
     const row = this.db
@@ -1909,6 +2092,26 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
     return rows.map(mapMessageRow);
   }
 
+  // A bridge can lose its socket after committing an event but before the
+  // bridge has recorded the ACK. Restrict only unfinished native triggers,
+  // including messages still in debounce or inference. Never touch receipts.
+  markInterruptedWeComInputs(): void {
+    this.db.prepare(`
+      UPDATE messages SET raw_meta_json=json_set(raw_meta_json,'$.wecom_recovered',json('true'))
+      WHERE id IN (
+        SELECT message_id FROM draft_queue
+        UNION ALL
+        SELECT m.id FROM pending_actions a JOIN messages m
+          ON m.channel_id=a.channel_id AND m.contact_id=a.contact_id AND m.external_msg_id=a.trigger_external_msg_id
+        WHERE a.channel_id='wecom-local' AND a.status IN ('buffering','sending')
+      )
+        AND channel_id='wecom-local' AND direction='inbound'
+        AND EXISTS (SELECT 1 FROM contacts c WHERE c.id=messages.contact_id AND c.external_id GLOB 'ax2_?*')
+        AND json_valid(raw_meta_json) AND json_extract(raw_meta_json,'$.source')='wecom_native_ax'
+        AND json_type(raw_meta_json,'$.wecom_recovered') IS NOT 'true'
+    `).run();
+  }
+
   // A completed draft or a native reply covers the earlier unfinished
   // messages for this contact. Never clear a newer arrival during inference.
   finishDraftsThrough(contactId: string, messageId: string): void {
@@ -1935,6 +2138,18 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
       .prepare("SELECT * FROM messages WHERE batch_id = ? ORDER BY created_at ASC, rowid ASC")
       .all(batchId) as Record<string, unknown>[];
     return rows.map(mapMessageRow);
+  }
+
+  // A replay can downgrade any member of a debounced batch. The original
+  // trigger is also checked in case a manual redraft reassigned its batch.
+  hasRecoveredWeComInput(contactId: string, batchId: string, trigger?: string | null): boolean {
+    return !!this.db.prepare(`
+      SELECT 1 FROM messages
+      WHERE channel_id='wecom-local' AND contact_id=? AND direction='inbound'
+        AND (batch_id=? OR external_msg_id=?)
+        AND json_valid(raw_meta_json) AND json_type(raw_meta_json, '$.wecom_recovered')='true'
+      LIMIT 1
+    `).get(contactId, batchId, trigger ?? null);
   }
 
   listMessages(filter: { channelId?: string; contactId?: string; limit?: number } = {}): Message[] {
@@ -1992,6 +2207,11 @@ export class EchoRelayRepository implements ReadonlyDataProvider {
   createPendingAction(input: CreatePendingActionInput): PendingAction {
     const id = input.id ?? `act_${randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
+    // A model invocation started before a rebind can finish afterwards.
+    if (input.channelId === "wecom-local" && (input.status === "pending" || input.status === "buffering") &&
+      this.isRetiredWeComBinding(input.contactId)) {
+      input = { ...input, status: "expired", bufferSendAt: null, uncertaintyReason: "企微会话已重新绑定，原审批已失效。" };
+    }
 
     this.db
       .prepare(

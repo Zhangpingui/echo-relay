@@ -96,6 +96,9 @@ export function verifiedMessages(
     (res.partial_window !== undefined && typeof res.partial_window !== "boolean") ||
     (res.partial_window === true && res.tail_token !== "") ||
     !Array.isArray(messages) ||
+    (res.recent_window !== undefined && typeof res.recent_window !== "boolean") ||
+    (res.recent_window === true && (res.partial_window === true || messages.length !== 3 ||
+      !["image", "text"].includes(messages[0]?.msg_type) || messages.slice(1).some((m) => m?.msg_type !== "text"))) ||
     !messages.length ||
     messages.length > limit ||
     !messages.every(
@@ -197,6 +200,7 @@ export async function observeWindow(
     "--limit",
     String(limit),
     "--archive",
+    "--recent-window",
     row.selected ? "--current-only" : "--restore",
   ];
   const value = await run(args, 15000);

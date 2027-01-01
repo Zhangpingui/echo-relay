@@ -22,6 +22,8 @@ import {
   type MsgType,
   type ServerMessageSendFrame,
   type ServerOutboundFrame,
+  type WeComReviewRequest,
+  type BridgeWeComReviewResultFrame,
 } from "@echo-relay/shared";
 import { openAxRuntime } from "./ax-runtime.js";
 import {
@@ -79,6 +81,9 @@ export interface WeComTransport {
   getAxHealth?(): AxHealth;
   pendingInbound?(): BridgeMessageReceivedFrame[];
   confirmInbound?(eventId: string): void;
+  interruptConnection?(): void;
+  canApprove?(binding: string, trigger: string): boolean;
+  review?(request: WeComReviewRequest, current: () => boolean): Promise<{ok:boolean; errorCode?:string}>;
   listLiveBindings?(refresh?: boolean): Promise<{
     ok: boolean;
     contacts: BridgeLiveWeComContact[];
@@ -934,7 +939,11 @@ export class WeComLocalBridge {
         for (const waiter of this.ackWaiters.values()) {
           if (waiter.socket === ws) waiter.finish(false);
         }
-        if (this.guardedSocket === ws) this.guardedSocket = null;
+        if (this.guardedSocket === ws) {
+          this.guardedSocket = null;
+          try { this.transport.interruptConnection?.(); }
+          catch { this.stopPolling(); this.reconnectStopped = true; }
+        }
         if (this.ws === ws) this.stopHeartbeat();
         if (!handshakeResolved) {
           handshakeResolved = true;
@@ -980,6 +989,7 @@ export class WeComLocalBridge {
             max_rate_per_minute: 10,
             dry_run: this.transport.isDryRun ?? true,
             ...(this.transport.axGuard ? { ax_guard: true } : {}),
+            ...(this.transport.axGuard && this.transport.canApprove ? { ax_approval_check: true } : {}),
           },
         };
         ws.send(JSON.stringify(hello));
@@ -1096,6 +1106,39 @@ export class WeComLocalBridge {
       }
       if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
         origin.send(JSON.stringify(snapshot));
+      }
+      return;
+    }
+
+    if (frame.type === "wecom.review") {
+      const current = () => !!origin && this.ws === origin && this.guardedSocket === origin &&
+        origin.readyState === WebSocket.OPEN && this.transport.axGuard === true;
+      const reply: BridgeWeComReviewResultFrame = {
+        type: "wecom.review.result", command_id: frame.command_id, ok: false, error_code: "AX_GUARD_REQUIRED",
+      };
+      if (current() && frame.request.kind === "check_approval") {
+        // A read-only SQLite lookup. Never poll, switch or grant a send.
+        try {
+          reply.ok = this.transport.canApprove?.(frame.request.externalId, frame.request.trigger) === true;
+          reply.error_code = reply.ok ? null : "AX_REVIEW_UNAVAILABLE";
+        } catch {
+          reply.error_code = "AX_UNAVAILABLE";
+        }
+      } else if (current() && this.transport.review && frame.request.kind !== "check_approval") {
+        try {
+          const result = await this.transport.review(frame.request, current);
+          reply.ok = result.ok;
+          reply.error_code = result.errorCode ?? null;
+        } catch {
+          reply.error_code = "AX_UNAVAILABLE";
+        }
+      }
+      if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
+        origin.send(JSON.stringify(reply));
+        if (reply.ok && current() && frame.request.kind !== "check_approval") {
+          this.sendHeartbeat(true);
+          if (frame.request.kind === "latest") void this.pollOnce();
+        }
       }
       return;
     }
@@ -1317,6 +1360,7 @@ async function runCli(): Promise<void> {
   }
   const runtime = transportMode === "native_ax" ? await openAxRuntime({
     dryRun,
+    macSendAction: process.env.WECOM_MAC_SEND_ACTION === "verified_return" ? "verified_return" : "button",
     emitUnreadOnFirstPoll: process.env.WECOM_EMIT_UNREAD_ON_START === "true",
   }) : undefined;
   const transport: WeComTransport = runtime?.transport ?? new LocalCliWeComTransport({dryRun,enableLivePoll});

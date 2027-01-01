@@ -26,10 +26,10 @@ EchoRelay 是一个个人自托管的消息回复工作台。它结合聊天历�
 
 ## 从源码启动
 
-安装 [Node.js 24](https://nodejs.org/) 和 Git。在 macOS、Windows PowerShell 或 Linux 终端依次执行以下命令。下面的 `git clone` 获取默认分支。若要复现指定分支的构建，可在该分支的 GitHub 页面选择 **Code → Download ZIP**，解压并进入包含 `package.json` 的目录，从 `npm ci` 开始。使用 Git 时，在 `git clone` 后、仓库地址前加上 `--branch 分支名 --single-branch`。
+安装 [Node.js 24](https://nodejs.org/) 和 Git。在 macOS、Windows PowerShell 或 Linux 终端依次执行以下命令。下面的命令拉取包含企微断点补读的候选分支。使用默认分支时去掉 `--branch` 参数及分支名。也可在相应分支的 GitHub 页面选择 **Code → Download ZIP**，解压并进入包含 `package.json` 的目录，从 `npm ci` 开始。
 
 ```bash
-git clone https://github.com/Zhangpingui/echo-relay.git
+git clone --branch codex/echo-relay-ready-20261230 https://github.com/Zhangpingui/echo-relay.git
 cd echo-relay
 npm ci
 npm run setup
@@ -99,13 +99,16 @@ npm start
 npm start -- --with-wecom-bridge
 ```
 
-在 **联系人 → 企业微信 → 从企微列表绑定** 中选择可见会话，先仅绑定。列表不全时可手动将目标会话滚到可见区域并刷新。姓名相同、绑定失效或客户端重启时，先核对会话再重新绑定。仅按姓名保存的旧记录不继承发送授权。
+在 **联系人 → 企业微信 → 从企微列表绑定** 中选择可见会话，先仅绑定。列表不全时可手动将目标会话滚到可见区域并刷新。首次绑定无历史的单聊时，保持企微选中该会话，可选择补入最新一条来信，核对后才会生成待审回复。
 
 如果提示 `AX_WINDOW_MINIMIZED` 或旧版的 `AX_SIDEBAR_UNAVAILABLE`，先还原企微主窗口并切回「消息」页，保持左侧会话列表可见。返回绑定弹窗时会尝试自动刷新，也可手动点「刷新列表」。读取失败时不能用旧列表新增绑定，已经保存的规则会保留。
 
-- 只读模式仍会观察消息，可能需要切换窗口。输入框有草稿、会话内容已变化、身份无法复核或客户端不提供所需控件时，应保留人工处理。
+- **会话身份**保存在本机档案中。出现重名、会话离开列表后重现、企微重启或消息历史不连续时，原编号可能失效。点「重新绑定」核对原档案和当前会话。原规则仅供参考，新会话默认拟草稿。白名单、项目授权、历史样本和旧审批均不自动转移。只按姓名保存的早期记录需独立绑定。
+- **后台和最小化**。企微窗口正常、输入框为空且无人操作时，可在受控读取后恢复原会话。只读模式不主动切换。企微最小化时不会拉起窗口、输入或发送。若系统仍提供连续的正文，只读接入原先选中的会话；其他可见会话只记未读变化。完全不可读时保留已有队列。还原后等待重新核对，断点补入的消息只能人工确认。待核对提示数不等于实际消息条数。
+- **遇到缺口**。在「设置」查看企微状态，打开目标会话并滚至最新来信。若已手动回复，不必再批准旧草稿。无法读全时请在企微核对原文，确认提醒只清除当前已核对的提示，保留待补读队列。不能保证恢复停机期间被其他设备读完、未留下可验证痕迹的消息。
 - **命令行启动的桥** 要发送需设置 `WECOM_BRIDGE_DRY_RUN=false`，Windows 还需 `WECOM_WIN_ALLOW_SEND=true`。改完重启。已有 `capture-only` 保护仍有效。
 - **Tauri 桌面安装包** 由托盘管理本机桥。macOS 默认自动启动，可以在启动进程前设 `ECHORELAY_AUTO_START_WECOM=false`。Windows 默认手动开启且只读，自动启动需 `ECHORELAY_AUTO_START_WECOM=true`，允许发送需单独设置 `ECHORELAY_WECOM_WIN_ALLOW_SEND=true`。安装包不读取源码目录的 `.env`。
+- **Mac 上没有可用的发送按钮**。先在企微设置中确认单按 Return 会发送。通过托盘停止本机桥，点击「我已确认企微按 Return 发送，本次允许定向 Return」，再启动本机桥。该选择仅本次应用有效，命令行可设 `WECOM_MAC_SEND_ACTION=verified_return`。它不解除只读或白名单限制。发送前会核对窗口、会话、输入焦点及正文，限定目标进程，遇到草稿、输入法状态不明或用户操作就停止。若企微使用组合键发送，请保留默认 `button`。
 - 已安装独立旧桥的 macOS 用户可先运行 `npm run wecom:unify -- check`，再按[迁移与回退手册](./docs/sdd/phase-8/MIGRATION.md)操作。不要同时启动两套窗口驱动。
 
 ## 自动回复的判定

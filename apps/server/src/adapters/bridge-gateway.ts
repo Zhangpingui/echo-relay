@@ -9,9 +9,12 @@ import {
   type BridgeContactsSnapshotFrame,
   type BridgeDeliveryReceiptFrame,
   type BridgeMessageReceivedFrame,
+  type BridgeWeComReviewResultFrame,
   type ServerAckFrame,
   type ServerContactsListFrame,
   type ServerMessageSendFrame,
+  type ServerWeComReviewFrame,
+  type WeComReviewRequest,
 } from "@echo-relay/shared";
 import type { EchoRelayRepository } from "../db/repository.js";
 import type { EventBus } from "../pipeline/event-bus.js";
@@ -21,6 +24,7 @@ import { unknownSendOutcome, type ChannelAdapter, type SendMessageParams, type S
 export interface BridgeGatewayOptions {
   bridgeToken: string;
   sendTimeoutMs?: number;
+  onAxInterruption?: () => void;
   onInboundMessage: (channelId: string, frame: BridgeMessageReceivedFrame) => Promise<void>;
 }
 
@@ -40,12 +44,40 @@ const nativeRefusals = new Map([
   ["AX_CHECK_DRAFT", "已停止操作，请在企微查看输入框中的草稿。"],
   ["AX_GUARD_REQUIRED", "企微连接或发送凭据失效，未执行发送。"],
   ["AX_RECHECK_FAILED", "来信或用户操作状态无法复核，未执行发送。"],
+  ["AX_APPROVAL_WAITING", "请在企微打开该会话并停在最新来信，待核对后重新确认。审批已保留，未发送。"],
   ["AX_INTENT_CONFLICT", "发送内容与此前请求不一致，操作已停止。"],
   ["AX_ALREADY_ATTEMPTED", "已尝试回复该来信，请在企微核对。"],
   ["AX_EXPIRED", "发送请求已过期，未执行发送。"],
   ["AX_READ_ONLY", "企微桥处于只读或试运行模式，未发送。"],
   ["AMBIGUOUS_TARGET", "企微联系人身份无法确认，未执行发送。"],
 ]);
+
+const reviewErrors = new Map([
+  ["BRIDGE_OFFLINE", "企微本机桥未连接，请确认连接后重试。"],
+  ["BRIDGE_DISCONNECTED", "企微本机桥连接已变更，请刷新后核对。"],
+  ["BRIDGE_TIMEOUT", "企微本机桥未及时返回结果，请刷新并核对收件箱。"],
+  ["SERVER_SHUTDOWN", "服务已停止，请重新连接后核对。"],
+  ["AX_GUARD_REQUIRED", "企微本机桥尚未完成安全握手。"],
+  ["AX_REVIEW_STALE", "缺口记录已变化或已确认，请刷新后核对。"],
+  ["AX_REVIEW_EXISTS", "当前会话已有记录或待处理消息，请查看收件箱。"],
+  ["AX_REVIEW_UNAVAILABLE", "请在企微中选中已绑定的唯一单聊，并确认最后一条是可读取的来信。"],
+  ["AX_UNAVAILABLE", "企微会话复核失败，请刷新后重试。"],
+]);
+
+function reviewFailure(code?: string | null) {
+  const errorCode = code && reviewErrors.has(code) ? code : "AX_UNAVAILABLE";
+  return { ok: false as const, errorCode, error: reviewErrors.get(errorCode)! };
+}
+
+type ReviewResult = { ok: true } | ReturnType<typeof reviewFailure>;
+
+interface PendingReview {
+  socket: WebSocket;
+  request: ServerWeComReviewFrame["request"];
+  deadline: number;
+  resolve: (result: ReviewResult) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 export interface LiveWeComBinding {
   externalId: string;
@@ -68,6 +100,7 @@ export interface LiveWeComContactsResult {
 interface PendingContactList {
   commandId: string;
   socket: WebSocket;
+  deadline: number;
   bridgeDryRun: boolean;
   resolve: (result: LiveWeComContactsResult) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -77,11 +110,15 @@ interface ConnectedBridge {
   channelId: string;
   socket: WebSocket;
   bridgeName: string | null;
+  handshakeAt?: number;
   capabilities: Record<string, unknown>;
   // Generic v1 IDs must be attested by inbound traffic on this connection.
   genericTargets: Map<string, string>;
   // Live ax2_* bindings attested by the current authenticated ax_guard bridge socket.
   liveBindings: Map<string, LiveWeComBinding>;
+  // The bridge can acknowledge durable capture before the first event arrives.
+  awaitingReviewInput: Set<string>;
+  continuityAware?: boolean;
   axHealth?: { value: AxHealth; receivedAt: number };
 }
 
@@ -92,6 +129,7 @@ export class BridgeGateway implements ChannelAdapter {
   private readonly handshakes = new Map<WebSocket, ConnectedBridge>();
   private readonly pendingCommands = new Map<string, PendingCommand>();
   private readonly pendingContactLists = new Map<string, PendingContactList>();
+  private readonly pendingReviews = new Map<string, PendingReview>();
   private readonly sendTimeoutMs: number;
 
   constructor(
@@ -115,7 +153,7 @@ export class BridgeGateway implements ChannelAdapter {
 
   private sendFrame(
     socket: WebSocket,
-    frame: ServerAckFrame | ServerMessageSendFrame | ServerContactsListFrame,
+    frame: ServerAckFrame | ServerMessageSendFrame | ServerContactsListFrame | ServerWeComReviewFrame,
   ): void {
     if (socket.readyState === 1) {
       socket.send(JSON.stringify(frame));
@@ -139,12 +177,170 @@ export class BridgeGateway implements ChannelAdapter {
     return conn?.socket.readyState === 1 && conn.capabilities.ax_guard === true;
   }
 
-  getVerifiedLiveBinding(externalId: string): LiveWeComBinding | null {
+  requiresFreshWeComBinding(): boolean {
+    return this.connections.get("wecom-local")?.continuityAware === true;
+  }
+
+  getVerifiedLiveBinding(
+    externalId: string,
+    snapshot?: LiveWeComContactsResult | null,
+  ): LiveWeComBinding | null {
     const conn = this.connections.get("wecom-local");
     if (!conn || !conn.bridgeName || conn.socket.readyState !== 1 || conn.capabilities.ax_guard !== true) {
       return null;
     }
-    return conn.liveBindings.get(externalId) ?? null;
+    const live = conn.liveBindings.get(externalId);
+    if (!live) return null;
+    if (snapshot) {
+      const nameKey = (name: string) => name.trim().normalize("NFC").toLowerCase();
+      const matches = snapshot.contacts.filter(
+        (c) => c.externalId === externalId || nameKey(c.displayName) === nameKey(live.displayName),
+      );
+      // Only the same verified object in the active socket's snapshot counts.
+      if (!snapshot.ok || matches.length !== 1 || matches[0] !== live) return null;
+    }
+    return live;
+  }
+
+  // Readiness is scoped to this exact action revision, including in the
+  // presence of unrelated gaps. No message, contact name or token is returned.
+  async checkWeComApproval(actionId: string) {
+    const conn = this.connections.get("wecom-local");
+    if (conn?.capabilities.ax_approval_check !== true) return undefined;
+    const action = this.repo.getPendingActionById(actionId, false);
+    const denied = { actionId, updatedAt: action?.updatedAt ?? "", ready: false };
+    const trigger = action?.triggerExternalMsgId;
+    const available = () => {
+      const health = this.getAxHealth();
+      const phase = health?.continuity?.phase;
+      return (
+        this.connections.get("wecom-local") === conn &&
+        this.hasAxGuard() &&
+        conn.capabilities.dry_run === false &&
+        conn.capabilities.send_text === true &&
+        !!phase &&
+        phase !== "blocked" &&
+        phase !== "paused" &&
+        health?.ownerMode !== "conflict"
+      );
+    };
+    if (
+      !available() ||
+      action?.channelId !== "wecom-local" ||
+      !["buffering", "pending"].includes(action.status) ||
+      !trigger
+    )
+      return denied;
+    const contact = this.repo.getContactById(action.contactId);
+    const externalId = contact?.externalId;
+    if (
+      !contact ||
+      !externalId?.startsWith("ax2_") ||
+      !trigger.startsWith("axm_" + externalId.slice(4) + "_") ||
+      this.repo.isRetiredWeComBinding(contact.id) ||
+      this.repo.hasDispatchClaim(contact.id, trigger)
+    )
+      return denied;
+    const result = await this.sendReview(conn, { kind: "check_approval", externalId, trigger });
+    const current = this.repo.getPendingActionById(actionId, false);
+    if (
+      !result.ok ||
+      !available() ||
+      current?.updatedAt !== action.updatedAt ||
+      current.status !== action.status ||
+      current.triggerExternalMsgId !== trigger ||
+      this.repo.hasDispatchClaim(contact.id, trigger) ||
+      this.repo.isRetiredWeComBinding(contact.id)
+    )
+      return denied;
+    return { ...denied, ready: true };
+  }
+
+  async reviewWeCom(request: WeComReviewRequest): Promise<ReviewResult> {
+    const conn = this.connections.get("wecom-local");
+    if (!conn?.bridgeName || conn.socket.readyState !== 1) return reviewFailure("BRIDGE_OFFLINE");
+    if (conn.capabilities.ax_guard !== true) return reviewFailure("AX_GUARD_REQUIRED");
+    if (request.kind === "acknowledge") {
+      const alerts = this.getAxHealth()?.continuity;
+      if (!alerts?.unresolved || alerts.reviewId !== request.reviewId)
+        return reviewFailure("AX_REVIEW_STALE");
+    } else {
+      const snapshot = await this.listWeComLiveContacts(true);
+      if (conn !== this.connections.get("wecom-local") || conn.socket.readyState !== 1) {
+        return reviewFailure("BRIDGE_DISCONNECTED");
+      }
+      if (!snapshot.ok) return reviewFailure(snapshot.errorCode);
+      const live = this.getVerifiedLiveBinding(request.externalId, snapshot);
+      const contact = this.repo.getContactByExternalId("wecom-local", request.externalId);
+      if (
+        !live?.selected ||
+        live.chatType !== "direct" ||
+        snapshot.contacts.filter((c) => c.selected).length !== 1 ||
+        !contact ||
+        contact.chatType !== "direct" ||
+        !this.repo.isCurrentWeComBinding(contact.id) ||
+        live.displayName !== contact.displayName ||
+        live.disambiguationHint !== contact.disambiguationHint
+      )
+        return reviewFailure("AX_REVIEW_UNAVAILABLE");
+      if (conn.awaitingReviewInput.has(request.externalId) || this.repo.contactHasMessages(contact.id)) {
+        return reviewFailure("AX_REVIEW_EXISTS");
+      }
+      conn.awaitingReviewInput.add(request.externalId);
+    }
+    return this.sendReview(conn, request);
+  }
+
+  private sendReview(
+    conn: ConnectedBridge,
+    request: ServerWeComReviewFrame["request"],
+  ): Promise<ReviewResult> {
+    const commandId = `review_${randomUUID()}`;
+    const timeout =
+      request.kind === "check_approval" ? Math.min(2000, this.sendTimeoutMs) : this.sendTimeoutMs;
+    return new Promise<ReviewResult>((resolve) => {
+      const timer = setTimeout(() => this.finishReview(commandId, reviewFailure("BRIDGE_TIMEOUT")), timeout);
+      this.pendingReviews.set(commandId, {
+        socket: conn.socket,
+        request,
+        deadline: Date.now() + timeout,
+        resolve,
+        timer,
+      });
+      try {
+        this.sendFrame(conn.socket, { type: "wecom.review", command_id: commandId, request });
+      } catch {
+        this.finishReview(commandId, reviewFailure("BRIDGE_DISCONNECTED"));
+      }
+    });
+  }
+
+  private finishReview(id: string, result: ReviewResult): void {
+    const pending = this.pendingReviews.get(id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    this.pendingReviews.delete(id);
+    if (!result.ok && pending.request.kind === "latest") {
+      const current = this.connections.get("wecom-local");
+      if (current?.socket === pending.socket) current.awaitingReviewInput.delete(pending.request.externalId);
+    }
+    pending.resolve(result);
+  }
+
+  private handleReviewResult(frame: BridgeWeComReviewResultFrame, conn: ConnectedBridge): boolean {
+    const pending = this.pendingReviews.get(frame.command_id);
+    if (
+      !pending ||
+      conn.channelId !== "wecom-local" ||
+      conn.capabilities.ax_guard !== true ||
+      pending.socket !== conn.socket ||
+      conn.socket.readyState !== 1 ||
+      Date.now() >= pending.deadline ||
+      (frame.ok && frame.error_code != null)
+    )
+      return false;
+    this.finishReview(frame.command_id, frame.ok ? { ok: true } : reviewFailure(frame.error_code));
+    return true;
   }
 
   async listWeComLiveContacts(refresh = true): Promise<LiveWeComContactsResult> {
@@ -196,12 +392,27 @@ export class BridgeGateway implements ChannelAdapter {
       this.pendingContactLists.set(commandId, {
         commandId,
         socket: conn.socket,
+        deadline: Date.now() + timeoutMs,
         bridgeDryRun,
         resolve,
         timer,
       });
 
-      this.sendFrame(conn.socket, frame);
+      try {
+        this.sendFrame(conn.socket, frame);
+      } catch {
+        clearTimeout(timer);
+        this.pendingContactLists.delete(commandId);
+        conn.liveBindings.clear();
+        resolve({
+          ok: false,
+          bridgeOnline: false,
+          bridgeDryRun,
+          contacts: [],
+          conflictCount: 0,
+          errorCode: "BRIDGE_DISCONNECTED",
+        });
+      }
     });
   }
 
@@ -232,6 +443,7 @@ export class BridgeGateway implements ChannelAdapter {
       capabilities: {},
       genericTargets: new Map(),
       liveBindings: new Map(),
+      awaitingReviewInput: new Set(),
     };
     this.handshakes.set(socket, conn);
     const helloTimeout = setTimeout(() => {
@@ -310,11 +522,13 @@ export class BridgeGateway implements ChannelAdapter {
       }
       this.handshakes.delete(socket);
       current.bridgeName = frame.bridge_name;
+      current.handshakeAt = Date.now();
       current.capabilities = frame.capabilities;
       const previous = this.connections.get(channelId);
       this.connections.set(channelId, current);
       if (previous && previous.socket !== socket) {
         this.failPending(previous.socket);
+        if (previous.capabilities.ax_guard === true) this.options.onAxInterruption?.();
         previous.socket.close(1000, "Replaced by newer bridge connection");
       }
 
@@ -371,10 +585,30 @@ export class BridgeGateway implements ChannelAdapter {
 
     if (frame.type === "bridge.heartbeat") {
       if (current.capabilities.ax_guard === true) {
+        const previousPhase = current.axHealth?.value.continuity?.phase;
         const parsedHealth = AxHealthSchema.safeParse(frame.stats?.ax_health);
+        // Never downgrade to cache-only binding if this socket subsequently
+        // omits its health, reports malformed data or goes stale.
+        if (parsedHealth.success && parsedHealth.data.continuity) current.continuityAware = true;
         current.axHealth = parsedHealth.success
           ? { value: parsedHealth.data, receivedAt: Date.now() }
           : undefined;
+        const phase = current.axHealth?.value.continuity?.phase;
+        if (
+          (previousPhase !== phase && (phase === "paused" || phase === "blocked")) ||
+          parsedHealth.data?.ownerMode === "conflict"
+        ) {
+          this.options.onAxInterruption?.();
+        }
+        if (
+          !current.axHealth ||
+          phase === "paused" ||
+          parsedHealth.data?.status === "sidebar_unavailable" ||
+          parsedHealth.data?.status === "identity_conflict" ||
+          parsedHealth.data?.ownerMode === "conflict"
+        ) {
+          current.liveBindings.clear();
+        }
       }
       const channel = this.repo.updateChannelStatus(channelId, "online", frame.ts || now);
       if (channel) {
@@ -416,7 +650,26 @@ export class BridgeGateway implements ChannelAdapter {
           return;
         }
         // Never persist or publish helper-local identity and tail evidence.
-        frame.meta = { source: "wecom_native_ax" };
+        const reviewing = current.awaitingReviewInput.has(frame.contact.external_id);
+        // Native AX and this server run on the same machine. The bridge stamps
+        // capture time before committing to its outbox, not when retransmitting.
+        const capturedAt = Date.parse(frame.timestamp);
+        const backlog =
+          !Number.isFinite(capturedAt) ||
+          current.handshakeAt === undefined ||
+          capturedAt < current.handshakeAt ||
+          capturedAt > Date.now();
+        frame.meta = {
+          source: "wecom_native_ax",
+          // The sole extra attribute can only restrict automatic delivery.
+          ...(backlog ||
+          reviewing ||
+          frame.meta.wecom_recovered === true ||
+          current.axHealth?.value.continuity?.phase === "blocked" ||
+          current.axHealth?.value.continuity?.phase === "paused"
+            ? { wecom_recovered: true }
+            : {}),
+        };
       }
       try {
         if (channelId === "wecom-local") {
@@ -442,6 +695,8 @@ export class BridgeGateway implements ChannelAdapter {
           }
         }
         await this.options.onInboundMessage(channelId, frame);
+        if (guarded && frame.direction === "inbound")
+          current.awaitingReviewInput.delete(frame.contact.external_id);
         if (channelId === "wecom-local" && !guarded) {
           current.genericTargets.set(
             frame.contact.external_id,
@@ -476,6 +731,12 @@ export class BridgeGateway implements ChannelAdapter {
           message,
         });
       }
+      return;
+    }
+
+    if (frame.type === "wecom.review.result") {
+      const accepted = this.handleReviewResult(frame, current);
+      this.sendFrame(socket, { type: "server.ack", ref_id: frame.command_id, ok: accepted });
       return;
     }
 
@@ -521,7 +782,8 @@ export class BridgeGateway implements ChannelAdapter {
         !receipt.external_sent_id?.trim() ||
         receipt.error_code !== null ||
         receipt.error_message !== null
-      ) return false;
+      )
+        return false;
     } else if (
       (pending.digest && !receipt.delivery_state) ||
       receipt.delivery_state === "local_visible" ||
@@ -537,7 +799,9 @@ export class BridgeGateway implements ChannelAdapter {
       const code = receipt.error_code!;
       const description = nativeRefusals.get(code);
       pending.resolve(
-        receipt.delivery_state === "unknown" || !description
+        receipt.delivery_state === "unknown" ||
+          !description ||
+          (code === "AX_APPROVAL_WAITING" && receipt.delivery_state !== "not_attempted")
           ? unknownSendOutcome()
           : {
               ok: false,
@@ -572,7 +836,8 @@ export class BridgeGateway implements ChannelAdapter {
       !pending ||
       channelId !== "wecom-local" ||
       conn.capabilities.ax_guard !== true ||
-      pending.socket !== socket
+      pending.socket !== socket ||
+      Date.now() >= pending.deadline
     ) {
       return false;
     }
@@ -634,6 +899,9 @@ export class BridgeGateway implements ChannelAdapter {
   }
 
   private failPending(socket: WebSocket): void {
+    for (const [id, pending] of this.pendingReviews) {
+      if (pending.socket === socket) this.finishReview(id, reviewFailure("BRIDGE_DISCONNECTED"));
+    }
     for (const [id, pending] of this.pendingContactLists) {
       if (pending.socket !== socket) continue;
       clearTimeout(pending.timer);
@@ -664,6 +932,7 @@ export class BridgeGateway implements ChannelAdapter {
     this.connections.delete(channelId);
 
     this.failPending(socket);
+    if (active.capabilities.ax_guard === true) this.options.onAxInterruption?.();
 
     const updated = this.repo.updateChannelStatus(channelId, "offline");
     if (updated) {
@@ -680,6 +949,13 @@ export class BridgeGateway implements ChannelAdapter {
   async sendMessage(params: SendMessageParams): Promise<SendMessageResult> {
     const conn = this.connections.get(params.channel.id);
     if (!conn || !conn.bridgeName || conn.socket.readyState !== 1) {
+      // A timer can run after the socket starts closing and before its close
+      // event. Revoke the interrupted trigger while dispatch is still local.
+      if (conn?.capabilities.ax_guard === true) {
+        this.handleDisconnect(params.channel.id, conn.socket);
+        const cancelled = params.beforeDispatch?.();
+        if (cancelled) return cancelled;
+      }
       return {
         ok: false,
         externalSentId: null,
@@ -689,8 +965,12 @@ export class BridgeGateway implements ChannelAdapter {
     }
 
     const guarded = conn.capabilities.ax_guard === true;
-    if (!guarded && (conn.capabilities.send_text !== true || conn.capabilities.dry_run === true ||
-        params.channel.id === "wechat-isolated")) {
+    if (
+      !guarded &&
+      (conn.capabilities.send_text !== true ||
+        conn.capabilities.dry_run === true ||
+        params.channel.id === "wechat-isolated")
+    ) {
       return {
         ok: false,
         externalSentId: null,
@@ -776,6 +1056,7 @@ export class BridgeGateway implements ChannelAdapter {
   }
 
   closeAll(): void {
+    for (const id of this.pendingReviews.keys()) this.finishReview(id, reviewFailure("SERVER_SHUTDOWN"));
     for (const socket of this.handshakes.keys()) socket.close(1001, "Server shutting down");
     this.handshakes.clear();
     for (const [cmdId, pending] of this.pendingContactLists.entries()) {

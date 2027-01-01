@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type { AxHealth, BridgeMessageReceivedFrame } from "@echo-relay/shared";
 import type { WeComSendResult } from "./index.js";
+import { AxRecovery, type AnchorState } from "./ax-recovery.js";
 
 export interface SidebarRow {
   name: string;
@@ -9,6 +10,7 @@ export interface SidebarRow {
   preview: string;
   unread: number;
   selected: boolean;
+  dot?: boolean;
 }
 
 export interface AxBinding {
@@ -19,6 +21,8 @@ export interface AxBinding {
   preview: string;
   unread: number;
   observed: number;
+  dot: number;
+  selected: number;
   window: string;
   seq: number;
   trigger: string;
@@ -30,8 +34,9 @@ export interface ReadJob extends AxBinding {
   sidebarPreview: string;
   ticket: number;
   pending: number;
-  selected: number;
   failures: number;
+  recovery: boolean;
+  uncounted: boolean;
 }
 
 interface Intent {
@@ -66,6 +71,8 @@ export const blocked = (errorCode = "AX_RECHECK_FAILED"): WeComSendResult => ({
  * snapshots and fingerprints can never authorize an ax2 binding.
  */
 export class AxState {
+  readonly recovery: AxRecovery;
+
   constructor(private readonly db: DatabaseSync) {
     db.exec(`
       PRAGMA busy_timeout = 1500;
@@ -80,7 +87,7 @@ export class AxState {
       CREATE TABLE IF NOT EXISTS ax2_bindings (
         id TEXT PRIMARY KEY, lookup TEXT UNIQUE NOT NULL, name TEXT NOT NULL, hint TEXT NOT NULL,
         context TEXT NOT NULL, preview TEXT NOT NULL, unread INTEGER NOT NULL, observed INTEGER NOT NULL,
-        selected INTEGER NOT NULL, window TEXT NOT NULL DEFAULT '[]', seq INTEGER NOT NULL DEFAULT 0,
+        selected INTEGER NOT NULL, dot INTEGER NOT NULL DEFAULT 0, window TEXT NOT NULL DEFAULT '[]', seq INTEGER NOT NULL DEFAULT 0,
         trigger TEXT NOT NULL DEFAULT '', tail TEXT NOT NULL DEFAULT ''
       );
       CREATE TABLE IF NOT EXISTS ax2_due (
@@ -97,6 +104,20 @@ export class AxState {
       );
       CREATE UNIQUE INDEX IF NOT EXISTS ax2_sent_once ON ax2_attempts(binding,trigger) WHERE reserved=1;
     `);
+    if (
+      !db
+        .prepare("PRAGMA table_info(ax2_bindings)")
+        .all()
+        .some((row) => row.name === "dot")
+    ) {
+      db.exec("ALTER TABLE ax2_bindings ADD COLUMN dot INTEGER NOT NULL DEFAULT 0");
+    }
+    this.recovery = new AxRecovery(db);
+    // No process may resume an outstanding send just because it happened to
+    // reopen the database inside the previous owner's 60 second poll lease.
+    if (db.prepare("SELECT 1 FROM ax2_clock").get()) {
+      this.transaction(() => this.recovery.pause("unavailable"));
+    }
   }
 
   close() {
@@ -162,7 +183,9 @@ export class AxState {
     // The clock survives restarts and failed scans. Only this process's last
     // successful poll can substantiate a cached list of visible contacts.
     if (!this.lastPollAt || Date.now() - this.lastPollAt > 60_000) return false;
-    const status = this.db.prepare("SELECT value FROM runtime_meta WHERE key='last_ax_poll_status'").get()?.value;
+    const status = this.db
+      .prepare("SELECT value FROM runtime_meta WHERE key='last_ax_poll_status'")
+      .get()?.value;
     return typeof status === "string" && (status.startsWith("ok:") || status.startsWith("AX_AMBIGUOUS:"));
   }
 
@@ -177,9 +200,9 @@ export class AxState {
   }
 
   lastConflictCount(): number {
-    const row = this.db
-      .prepare("SELECT value FROM runtime_meta WHERE key='last_ax_poll_status'")
-      .get() as { value?: string } | undefined;
+    const row = this.db.prepare("SELECT value FROM runtime_meta WHERE key='last_ax_poll_status'").get() as
+      | { value?: string }
+      | undefined;
     const val = String(row?.value ?? "");
     if (!val.startsWith("AX_AMBIGUOUS:")) return 0;
     const count = Number(val.slice("AX_AMBIGUOUS:".length));
@@ -188,7 +211,53 @@ export class AxState {
 
   retire(id: string) {
     // Outbox and send reservations deliberately survive loss of identity.
+    this.recovery.retire(id);
     this.db.prepare("DELETE FROM ax2_bindings WHERE id=?").run(id);
+  }
+
+  interrupt(reason: "minimized" | "unavailable", context?: string, rows: SidebarRow[] = []) {
+    this.transaction(() => {
+      this.recovery.pause(reason);
+      this.diagnostic("last_ax_poll_status", "AX_SIDEBAR_UNAVAILABLE");
+      if (!context) return;
+      const clock = this.db.prepare("SELECT context,tick FROM ax2_clock").get();
+      if (clock && clock.context !== context) {
+        this.recovery.changeContext();
+        this.db.exec("DELETE FROM ax2_bindings");
+      }
+      const counts = new Map<string, number>();
+      for (const row of rows) counts.set(nameKey(row.name), (counts.get(nameKey(row.name)) ?? 0) + 1);
+      for (const row of rows) {
+        const key = nameKey(row.name);
+        const old = this.binding(row.name);
+        const compatible =
+          clock?.context === context &&
+          old?.context === context &&
+          old.observed === clock.tick &&
+          counts.get(key) === 1 &&
+          old.name === row.name &&
+          old.hint === row.hint;
+        if (!old || !compatible) {
+          // Even a passive scan can disprove identity. A later single row
+          // cannot undo a previously observed name collision or account change.
+          if (old) this.retire(old.id);
+          // Unattributed hints can raise a warning, never a read or a new binding.
+          if (row.unread || row.dot)
+            this.recovery.note(
+              digest(JSON.stringify([context, key, row.hint])),
+              row.unread || 1,
+              clock?.context !== context ? "context_changed" : "window_gap",
+            );
+          continue;
+        }
+        const rise = Math.max(0, row.unread - old.unread);
+        const dot = row.dot && !row.unread && !old.dot && !old.unread;
+        if (!rise && !dot) continue;
+        const due = this.db.prepare("SELECT pending FROM ax2_due WHERE binding=?").get(old.id);
+        // The maximum observed count is a hint, not a stream of new arrivals.
+        this.recovery.note(old.id, Number(due?.pending ?? 0) + (dot ? 1 : rise), "pending", dot);
+      }
+    });
   }
 
   scan(
@@ -197,12 +266,17 @@ export class AxState {
     limit: number,
     emitInitial: boolean,
     currentOnly: boolean,
+    anchor?: AnchorState,
   ): ReadJob[] {
     return this.transaction(() => {
       const previous = this.db.prepare("SELECT context,tick FROM ax2_clock").get();
       const cold = previous?.context !== context;
       const tick = Number(previous?.tick ?? 0) + 1;
-      if (cold) this.db.exec("DELETE FROM ax2_bindings");
+      const resumed = this.recovery.paused;
+      if (cold) {
+        if (previous) this.recovery.changeContext();
+        this.db.exec("DELETE FROM ax2_bindings");
+      }
       this.db.prepare("INSERT OR REPLACE INTO ax2_clock VALUES (1,?,?)").run(context, tick);
       const grouped = new Map<string, SidebarRow[]>();
       for (const row of rows) {
@@ -223,6 +297,22 @@ export class AxState {
             ? this.db.prepare("SELECT pending FROM ax2_due WHERE binding=?").get(old.id)
             : undefined;
         const previousUnread = old?.unread ?? 0;
+        const previousId = old?.id;
+        const watch = old && !changedIdentity ? this.recovery.pending(old.id) : null;
+        const same = old && !reappeared && !changedIdentity;
+        const wasPending =
+          same && watch !== null
+            ? Number(
+                this.db.prepare("SELECT pending FROM ax2_due WHERE binding=?").get(old!.id)?.pending ?? 0,
+              )
+            : 0;
+        const outstanding = Math.max(Number(unfinished?.pending ?? 0), watch ?? 0);
+        const canCarryHint = reappeared && !changedIdentity && outstanding > 0 && row.unread >= outstanding;
+        if (old && canCarryHint) {
+          // Recheck only the *current* badge. No transcript or grant crosses a retired identity.
+          this.recovery.discard(old.id);
+          this.db.prepare("DELETE FROM ax2_due WHERE binding=?").run(old.id);
+        }
         if (old && (changedIdentity || reappeared)) {
           this.retire(old.id);
           old = undefined;
@@ -234,31 +324,80 @@ export class AxState {
         const id = old?.id ?? "ax2_" + randomUUID();
         const preview = digest(row.preview);
         const changed = !!old && old.preview !== preview;
+        const dot = !!row.dot && !row.unread && !!old && !old.dot && !old.unread;
         this.db
           .prepare(
-            `INSERT INTO ax2_bindings (id,lookup,name,hint,context,preview,unread,observed,selected)
-            VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
-            preview=excluded.preview,unread=excluded.unread,observed=excluded.observed,selected=excluded.selected`,
+            `INSERT INTO ax2_bindings (id,lookup,name,hint,context,preview,unread,observed,selected,dot)
+            VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            preview=excluded.preview,unread=excluded.unread,observed=excluded.observed,selected=excluded.selected,dot=excluded.dot`,
           )
-          .run(id, lookup, row.name, row.hint, context, preview, row.unread, tick, Number(row.selected));
+          .run(
+            id,
+            lookup,
+            row.name,
+            row.hint,
+            context,
+            preview,
+            row.unread,
+            tick,
+            Number(row.selected),
+            Number(!!row.dot),
+          );
         // Do not open existing unread conversations during ordinary cold startup.
         // A returning row cannot inherit the old window or any permission.
         // Still inspect a previously queued change using only current evidence.
-        const increase =
+        let increase =
           cold && !emitInitial
             ? 0
-            : Math.min(
-                row.unread,
-                Math.max(0, row.unread - previousUnread) + Number(unfinished?.pending ?? 0),
-              );
-        if (!row.selected && !increase && !changed && !unfinished) continue;
+            : Math.min(row.unread, Math.max(0, row.unread - previousUnread) + (reappeared ? outstanding : 0));
+        if (dot) increase = Math.max(increase, 1);
+        if (same && watch !== null) {
+          // A mobile client may already have cleared the badge by the time the
+          // desktop can verify text. Require the original row and fresh evidence.
+          if (old!.window !== "[]" || changed || row.unread)
+            increase = Math.max(increase, watch - wasPending);
+          else if (watch > wasPending) {
+            this.recovery.note(id, watch, "window_gap");
+            this.recovery.discard(id);
+          }
+        }
+        const recovering =
+          dot ||
+          resumed ||
+          watch !== null ||
+          !!unfinished ||
+          !!reappeared ||
+          (!!previousId && previousId !== id) ||
+          (!!anchor && anchor !== "ready");
+        // A contacts-only refresh has no message table. It must leave the
+        // first recovered read pending even when the preview did not change.
+        const inspect =
+          (row.selected && (limit > 0 || resumed)) ||
+          increase > 0 ||
+          changed ||
+          !!unfinished ||
+          (same && watch !== null && old!.window !== "[]");
+        if (!inspect) continue;
+        if (recovering)
+          this.recovery.note(
+            id,
+            Math.max(increase, same ? (watch ?? 0) : 0),
+            "pending",
+            dot || !!(resumed && changed && !increase && !wasPending && old?.window === "[]"),
+          );
         this.db
           .prepare(
             `INSERT INTO ax2_due (binding,pending) VALUES (?,?)
-          ON CONFLICT(binding) DO UPDATE SET pending=MIN(10000,ax2_due.pending+excluded.pending)`,
+          ON CONFLICT(binding) DO UPDATE SET pending=MIN(10000,ax2_due.pending+excluded.pending),
+            due=CASE WHEN ? THEN 0 ELSE ax2_due.due END`,
           )
-          .run(id, increase);
+          .run(
+            id,
+            Math.min(10000, increase),
+            Number(resumed || increase > 0 || (row.selected && !old?.selected)),
+          );
       }
+      this.recovery.resume(anchor);
       this.diagnostic("last_ax_poll_status", conflicts ? "AX_AMBIGUOUS:" + conflicts : "ok:" + rows.length);
       const jobs = this.db
         .prepare(
@@ -266,26 +405,159 @@ export class AxState {
         JOIN ax2_bindings b ON b.id=d.binding
         WHERE d.due<=? AND b.observed=? AND (?=0 OR b.selected=1) ORDER BY d.ticket LIMIT ?`,
         )
-        .all(tick, tick, Number(currentOnly), limit) as unknown as Omit<ReadJob, "sidebarPreview">[];
+        .all(tick, tick, Number(currentOnly || (!!anchor && anchor !== "ready")), limit) as unknown as Omit<
+        ReadJob,
+        "sidebarPreview" | "recovery" | "uncounted"
+      >[];
       return jobs.map((job) => ({
         ...job,
+        recovery: job.failures > 0 || this.recovery.pending(job.id) !== null,
+        uncounted: this.recovery.uncounted(job.id),
         sidebarPreview: grouped.get(nameKey(job.name))?.[0]?.preview ?? "",
       }));
     });
   }
 
-  private stillDue(job: ReadJob) {
-    return !!this.db
-      .prepare(
-        `SELECT 1 FROM ax2_due d JOIN ax2_bindings b ON d.binding=b.id
-      WHERE d.ticket=? AND b.id=? AND b.observed=? AND b.observed=(SELECT tick FROM ax2_clock)`,
+  acknowledge(reviewId: string) {
+    return this.transaction(() => this.recovery.acknowledge(reviewId));
+  }
+
+  passiveBinding(context: string, rows: SidebarRow[]): AxBinding | null {
+    const selected = rows.filter((row) => row.selected);
+    if (selected.length !== 1 || !this.recovery.paused) return null;
+    const row = selected[0];
+    const old = this.binding(row.name);
+    if (
+      !old?.selected ||
+      old.window === "[]" ||
+      old.context !== context ||
+      old.name !== row.name ||
+      old.hint !== row.hint ||
+      rows.filter((item) => nameKey(item.name) === nameKey(row.name)).length !== 1
+    )
+      return null;
+    const tick = this.db.prepare("SELECT tick FROM ax2_clock WHERE context=?").get(context)?.tick;
+    return tick === old.observed ? old : null;
+  }
+
+  // The passive path owns no tail token. It can append messages but never
+  // enroll an identity or restore a send capability. Only a subsequent normal
+  // verified read can make its last incoming message available for approval.
+  commitPassive(
+    old: AxBinding,
+    row: SidebarRow,
+    keys: string[],
+    frames: BridgeMessageReceivedFrame[],
+    lateBadge = false,
+  ) {
+    return this.transaction(() => {
+      const same = this.passiveBinding(old.context, [row]);
+      if (
+        !same ||
+        same.id !== old.id ||
+        old.seq !== same.seq ||
+        same.window !== old.window ||
+        same.trigger ||
+        same.tail ||
+        frames.some((f) => f.contact.external_id !== old.id || f.meta.wecom_recovered !== true)
       )
-      .get(job.ticket, job.id, job.observed);
+        return [];
+      this.recovery.passiveVerifiedAt = new Date().toISOString();
+      const hints = this.recovery.pending(old.id) ?? 0;
+      if (!frames.length) {
+        // Body and badge often repaint one sample apart. Reconcile only a
+        // single adjacent hint against the unchanged, just-captured message.
+        // This never generates a frame, a tail token or an automatic grant.
+        if (
+          lateBadge &&
+          hints === 1 &&
+          old.unread === 0 &&
+          !old.dot &&
+          (row.unread === 1 || (!row.unread && row.dot)) &&
+          keys.length >= 3 &&
+          JSON.stringify(keys) === old.window &&
+          this.recovery.passiveReview(old.id)
+        ) {
+          this.db
+            .prepare("UPDATE ax2_bindings SET unread=?,dot=? WHERE id=?")
+            .run(row.unread, Number(!!row.dot), old.id);
+          this.recovery.discard(old.id);
+          this.recovery.note(old.id, 0);
+        }
+        return [];
+      }
+      if (hints > frames.filter((f) => f.direction === "inbound").length) return [];
+      const insert = this.db.prepare("INSERT INTO ax2_outbox(event_id,binding,payload) VALUES(?,?,?)");
+      for (const frame of frames) insert.run(frame.event_id, old.id, JSON.stringify(frame));
+      this.db
+        .prepare("UPDATE ax2_bindings SET window=?,seq=seq+?,unread=?,dot=? WHERE id=?")
+        .run(JSON.stringify(keys), frames.length, row.unread, Number(!!row.dot), old.id);
+      this.db.prepare("DELETE FROM ax2_due WHERE binding=?").run(old.id);
+      this.db.prepare("DELETE FROM ax2_passive_review WHERE binding=?").run(old.id);
+      const last = frames.at(-1)!;
+      if (last.direction === "inbound" && last.msg_type === "text") {
+        this.db.prepare("INSERT INTO ax2_passive_review VALUES(?,?)").run(old.id, last.external_msg_id);
+      }
+      this.recovery.discard(old.id);
+      this.recovery.note(old.id, 0);
+      return frames;
+    });
+  }
+
+  // Explicitly importing an existing visible tail is distinct from witnessing
+  // a new arrival. Never turn a previous send, queue or read into a fresh ID.
+  importSelected(binding: AxBinding, keys: string[], frame: BridgeMessageReceivedFrame, tail: string) {
+    return this.transaction(() => {
+      if (
+        this.recovery.paused ||
+        !tail ||
+        !keys.length ||
+        frame.meta.wecom_recovered !== true ||
+        frame.contact.external_id !== binding.id ||
+        frame.direction !== "inbound"
+      )
+        return false;
+      const updated = this.db
+        .prepare(
+          `UPDATE ax2_bindings SET window=?,seq=1,trigger=?,tail=?
+        WHERE id=? AND seq=0 AND selected=1 AND observed=? AND observed=(SELECT tick FROM ax2_clock)
+        AND trigger='' AND tail='' AND NOT EXISTS(SELECT 1 FROM ax2_due WHERE binding=?)
+        AND NOT EXISTS(SELECT 1 FROM ax2_outbox WHERE binding=?)`,
+        )
+        .run(
+          JSON.stringify(keys),
+          frame.external_msg_id,
+          tail,
+          binding.id,
+          binding.observed,
+          binding.id,
+          binding.id,
+        );
+      if (!updated.changes) return false;
+      this.db
+        .prepare("INSERT INTO ax2_outbox (event_id,binding,payload) VALUES (?,?,?)")
+        .run(frame.event_id, binding.id, JSON.stringify(frame));
+      this.recovery.verified(binding.id, true, frame.external_msg_id, false, false, 0);
+      return true;
+    });
+  }
+
+  stillDue(job: ReadJob) {
+    return (
+      !this.recovery.paused &&
+      !!this.db
+        .prepare(
+          `SELECT 1 FROM ax2_due d JOIN ax2_bindings b ON d.binding=b.id
+      WHERE d.ticket=? AND b.id=? AND b.observed=? AND b.observed=(SELECT tick FROM ax2_clock)`,
+        )
+        .get(job.ticket, job.id, job.observed)
+    );
   }
 
   retry(job: ReadJob) {
     this.transaction(() => {
       if (!this.stillDue(job)) return;
+      this.recovery.note(job.id, job.pending);
       this.db.prepare("DELETE FROM ax2_due WHERE ticket=?").run(job.ticket);
       this.db
         .prepare("INSERT INTO ax2_due(binding,pending,failures,due) VALUES (?,?,?,?)")
@@ -311,6 +583,17 @@ export class AxState {
         .prepare("UPDATE ax2_bindings SET window=?, seq=seq+?, trigger=?, tail=? WHERE id=?")
         .run(JSON.stringify(keys), frames.length, trigger, tail, job.id);
       this.db.prepare("DELETE FROM ax2_due WHERE ticket=?").run(job.ticket);
+      // A background sample may observe changes, but cannot renew an old
+      // approval. Wait for the person to select that conversation again.
+      this.recovery.verified(
+        job.id,
+        job.recovery,
+        trigger,
+        gap,
+        partial,
+        job.pending,
+        !job.selected && !gap && !frames.length && !trigger,
+      );
       if (gap && !frames.length) {
         // A disjoint window may belong to somebody else under the same
         // visible label. Keep its new baseline but retire all old authority.
@@ -334,7 +617,7 @@ export class AxState {
     this.db.prepare("DELETE FROM ax2_outbox WHERE event_id=?").run(eventId);
   }
 
-  eligible(intent: Intent): AxBinding | undefined {
+  eligible(intent: Pick<Intent, "binding" | "trigger">): AxBinding | undefined {
     return this.db
       .prepare(
         `SELECT * FROM ax2_bindings b WHERE b.id=? AND b.trigger=? AND b.tail<>''
@@ -343,6 +626,15 @@ export class AxState {
       AND NOT EXISTS(SELECT 1 FROM ax2_outbox WHERE binding=b.id)`,
       )
       .get(intent.binding, intent.trigger) as AxBinding | undefined;
+  }
+
+  canApprove(binding: string, trigger: string): boolean {
+    return (
+      !!this.eligible({ binding, trigger }) &&
+      !this.db
+        .prepare("SELECT 1 FROM ax2_attempts WHERE binding=? AND trigger=? AND reserved=1")
+        .get(binding, trigger)
+    );
   }
 
   replay(intent: Intent): WeComSendResult | undefined {

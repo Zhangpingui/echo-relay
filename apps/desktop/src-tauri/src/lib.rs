@@ -83,6 +83,8 @@ struct AppState {
     bridge_token: String,
     server_proc: Mutex<Option<ManagedProcess>>,
     wecom_proc: Mutex<Option<ManagedProcess>>,
+    #[cfg(target_os = "macos")]
+    wecom_verified_return: AtomicBool,
     overlay_expanded: AtomicBool,
     last_seen_signature: Mutex<String>,
     overlay_dismissed_signature: Mutex<Option<String>>,
@@ -473,6 +475,28 @@ fn wecom_toggle_menu_label(
     }
 }
 
+// Only change the dispatch mechanism with the bridge stopped. No implicit
+// restart, grant, draft modification, system keystroke or preference write.
+#[cfg(any(target_os = "macos", test))]
+fn mac_return_choice(enabled: bool, running: bool) -> bool {
+    if running { enabled } else { !enabled }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_send_action(enabled: bool) -> &'static str {
+    if enabled { "verified_return" } else { "button" }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_return_label(enabled: bool, running: bool) -> &'static str {
+    match (enabled, running) {
+        (false, true) => "企微仅用发送按钮（先停止本机桥可更改）",
+        (true, true) => "企微已允许定向 Return（先停止本机桥可更改）",
+        (false, false) => "我已确认企微按 Return 发送，本次允许定向 Return",
+        (true, false) => "停用定向 Return，恢复仅用发送按钮",
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn start_wecom_bridge(app: &AppHandle, state: &AppState) -> WecomBridgeStatus {
     let mut guard = state.wecom_proc.lock().unwrap();
@@ -523,6 +547,11 @@ fn start_wecom_bridge(app: &AppHandle, state: &AppState) -> WecomBridgeStatus {
     if win_allow_send {
         cmd.env("WECOM_WIN_ALLOW_SEND", "true");
     }
+    #[cfg(target_os = "macos")]
+    cmd.env(
+        "WECOM_MAC_SEND_ACTION",
+        mac_send_action(state.wecom_verified_return.load(Ordering::SeqCst)),
+    );
 
     if let Some(state_db) = wecom_state_db {
         cmd.env("WECOM_AX_STATE_DB", state_db);
@@ -895,6 +924,10 @@ pub fn run() {
                 bridge_token,
                 server_proc: Mutex::new(Some(server_proc)),
                 wecom_proc: Mutex::new(None),
+                #[cfg(target_os = "macos")]
+                wecom_verified_return: AtomicBool::new(
+                    std::env::var("WECOM_MAC_SEND_ACTION").as_deref() == Ok("verified_return"),
+                ),
                 overlay_expanded: AtomicBool::new(false),
                 last_seen_signature: Mutex::new(String::new()),
                 overlay_dismissed_signature: Mutex::new(None),
@@ -963,6 +996,18 @@ pub fn run() {
             };
 
             #[cfg(target_os = "macos")]
+            let wecom_return_item = {
+                let running = state.wecom_proc.lock().unwrap().is_some();
+                MenuItem::with_id(
+                    app,
+                    "wecom_return",
+                    mac_return_label(state.wecom_verified_return.load(Ordering::SeqCst), running),
+                    !running,
+                    None::<&str>,
+                )?
+            };
+
+            #[cfg(target_os = "macos")]
             let menu = {
                 let wecom_ax = MenuItem::with_id(
                     app,
@@ -989,6 +1034,7 @@ pub fn run() {
                         &kill_switch,
                         &sep_mac,
                         &wecom_toggle_item,
+                        &wecom_return_item,
                         &wecom_ax,
                         &sep3,
                         &quit,
@@ -1103,11 +1149,31 @@ pub fn run() {
                         #[cfg(any(target_os = "macos", target_os = "windows"))]
                         "wecom_toggle" => {
                             let status = toggle_wecom_bridge(app, &state_ref);
+                            #[cfg(target_os = "macos")]
+                            {
+                                let running = matches!(status, WecomBridgeStatus::Running);
+                                let enabled = state_ref.wecom_verified_return.load(Ordering::SeqCst);
+                                let _ = wecom_return_item.set_text(mac_return_label(enabled, running));
+                                let _ = wecom_return_item.set_enabled(!running);
+                            }
                             let _ = wecom_toggle_item.set_text(wecom_toggle_menu_label(
                                 status,
                                 cfg!(target_os = "windows"),
                                 wecom_win_send_opted_in(),
                             ));
+                        }
+                        #[cfg(target_os = "macos")]
+                        "wecom_return" => {
+                            let guard = state_ref.wecom_proc.lock().unwrap();
+                            let running = guard.is_some();
+                            let enabled = mac_return_choice(
+                                state_ref.wecom_verified_return.load(Ordering::SeqCst),
+                                running,
+                            );
+                            state_ref.wecom_verified_return.store(enabled, Ordering::SeqCst);
+                            drop(guard);
+                            let _ = wecom_return_item.set_text(mac_return_label(enabled, running));
+                            let _ = wecom_return_item.set_enabled(!running);
                         }
                         #[cfg(target_os = "macos")]
                         "wecom_ax" => {
@@ -1258,6 +1324,19 @@ mod tests {
         }
         assert!(wecom_helper_usable(&helper));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mac_return_is_an_explicit_session_choice_and_requires_a_stopped_bridge() {
+        assert_eq!(mac_send_action(false), "button");
+        assert_eq!(mac_send_action(true), "verified_return");
+        assert!(!mac_return_choice(false, true));
+        assert!(mac_return_choice(true, true));
+        assert!(mac_return_choice(false, false));
+        assert!(!mac_return_choice(true, false));
+        assert!(mac_return_label(false, false).contains("已确认"));
+        assert!(mac_return_label(false, true).contains("停止本机桥"));
+        assert!(mac_return_label(true, false).contains("恢复"));
     }
 
     #[test]

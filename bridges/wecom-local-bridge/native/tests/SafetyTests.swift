@@ -11,8 +11,11 @@ final class Fixture: AxControls {
     var draft: String? = ""
     var wrongHeader = false
     var atBottom = true
+    var partial = false
+    var recentWindow = false
     var canSend = true
     var rows = [old, message]
+    var otherRows = [ParsedMessage(direction: "inbound", sender: "乙", text: "另一条", msgType: "text", timeText: "")]
     var log: [String] = []
     var blockReturn = false
     var ignoreReturn = false
@@ -38,11 +41,11 @@ final class Fixture: AxControls {
     func sample(_ target: AxTarget) -> AxObservation? {
         guard let actual = current else { return nil }
         onRead?()
-        return AxObservation(
+        let observation = AxObservation(
             target: actual, header: wrongHeader ? "甲@公司" : actual.name, atBottom: atBottom,
-            messages: actual == first
-                ? rows
-                : [ParsedMessage(direction: "inbound", sender: "乙", text: "另一条", msgType: "text", timeText: "")])
+            messages: actual == first ? rows : otherRows,
+            partial: partial)
+        return recentWindow ? observation.withRecentWindow() : observation
     }
     func write(_ text: String) -> Bool {
         log.append("write")
@@ -65,7 +68,374 @@ let baseline = AxObservation(target: first, header: "甲", atBottom: true, messa
 
 @main
 struct SafetyTests {
+    static func sendArgumentChecks() {
+        let base = ["send-verified", "甲", "--subtitle", "一组", "--context-id", "epoch",
+                    "--expected-tail", "tail", "--deadline-ms", "1000000"]
+        let dispatch = ["--recent-window", "--verified-return"]
+        precondition(validSendArguments(base))
+        precondition(validSendArguments(base + ["--current-only", "--recent-window"]))
+        precondition(validSendArguments(base + ["--dry-run", "--limit", "20"]))
+        precondition(validSendArguments(base + dispatch))
+        precondition(validSendArguments(base + ["--current-only"] + dispatch))
+        for bad in [
+            ["--verified-return"], ["--verified-return", "--recent-window"],
+            ["--recent-window", "--verified-return=true"], ["--limit", "--verified-return"],
+            dispatch + ["--current-only"], dispatch + ["--verified-return"],
+            ["--current-only", "--current-only"] + dispatch,
+            ["--dry-run"] + dispatch, ["--subtitle", "二组"] + dispatch,
+        ] {
+            precondition(!validSendArguments(base + bad), "invalid dispatch accepted")
+        }
+        for label in ["--verified-return", "--current-only", "--dry-run", "--recent-window", "--subtitle", "--context-id"] {
+            var named = base
+            named[1] = label
+            named[3] = label
+            precondition(validSendArguments(named))
+            precondition(verifiedOptionIndex(named, "--subtitle") == 2)
+            precondition(verifiedOptionIndex(named, "--context-id") == 4)
+            precondition(verifiedOptionIndex(named, "--verified-return") == nil)
+            precondition(verifiedOptionIndex(named, "--current-only") == nil)
+            precondition(verifiedOptionIndex(named, "--dry-run") == nil)
+            precondition(!recentWindowRequested(named))
+            precondition(validSendArguments(named + dispatch))
+            precondition(verifiedOptionIndex(named + dispatch, "--verified-return") == 11)
+        }
+    }
+
+    static func staleResizedTableChecks() {
+        // The old table can repaint its viewport before the newly selected
+        // conversation loads. Sender and time labels may already be different.
+        let sameBody = ParsedMessage(direction: "inbound", sender: "乙", text: "好", msgType: "text", timeText: "10:00")
+        for (prior, target, shortPrior, shortTarget) in [
+            ([sameBody, old, sameBody], [old, message], true, false),
+            ([sameBody, old, sameBody], [old, message], false, false),
+            ([sameBody], [old, message], false, false),
+            ([old, sameBody], [message, old, message], false, true),
+        ] {
+            let f = Fixture()
+            f.current = second
+            f.otherRows = prior
+            f.rows = target
+            f.recentWindow = true
+            f.onRead = { [unowned f] in f.partial = f.current == second ? shortPrior : shortTarget }
+            let trace = ReadDiagnostics()
+            precondition(guardedRead(f, first, currentOnly: false, restore: true, trace: trace) == nil,
+                         "repainted old table must not authorize a read")
+            precondition(trace.payload["observation_reason"] as? String == "stale_table")
+            precondition(f.current == second && f.log == ["select-甲", "select-乙"])
+            let proof = AxObservation(target: first, header: first.name, atBottom: true,
+                                      messages: target, partial: shortTarget).withRecentWindow().token
+            precondition(!proof.isEmpty)
+            f.log = []
+            let send = guardedSend(f, first, expectedTail: proof, text: "收到", dryRun: false)
+            precondition(send.state == "not_attempted" && f.log == ["select-甲"])
+        }
+        // Once genuinely different content appears, still demand two observations.
+        let f = Fixture()
+        f.current = second
+        f.otherRows = [sameBody, old, sameBody]
+        f.recentWindow = true
+        var reads = 0
+        f.onRead = { [unowned f] in
+            guard f.current == first else { return }
+            reads += 1
+            if reads > 2 { f.rows = [message, message] }
+        }
+        let read = guardedRead(f, first, currentOnly: false, restore: true)
+        precondition(read?.messages == [message, message] && reads == 4 && f.current == second)
+    }
+
+    static func passiveChecks() {
+        let context = localDigest([["synthetic", "epoch"]])
+        let args = ["read-passive", "甲", "--subtitle", "一组", "--probe-context", context, "--limit", "20"]
+        let request = PassiveReadRequest(args)!
+        precondition(PassiveReadRequest(args + ["--restore"]) == nil)
+        precondition(PassiveReadRequest(args + ["--verified-return"]) == nil)
+        for (index, wrong) in [(0, "read-verified"), (1, ""), (2, "--context-id"), (3, "--watch"),
+                               (4, "--context-id"), (5, "none"), (7, "0"), (7, "21")] {
+            var invalid = args
+            invalid[index] = wrong
+            precondition(PassiveReadRequest(invalid) == nil)
+        }
+        let row = WatchRow(name: "甲", subtitle: "一组", selected: true, unreadCount: 0, hasUnreadDot: false)
+        let other = WatchRow(name: "甲", subtitle: "二组", selected: false, unreadCount: 1, hasUnreadDot: false)
+        let extra = WatchRow(name: "乙", subtitle: "", selected: true, unreadCount: 0, hasUnreadDot: false)
+        precondition(request.matches(rows: [row], header: "甲"))
+        precondition(!request.matches(rows: [], header: "甲"))
+        precondition(!request.matches(rows: [row, other], header: "甲"))
+        precondition(!request.matches(rows: [row, extra], header: "甲"))
+        precondition(!request.matches(rows: [row], header: "乙"))
+        precondition(!request.matches(rows: [other], header: "甲"))
+        precondition(!request.matches(rows: [extra], header: "甲"))
+        let good = AxObservation(target: request.target, header: "甲", atBottom: true, messages: [old, message],
+                                 scope: .full)
+        var partial = good
+        partial.partial = true
+        let changed = AxObservation(target: request.target, header: "甲", atBottom: true, messages: [old],
+                                    scope: .full)
+        let scrolled = AxObservation(target: request.target, header: "甲", atBottom: false, messages: [message],
+                                     scope: .full)
+        let stale = AxObservation(target: first, header: "甲", atBottom: true, messages: [old, message], scope: .full)
+        for bad in [partial, changed, scrolled, stale] {
+            var samples = [good, bad]
+            precondition((try? request.verify(sample: { samples.removeFirst() }, pause: {})) == nil)
+        }
+        var reads = 0
+        var pauses = 0
+        let response = try! request.verify(sample: { reads += 1; return good }, pause: { pauses += 1 })
+        precondition(reads == 2 && pauses == 1)
+        precondition(Set(response.keys) == ["ok", "observe_only", "window_minimized", "probe_context_id",
+            "verified", "at_bottom", "chat_name", "active_header", "subtitle", "messages", "partial_window", "recent_window"])
+        precondition(response["probe_context_id"] as? String == context)
+        precondition(response["partial_window"] as? Bool == false && response["recent_window"] as? Bool == false)
+        precondition(JSONSerialization.isValidJSONObject(response))
+        let marker = ParsedMessage(direction: "inbound", sender: "甲", text: "[图片]", msgType: "image",
+                                   timeText: "", inlineMarker: "[图片]")
+        let recent = AxObservation(target: request.target, header: "甲", atBottom: true,
+                                   messages: [marker, old, message], scope: .recent)
+        let short = try! request.verify(sample: { recent }, pause: {})
+        let bubbles = short["messages"] as! [[String: String]]
+        precondition(short["recent_window"] as? Bool == true && Set(short.keys) == Set(response.keys))
+        precondition(bubbles.count == 3 && bubbles.allSatisfy {
+            Set($0.keys) == ["direction", "sender", "text", "msg_type", "time_text"]
+        })
+        for reason in ["scope", "time", "marker", "opaque", "gap", "legacy"] {
+            var bad = recent
+            switch reason {
+            case "scope": bad.scope = .full
+            case "time": bad.messages[2] = ParsedMessage(direction: "inbound", sender: "甲", text: "好",
+                                                         msgType: "text", timeText: "09:00")
+            case "marker": bad.messages[0].inlineMarker = "[表情]"
+            case "opaque": bad.messages[0].inlineMarker = nil
+            case "gap": bad.messages.removeFirst()
+            default: bad.scope = .legacy
+            }
+            var samples = [recent, bad]
+            do {
+                _ = try request.verify(sample: { samples.removeFirst() }, pause: {})
+                preconditionFailure("accepted invalid passive sample: \(reason)")
+            } catch let error as PassiveReadError {
+                precondition(error == (["scope", "time", "marker"].contains(reason) ? .unstable : .incomplete))
+            } catch { preconditionFailure("unexpected passive error") }
+        }
+    }
+
+    static func suffixChecks() {
+        for command in ["read-verified", "send-verified"] {
+            precondition(recentWindowRequested([command, "甲", "--subtitle", "组", "--recent-window"]))
+            precondition(!recentWindowRequested([command, "--recent-window", "--subtitle", "--recent-window"]))
+        }
+        precondition(!recentWindowRequested(["chats", "--limit", "60", "--recent-window"]))
+        var tail = MessageTail()
+        tail.time = "10:00"
+        tail.rows = [old]
+        precondition(!tail.cutBeforeUnreadable(allowed: false, rowsAfter: 5))
+        precondition(tail.cutBeforeUnreadable(allowed: true, rowsAfter: 5))
+        precondition(tail.partial && tail.time.isEmpty && tail.rows.isEmpty)
+        tail.rows += [message, old]
+        tail.time = "11:30"
+        precondition(tail.cutBeforeUnreadable(allowed: true, rowsAfter: 2))
+        tail.rows += [message, message]
+        let suffix = tail.window(limit: 20)!
+        precondition(suffix.partial && suffix.rows.count == 2 && tail.time.isEmpty)
+        precondition(!tail.cutBeforeUnreadable(allowed: true, rowsAfter: 0))
+        precondition(tail.window(limit: 20) == nil)
+        let f = Fixture()
+        f.partial = true
+        let read = guardedRead(f, first, currentOnly: true, restore: true)
+        precondition(read?.partial == true && read?.token == "")
+        precondition(f.send() == "not_attempted" && f.log.isEmpty)
+
+        func view(_ rows: [ParsedMessage], broken: Bool) -> AxObservation {
+            AxObservation(target: first, header: first.name, atBottom: true, messages: rows,
+                          partial: broken).withRecentWindow()
+        }
+        let full = view([old, message, old, message], broken: false)
+        let recent = view([old, message, old, message], broken: true)
+        precondition(full.scope == .full && full.messages.count == 4)
+        precondition(recent.scope == .recent && recent.messages.count == 3 && !recent.partial)
+        precondition(recent.token.count == 64 && recent.token != full.token)
+        precondition(recent.token != view([message, old, message], broken: false).token)
+        precondition(full.matching(token: recent.token)?.scope == .recent)
+        precondition(recent.matching(token: full.token) == nil)
+        let unknown = ParsedMessage(direction: "unknown", sender: "甲", text: "?", msgType: "text", timeText: "")
+        let attachment = ParsedMessage(direction: "inbound", sender: "甲", text: "[图片]", msgType: "image", timeText: "")
+        var inline = attachment
+        inline.inlineMarker = inlineAttachmentMarker("\u{fffc}", textArea: true)
+        precondition(inline.inlineMarker != nil)
+        precondition(inlineAttachmentMarker("\u{fffc}", textArea: false) == nil)
+        precondition(inlineAttachmentMarker("\u{fffc}\u{fffc}", textArea: true) == nil)
+        precondition(inlineAttachmentMarker("普通文本", textArea: true) == nil)
+        let marked = view([old, inline, old, message], broken: true)
+        precondition(marked.scope == .recent && !marked.token.isEmpty)
+        var changed = inline
+        changed.inlineMarker = inlineAttachmentMarker("[图片]", textArea: true)
+        precondition(marked.token != view([changed, old, message], broken: true).token)
+        precondition(view([old, message, old], broken: true).confirms(previous: marked, text: "收到"))
+        precondition(view([attachment, old, message], broken: true).token.isEmpty)
+        precondition(view([message, inline, message], broken: true).token.isEmpty)
+        precondition(view([old, message, inline], broken: true).token.isEmpty)
+        let initial = view([message], broken: false)
+        precondition(!initial.partial && !initial.token.isEmpty)
+        precondition(view([message, old], broken: false).confirms(previous: initial, text: "收到"))
+        for rows in [[old, message], [unknown, old, message], [old, attachment, message], [message, old, unknown]] {
+            let incomplete = view(rows, broken: true)
+            precondition(incomplete.partial && incomplete.token.isEmpty)
+        }
+        for broken in [true, false] {
+            let echo = view([old, message, old, message, old], broken: broken)
+            precondition(echo.confirms(previous: recent, text: "收到"))
+        }
+        precondition(!view([message, old], broken: false).confirms(previous: recent, text: "收到"))
+        precondition(!view([message, message, old], broken: false).confirms(previous: recent, text: "收到"))
+        // A wider echo must account for the third old bubble too if exposed.
+        precondition(!view([old, old, message, old], broken: false).confirms(previous: recent, text: "收到"))
+        precondition(view([inline, old, message, old], broken: false).confirms(previous: marked, text: "收到"))
+        precondition(!view([changed, old, message, old], broken: false).confirms(previous: marked, text: "收到"))
+        let recentUI = Fixture()
+        recentUI.recentWindow = true
+        recentUI.partial = true
+        recentUI.rows = [old, message, old, message]
+        recentUI.afterPress = { [unowned recentUI] in
+            recentUI.partial = false
+            recentUI.rows.append(old)
+        }
+        precondition(guardedSend(recentUI, first, expectedTail: recent.token, text: "收到", dryRun: false).state == "local_visible")
+        precondition(recentUI.log == ["write", "press"])
+        let unstable = Fixture()
+        unstable.recentWindow = true
+        unstable.partial = true
+        unstable.rows = [old, message, old, message]
+        unstable.onRead = { [unowned unstable] in unstable.rows.append(unstable.rows.count % 2 == 0 ? old : message) }
+        precondition(guardedRead(unstable, first, currentOnly: true, restore: false) == nil && unstable.log.isEmpty)
+        precondition(guardedRead(unstable, second, currentOnly: false, restore: true) == nil && unstable.log.isEmpty)
+        let partialAnchor = Fixture()
+        partialAnchor.recentWindow = true
+        partialAnchor.partial = true
+        precondition(guardedRead(partialAnchor, second, currentOnly: false, restore: true) == nil && partialAnchor.log.isEmpty)
+        for current in ["wider", "narrower", "lost_echo", "changed_echo"] {
+            let f = Fixture()
+            f.recentWindow = true
+            f.rows = [old, message, old, message]
+            f.preparing = { [unowned f] in if current == "narrower" { f.partial = true } }
+            f.afterPress = { [unowned f] in
+                if current == "lost_echo" { f.rows = [message, old] }
+                else if current == "changed_echo" { f.rows = [old, old, message, old] }
+                else { f.rows.append(old) }
+            }
+            let expected = current == "narrower" ? full.token : recent.token
+            let result = guardedSend(f, first, expectedTail: expected, text: "收到", dryRun: false)
+            if current == "narrower" {
+                precondition(result.state == "not_attempted" && f.log.isEmpty)
+            } else {
+                precondition(result.state == (current == "wider" ? "local_visible" : "unknown"))
+                precondition(f.log == ["write", "press"])
+            }
+        }
+    }
+
+    static func watchChecks() {
+        for title in ["发送", "Send", "SEND", "发送(Enter)"] {
+            precondition(isSendControlLabel(title))
+        }
+        for title in ["", "转发", "发送文件", "发送给", "发送 ", "Send later"] {
+            precondition(!isSendControlLabel(title))
+        }
+        precondition(isSendHint("发送消息") && isSendHint("Send Message"))
+        precondition(!isSendHint("发送文件") && !isSendHint("Send to"))
+        precondition(sendShortcutKind(character: "\r", virtualKey: nil, modifiers: 8) == "return")
+        precondition(sendShortcutKind(character: "", virtualKey: 36, modifiers: 0) == "command_return")
+        precondition(sendShortcutKind(character: "", virtualKey: 76, modifiers: 12) == "control_return")
+        precondition(sendShortcutKind(character: "x", virtualKey: nil, modifiers: 0) == "other")
+        precondition(sendShortcutKind(character: "", virtualKey: nil, modifiers: nil) == "unknown")
+        // A taller icon-only navigation rail can sit left of the actual sidebar.
+        let nav = SidebarEvidence(textRows: 0, layeredRows: 0, selectedRows: 0, rightPane: true)
+        let chat = SidebarEvidence(textRows: 8, layeredRows: 7, selectedRows: 1, rightPane: true)
+        let messages = SidebarEvidence(textRows: 6, layeredRows: 3, selectedRows: 0, rightPane: false)
+        let offscreen = SidebarEvidence(textRows: 8, layeredRows: 8, selectedRows: 0, rightPane: true)
+        let selectedOnly = SidebarEvidence(textRows: 1, layeredRows: 0, selectedRows: 1, rightPane: false)
+        let singleLine = SidebarEvidence(textRows: 8, layeredRows: 0, selectedRows: 1, rightPane: true)
+        precondition(sidebarIndex([nav, chat, messages]) == 1)
+        precondition(sidebarIndex([offscreen, nav]) == 0)
+        precondition(sidebarIndex([chat, chat]) == nil)
+        precondition(sidebarIndex([selectedOnly]) == nil)
+        precondition(sidebarIndex([offscreen, singleLine]) == nil)
+        precondition(sidebarIndex([offscreen, singleLine, chat]) == 2)
+        precondition(sidebarIndex([nav, messages]) == nil)
+        precondition(sidebarIndex([nav]) == nil)
+        precondition(sidebarIndex([]) == nil)
+        let args = ["chats", "--limit", "60", "--watch"]
+        precondition(isMinimizedWatch(args, minimized: true))
+        precondition(!isMinimizedWatch(args, minimized: false))
+        precondition(!isMinimizedWatch(["chats"], minimized: true))
+        for other in ["status", "inspect", "read-verified", "send-verified"] {
+            precondition(!isMinimizedWatch([other, "--watch"], minimized: true))
+        }
+        let row = CGRect(x: 8, y: 12, width: 292, height: 60)
+        precondition(watchHeaderFrame(CGRect(x: 65, y: 20, width: 85, height: 18), row: row))
+        for box in [CGRect(x: 65, y: 44, width: 85, height: 18), row, .zero, .null] {
+            precondition(!watchHeaderFrame(box, row: row))
+        }
+        let probe = localDigest([["test", "pid", "start", "window"]])
+        let empty = minimizedWatchSnapshot(probe: probe, rows: nil)
+        precondition(empty["chat_list_found"] as? Bool == false)
+        precondition((empty["chats"] as? [[String: Any]])?.isEmpty == true)
+        let item = WatchRow(name: "甲", subtitle: "一组", selected: true, unreadCount: 2, hasUnreadDot: false)
+        let result = minimizedWatchSnapshot(probe: probe, rows: [item])
+        precondition(Set(result.keys) == ["ok", "window_minimized", "observe_only", "probe_context_id", "chat_list_found", "chats"])
+        for key in ["ok", "window_minimized", "observe_only", "chat_list_found"] {
+            precondition(result[key] as? Bool == true)
+        }
+        precondition(result["probe_context_id"] as? String == probe)
+        let rows = result["chats"] as! [[String: Any]]
+        precondition(rows.count == 1 && Set(rows[0].keys) == ["name", "subtitle", "selected", "unread_count", "has_unread_dot"])
+        precondition(rows[0]["name"] as? String == "甲" && rows[0]["unread_count"] as? Int == 2)
+        precondition(JSONSerialization.isValidJSONObject(result))
+
+        func state(_ rows: [(String, Bool)], _ header: String = "甲", _ input: WatchComposer = .empty, _ messages: Bool = true) -> String {
+            watchAnchorState(rows, header: header, composer: input, hasMessages: messages)
+        }
+        let active = [("甲", true)]
+        precondition(state([("甲", false)]) == "no_selection")
+        precondition(state(active + [("乙", true)]) == "ambiguous")
+        precondition(state(active + [("甲", false)]) == "ambiguous")
+        precondition(state(active, "") == "unverified")
+        precondition(state(active, "甲", .missing) == "no_composer")
+        precondition(state(active, "甲", .draft) == "draft")
+        precondition(state(active, "甲", .unknown) == "unverified")
+        precondition(state(active, "甲", .empty, false) == "no_messages")
+        precondition(state(active) == "ready")
+        for draft in [nil, "合成草稿"] as [String?] {
+            let f = Fixture()
+            f.draft = draft
+            let trace = ReadDiagnostics()
+            precondition(guardedRead(f, second, currentOnly: false, restore: true, trace: trace) == nil && f.log.isEmpty)
+            precondition(trace.payload["observation_stage"] as? String == "original_leave")
+            precondition(trace.payload["observation_reason"] as? String == (draft == nil ? "no_composer" : "draft"))
+            precondition(!String(describing: trace.payload).contains("合成草稿"))
+            precondition(guardedRead(f, first, currentOnly: true, restore: false) != nil && f.log.isEmpty)
+        }
+        let wrong = Fixture()
+        wrong.atBottom = false
+        let trace = ReadDiagnostics()
+        precondition(guardedRead(wrong, second, currentOnly: false, restore: true, trace: trace) == nil)
+        precondition(wrong.log.isEmpty && trace.payload["observation_stage"] as? String == "original_messages")
+        precondition(trace.payload["observation_reason"] as? String == "not_at_bottom")
+        let failed = Fixture()
+        failed.current = second
+        failed.rows = []
+        precondition(guardedRead(failed, first, currentOnly: false, restore: true, trace: trace) == nil)
+        precondition(trace.payload["observation_stage"] as? String == "target_messages")
+        precondition(trace.payload["restore_verified"] as? Bool == true && failed.current == second)
+        precondition(JSONSerialization.isValidJSONObject(trace.payload))
+    }
+
     static func main() {
+        sendArgumentChecks()
+        staleResizedTableChecks()
+        watchChecks()
+        suffixChecks()
+        passiveChecks()
         // TC-826. A second process can have no windows at all. A failed
         // enumeration must not be conflated with a successful empty list.
         precondition(readableWeComIndex([["企业微信","浮窗"],[]], writing: false) == 0)
@@ -118,15 +488,15 @@ struct SafetyTests {
         var tail = MessageTail()
         tail.time = "12:30"
         tail.rows = [old]
-        precondition(!tail.cutBeforeUnreadable(allowPartial: false))
-        precondition(tail.cutBeforeUnreadable(allowPartial: true))
+        precondition(!tail.cutBeforeUnreadable(allowed: false, rowsAfter: 1))
+        precondition(tail.cutBeforeUnreadable(allowed: true, rowsAfter: 1))
         precondition(tail.time.isEmpty && tail.rows.isEmpty && tail.partial)
         precondition(tail.window(limit: 20) == nil)
         tail.rows.append(message)
         let partial = tail.window(limit: 20)!
         let obs = AxObservation(target: first, header: first.name, atBottom: true, messages: partial.rows, partial: partial.partial)
         precondition(obs.valid(for: first) && obs.messages.count == 1 && obs.token.isEmpty)
-        precondition(tail.cutBeforeUnreadable(allowPartial: true) && tail.window(limit: 20) == nil)
+        precondition(tail.cutBeforeUnreadable(allowed: true, rowsAfter: 1) && tail.window(limit: 20) == nil)
         // TC-830. One clipped row and two inline timestamp/header rows
         // observed with WeCom 5.0.16. These are synthetic texts.
         let view = CGRect(x: 0, y: 0, width: 1415, height: 793)
@@ -213,12 +583,26 @@ struct SafetyTests {
         dry.current = second
         precondition(dry.send(dry: true) == "dry_run" && dry.log.isEmpty)
         precondition(guardedRead(dry, first, currentOnly: true, restore: true) == nil && dry.log.isEmpty)
+        for (only, selected, actions) in [
+            (true, false, [String]()), (true, true, ["write", "press"]),
+            (false, false, ["select-甲", "write", "press"]),
+        ] {
+            let f = Fixture()
+            f.current = selected ? first : second
+            f.afterPress = { [unowned f] in f.rows.append(old) }
+            let result = guardedSend(f, first, expectedTail: baseline, text: "收到", dryRun: false, currentOnly: only)
+            precondition(result.state == (actions.isEmpty ? "not_attempted" : "local_visible"))
+            precondition(f.log == actions)
+        }
         for refused in [true, false] {
             let f = Fixture()
             f.current = second
             f.blockReturn = refused
             f.ignoreReturn = !refused
-            precondition(guardedRead(f, first, currentOnly: false, restore: true) == nil)
+            let trace = ReadDiagnostics()
+            precondition(guardedRead(f, first, currentOnly: false, restore: true, trace: trace) == nil)
+            precondition(trace.payload["observation_stage"] as? String == "restore")
+            precondition(trace.payload["restore_verified"] as? Bool == false)
             precondition(f.log == ["select-甲", "select-乙"])
         }
         for takeover in ["active", "draft", "user", "none"] {

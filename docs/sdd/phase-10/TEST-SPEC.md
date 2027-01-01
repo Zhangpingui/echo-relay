@@ -1,0 +1,35 @@
+# Phase 10 · 验收方法
+
+## 回归矩阵
+
+| 用例 | 需求 | 可观察的通过条件 | 测试入口 |
+| --- | --- | --- | --- |
+| TC-1001 | FR-10.1、SEC-10.2 | 相同身份重启保留档案。新进程、同名、不同部门、并发重绑、已有独立授权或未决发送不得悄悄获得旧权限。 | 服务端 `wecom-rebind.test.ts`、网页 `wecom-continuity.test.ts` |
+| TC-1002 | FR-10.3 | 同一选中会话最小化后可被动记录，输入框和选择均不变。其他会话只记提示，无法核对时等还原。 | 桥 `minimized-intake.test.ts`、`phase10-native.test.ts`，原生安全测试 |
+| TC-1003 | FR-10.4 | 手机清除未读、重启、断连、旧页重绘、短暂重名、红点延迟和多轮中断均不能产生重复自动发送。已确认缺口不能被旧检查点反复重建。 | 桥 `continuity.test.ts`、`continuity-conflicts.test.ts` |
+| TC-1004 | FR-10.4、SEC-10.5 | 新绑定的单聊仅允许主动补入一次。旧页面、失效命令和过时提醒均被拒绝。中断与主动补入的来信必须留待人工。 | 服务端 `wecom-review.test.ts`、`wecom-recovered-replay.test.ts` |
+| TC-1005 | SEC-10.5 | 模型运行、缓冲、审批、发送交接时重新核对。暂停不消耗待办。草稿、人工抢先回复、新来信和结果未知阻断重复动作。 | 服务端 `wecom-continuity.test.ts`，桥 `phase7-*.test.ts`、`selected-only.test.ts`，网页 `workbench-flow.test.ts` |
+| TC-1006 | FR-10.6 | 安装后两个 WebView 正常加载。随包服务和桥通过本地 WebSocket 完成模拟控件的补读、批准、自动回复与重绑。重启后无重复出站。 | `scripts/test-installed-desktop.mjs`、`scripts/test-installed-wecom.mjs` |
+
+## 复验
+
+在干净目录按根目录 README 安装 Node.js 24 和所需原生工具后运行以下命令。
+
+```sh
+npm ci
+npm run build
+npm run typecheck
+npm test
+npm run test:security
+npm run smoke
+cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/Cargo.toml
+```
+
+桌面端另运行 `npm run desktop:web`、`npm run desktop:prepare` 和 `cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml`。在 GitHub Actions 的桌面工作流选同一提交，核对两个 Mac 架构的 DMG 以及 Windows x64 的 NSIS、MSI 各自的安装、启动、双窗口载入、重启与隔离卸载日志。常规 CI 与桌面工作流均应检查实际提交号。
+
+## 真机与隔离验收的区别
+
+- 安装测试使用临时数据库、独立令牌和回环模型。企微测试替换原生窗口控件，其余使用包内模块。OneBot 有独立本地对端。通过这些测试不能声称任何真实联系人已收到消息。
+- 真机先确认窗口、权限、进程、目标唯一性和收件范围。最小化前后检查选中行、窗口状态、是否被唤醒、是否拿到正文或仅拿到提示。测试样本与未核对缺口分别统计。
+- 真实收发仅在获准的测试会话执行。人工批准和白名单自动各验证一次，记录触发原因、发送前条件、外发预留、对应气泡、重复扫描和人工接管。未等到指定来信就标记未测。未核实对端时只能写本机回显。
+- 发现窗口不可读、重名、人工操作或结果未知时立即停止外发。禁止用重发、替换联系人、伪造新来信或静默降低权限要求补齐验收记录。

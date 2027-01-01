@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   formatReplyWithDisclosure,
   type Channel,
@@ -35,6 +35,7 @@ import {
   approveAction,
   cancelBufferAction,
   getAction,
+  getWeComLocalDiagnostics,
   polishAction,
   promoteWorkStatement,
   refreshWorkForAction,
@@ -53,12 +54,16 @@ import {
   RELATION_LABELS,
   formatTime,
   isActiveAction,
+  weComSendHold,
+  type WeComDeliveryReport,
 } from "@/lib/labels";
 
 interface WorkbenchViewProps {
   actions: PendingAction[];
   contacts: Contact[];
   channels: Channel[];
+  weComDiagnostics?: WeComDeliveryReport | null;
+  onRefreshWeCom?: () => Promise<WeComDeliveryReport | null>;
   settings: SystemSettings | null;
   workItems?: WorkItem[];
   onRefreshWorkDashboard?: () => Promise<void>;
@@ -116,6 +121,8 @@ export function WorkbenchView({
   actions,
   contacts,
   channels,
+  weComDiagnostics = null,
+  onRefreshWeCom,
   settings,
   workItems = [],
   onRefreshWorkDashboard,
@@ -237,6 +244,8 @@ export function WorkbenchView({
     }
     return null;
   }, [actions, fallbackActionId, selectedActionId]);
+  const localHold = selectedAction?.channelId === "wecom-local" ? weComSendHold(weComDiagnostics, selectedAction) : null;
+  const activePreflight = useRef<string | null>(null);
 
   // Expand reasoning automatically ONLY for L3 / failed & auto-scroll to newest message like native IM
   useEffect(() => {
@@ -253,7 +262,7 @@ export function WorkbenchView({
 
   useEffect(() => {
     setConfirmedApproval(null);
-  }, [selectedAction?.id]);
+  }, [selectedAction?.id, localHold]);
 
   const getEditorState = (action: PendingAction): ActionEditorState => {
     const existing = editorMap[action.id];
@@ -481,6 +490,18 @@ export function WorkbenchView({
     setConfirmedApproval(null);
     setSubmittingSendId(action.id);
     try {
+      if (action.channelId === "wecom-local") {
+        // Check the selected action again before approval. A tab switch or a
+        // change to the reviewed text/recipient invalidates the pending click.
+        activePreflight.current = confirmationKey;
+        const latest = await (onRefreshWeCom ? onRefreshWeCom() : getWeComLocalDiagnostics(action.id)).catch(() => null);
+        const hold = weComSendHold(latest, action);
+        if (hold || activePreflight.current !== confirmationKey) {
+          onNotify(hold ?? "收件人或草稿状态已变化，请重新核对。", "info");
+          return;
+        }
+        activePreflight.current = null;
+      }
       const res = await approveAction(action.id, {
         finalText,
         polishTag: polishTag || undefined,
@@ -649,6 +670,16 @@ export function WorkbenchView({
       tooltip: `发送时自动附带「${tag}」，草稿里不用手打`,
     };
   }, [selectedAction, selectedEditor?.text, settings]);
+
+  const draftText = selectedEditor?.text ?? "";
+  const formattedReply = settings
+    ? formatReplyWithDisclosure(draftText, settings, "human_approved")
+    : { text: draftText.trim(), disclosureApplied: false };
+  const confirmationKey = selectedAction ? approvalKey(selectedAction, selectedContact, formattedReply.text) : "";
+  const channelHold = selectedChannel ? channelSendHold(selectedChannel) : null;
+  useLayoutEffect(() => () => {
+    activePreflight.current = null;
+  }, [confirmationKey, selectedAction?.status, selectedAction?.riskLevel, waitingForSimulation, channelHold, localHold]);
 
   if (waitingForSimulation) {
     return (
@@ -899,10 +930,6 @@ export function WorkbenchView({
     selectedAction.toolTrace.length > 0;
 
   const isSimulation = selectedChannel?.platform === "simulator";
-  const formattedReply = settings
-    ? formatReplyWithDisclosure(selectedEditor.text, settings, "human_approved")
-    : { text: selectedEditor.text.trim(), disclosureApplied: false };
-  const confirmationKey = approvalKey(selectedAction, selectedContact, formattedReply.text);
   const confirmed = confirmedApproval === confirmationKey;
   const checkingStatus = awaitingStatus.has(selectedAction.id);
   const cancellingBuffer = cancellingBufferId === selectedAction.id;
@@ -919,7 +946,7 @@ export function WorkbenchView({
     !selectedContact || !selectedChannel ? "联系人或通道信息未加载，请同步服务端状态" :
     binding === "history" ? "历史记录仅可参考，请在联系人页绑定当前企微会话" :
     unresolvedRecipient ? "重名联系人尚未区分，请先在联系人页分别填写并保存区分备注" :
-    channelSendHold(selectedChannel) ??
+    channelHold ?? localHold ??
     (binding === "bound" && !formattedReply.disclosureApplied && formattedReply.text
       ? "企微本机回复需要在设置中启用全部回复的助手代回标识" : null);
   const canUseDraft = !draftBusy && !awaitingCancellation && formattedReply.text.length > 0 &&
@@ -950,6 +977,11 @@ export function WorkbenchView({
       {/* 2. Spacious Centered Reading Canvas */}
       <div className="flex-1 overflow-y-auto px-6 py-6">
         <div className="mx-auto max-w-[740px] space-y-6">
+          {selectedIsEditable && selectedAction.policyHits.some((hit) => hit.code === "WECOM_RECOVERED") && (
+            <div role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12.5px] text-amber-900">
+              {POLICY_HIT_LABELS.WECOM_RECOVERED}。请先查看企微原会话，确认是否已经回复。
+            </div>
+          )}
           {/* L1 Auto-Buffer Countdown Strip */}
           {selectedAction.status === "buffering" &&
             (() => {
@@ -1375,6 +1407,10 @@ export function WorkbenchView({
                 <span>{sendHold}，暂时无法直接发送。</span>
                 {(binding === "history" || unresolvedRecipient) && onGoToContacts && (
                   <button type="button" className="shrink-0 font-medium underline" onClick={onGoToContacts}>查看联系人</button>
+                )}
+                {sendHold === localHold && onRefreshWeCom && (
+                  <button type="button" disabled={draftBusy} className="shrink-0 font-medium underline"
+                    onClick={() => void onRefreshWeCom()}>刷新状态</button>
                 )}
                 {selectedAction.status === "pending" && !unresolvedRecipient && binding !== "history" && (
                   <button

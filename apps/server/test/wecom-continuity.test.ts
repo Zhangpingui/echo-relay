@@ -1,0 +1,305 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { it, type TestContext } from "node:test";
+import { buildServer } from "../src/app.js";
+import { NativeAxWeComTransport, WeComLocalBridge } from "../../../bridges/wecom-local-bridge/src/index.js";
+import { SyntheticAx, chat } from "../../../bridges/wecom-local-bridge/test/synthetic-ax.js";
+
+async function fixture(t: TestContext) {
+  const token = randomUUID(),
+    bridgeToken = randomUUID();
+  const srv = await buildServer({
+    seedDemoData: false,
+    debounceMs: 0,
+    bridgeToken,
+    desktopSessionToken: token,
+    l1BufferMsOverride: 60_000,
+    orchestratorOptions: {
+      drafter: async () => ({
+        executionPath: "workflow",
+        toolTrace: [],
+        draftCandidates: ["收到"],
+        confidence: 0.99,
+        uncertaintyReason: "",
+        citations: [],
+        maxTurnsExceeded: false,
+      }),
+    },
+  });
+  srv.repo.updateSettings({ presenceMode: "away", quietHoursEnabled: false, globalKillSwitch: false });
+  const base = await srv.app.listen({ host: "127.0.0.1", port: 0 });
+  const ax = new SyntheticAx();
+  ax.onSend = async () => ({
+    ok: true,
+    delivery_state: "local_visible",
+    external_sent_id: "fixture-" + randomUUID(),
+  });
+  const view = { paused: false, anchor: "ready" };
+  const transport = new NativeAxWeComTransport({
+    stateDbPath: ":memory:",
+    dryRun: false,
+    ownerMode: () => "standalone",
+    execRunner: async (args, ms, stdin) => {
+      if (args[0] === "status")
+        return {
+          ok: true,
+          running: true,
+          window_found: true,
+          ax_trusted: true,
+          window_minimized: view.paused,
+        };
+      if (view.paused)
+        return args.includes("--watch")
+          ? {
+              ok: true,
+              observe_only: true,
+              window_minimized: true,
+              probe_context_id: ax.context,
+              chats: ax.chats.map(({ preview, ...rest }) => rest),
+              chat_list_found: true,
+            }
+          : { ok: false };
+      const result = await ax.runner(args, ms, stdin);
+      return args[0] === "chats" ? { ...result, anchor_state: view.anchor } : result;
+    },
+  });
+  const ws = new WeComLocalBridge({
+    transport,
+    bridgeToken,
+    serverUrl: base.replace("http:", "ws:") + "/ws/bridge/wecom-local",
+  });
+  t.after(async () => {
+    await ws.disconnect();
+    transport.close();
+    await srv.close();
+  });
+  await ws.connect();
+  const api = async (path: string, payload?: unknown, expected = 200) => {
+    const res = await fetch(base + "/api/v1/" + path, {
+      method: payload ? "POST" : "GET",
+      headers: {
+        Authorization: "Bearer " + token,
+        ...(payload ? { "Content-Type": "application/json" } : {}),
+      },
+      body: payload ? JSON.stringify(payload) : undefined,
+    });
+    const json = (await res.json()) as any;
+    assert.equal(res.status, expected, JSON.stringify(json));
+    return json;
+  };
+  const list = () => api("channels/wecom-local/live-chats");
+  const bind = async (id: string, from?: string) => {
+    return api("channels/wecom-local/bind", {
+      externalId: id,
+      displayName: "小甲",
+      disambiguationHint: "一组",
+      replyMode: "auto",
+      autoWhitelist: true,
+      ...(from ? { rebindFromContactId: from, confirmIdentity: true } : {}),
+    });
+  };
+  const initial = await bind((await list()).chats[0].externalId);
+  return { srv, ws, ax, view, api, list, bind, initial, transport };
+}
+
+it("an authenticated recovered event requires approval, then a fresh event is eligible again", async (t) => {
+  const { srv, ws, ax, view, api, initial, transport } = await fixture(t);
+  view.paused = true;
+  ax.arrive("下午好");
+  assert.equal(await ws.pollOnce(), 0);
+  assert.equal(srv.repo.listMessages().length, 0);
+  view.paused = false;
+  ax.chats[0].unread_count = 0;
+  assert.equal(await ws.pollOnce(), 1);
+  const [m] = srv.repo.listMessages();
+  assert.equal(m.rawMeta.wecom_recovered, true);
+  const [a] = srv.repo.listPendingActions();
+  assert.equal(a.status, "pending");
+  assert.ok(a.policyHits.some((h) => h.code === "WECOM_RECOVERED"));
+  await srv.orchestrator.autoSendBufferedAction(a.id);
+  assert.equal(ax.writes.length, 0);
+  const sent = await api("actions/" + a.id + "/approve", { finalText: "已核对收到" });
+  assert.equal(sent.action.status, "approved");
+  assert.equal(ax.writes.length, 1);
+  await api("actions/" + a.id + "/approve", { finalText: "重复" }, 409);
+  assert.equal(await ws.pollOnce(), 0);
+  ax.arrive("你好");
+  assert.equal(await ws.pollOnce(), 1);
+  const [fresh] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(fresh);
+  await srv.orchestrator.autoSendBufferedAction(fresh.id);
+  assert.equal(srv.repo.getPendingActionById(fresh.id, false)?.status, "auto_sent");
+  assert.equal(ax.writes.length, 2);
+  assert.ok(ax.writes.every((s) => s.includes("助手代回")));
+  assert.equal(transport.pendingInbound().length, 0);
+});
+
+it("approval diagnostics check only the requested current trigger without invoking the native UI", async (t) => {
+  const { srv, ws, ax, api, view, initial, list } = await fixture(t);
+  ax.chats[0].selected = true;
+  ax.chats.push(chat("小乙"));
+  await ws.pollOnce();
+  view.paused = true;
+  ax.chats[1].unread_count = 2;
+  await ws.pollOnce();
+  view.paused = false;
+  ax.chats.pop();
+  await ws.pollOnce();
+  ax.arrive("你好");
+  await ws.pollOnce();
+  await list();
+  const [a] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(a);
+  const diagnostics = "channels/wecom-local/diagnostics";
+  const check = () => api(diagnostics + "?approvalActionId=" + a.id);
+  const count = ax.calls.length;
+  const report = await check();
+  assert.equal(report.axHealth.continuity.offscreen, 1);
+  assert.deepEqual(report.approvalCheck, { actionId: a.id, updatedAt: a.updatedAt, ready: true });
+  assert.equal((await api(diagnostics)).approvalCheck, undefined);
+  assert.equal((await api(diagnostics + "?approvalActionId=missing")).approvalCheck.ready, false);
+  await api(
+    "channels/wecom-local/review",
+    { kind: "check_approval", externalId: initial.contact.externalId, trigger: a.triggerExternalMsgId },
+    400,
+  );
+  assert.equal(ax.calls.length, count);
+  view.paused = true;
+  await ws.pollOnce();
+  assert.equal((await check()).approvalCheck.ready, false);
+  view.paused = false;
+  await ws.pollOnce();
+  await list();
+  const held = srv.repo.getPendingActionById(a.id, false)!;
+  assert.equal(held.status, "pending");
+  assert.deepEqual((await check()).approvalCheck, { actionId: a.id, updatedAt: held.updatedAt, ready: true });
+  ax.arrive("本人先回", "outbound");
+  await ws.pollOnce();
+  assert.equal((await check()).approvalCheck.ready, false);
+  assert.equal(ax.writes.length, 0);
+});
+
+it("a manual draft in the client interrupts automatic replies and preserves unsubmitted approvals", async (t) => {
+  const { srv, ws, ax, api, view, initial, list } = await fixture(t);
+  ax.chats[0].selected = true;
+  await ws.pollOnce();
+  ax.arrive("你好");
+  await ws.pollOnce();
+  const [a] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(a);
+  view.anchor = "draft";
+  await ws.pollOnce();
+  await list();
+  assert.equal(srv.repo.getPendingActionById(a.id, false)?.status, "pending");
+  assert.equal(
+    (await api("channels/wecom-local/diagnostics?approvalActionId=" + a.id)).approvalCheck.ready,
+    false,
+  );
+  await api("actions/" + a.id + "/approve", { finalText: "我还在写" }, 409);
+  ax.arrive("第二条");
+  await ws.pollOnce();
+  assert.equal(srv.repo.listBufferingActions(initial.contact.id).length, 0);
+  assert.equal(ax.writes.length, 0);
+});
+
+it("a lost transport leaves an unsubmitted manual action intact", async (t) => {
+  const { srv, ws, ax, api, initial } = await fixture(t);
+  ax.arrive("你好");
+  await ws.pollOnce();
+  const [a] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(a);
+  await ws.disconnect();
+  for (let i = 0; i < 100 && srv.bridgeGateway.isConnected("wecom-local"); i++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(srv.bridgeGateway.isConnected("wecom-local"), false);
+  const denied = await api("actions/" + a.id + "/approve", { finalText: "确认一下" }, 409);
+  assert.equal(denied.errorCode, "AX_BRIDGE_OFFLINE");
+  assert.equal(srv.repo.getPendingActionById(a.id, false)?.status, "pending");
+  assert.equal(ax.writes.length, 0);
+});
+
+it("minimize revokes the picker proof even with an open bridge; identity remains an explicit choice", async (t) => {
+  const { srv, ws, ax, view, api, initial, list, bind } = await fixture(t);
+  const old = initial.contact;
+  assert.ok(srv.bridgeGateway.getVerifiedLiveBinding(old.externalId));
+  view.paused = true;
+  await ws.pollOnce();
+  // An authenticated round trip is a barrier after the preceding heartbeat.
+  const denied = await ws
+    .forwardInboundMessage({
+      type: "message.received",
+      event_id: "evt_axm_bad",
+      external_msg_id: "axm_bad",
+      direction: "inbound",
+      contact: { external_id: "ax2_bad", display_name: "模拟", disambiguation_hint: "" },
+      chat_type: "direct",
+      sender_name: "模拟",
+      msg_type: "text",
+      content: "模拟",
+      timestamp: new Date().toISOString(),
+      meta: { source: "wecom_native_ax" },
+    })
+    .then(
+      () => false,
+      () => true,
+    );
+  assert.equal(denied, true);
+  assert.equal(srv.bridgeGateway.getAxHealth()?.continuity?.phase, "paused");
+  assert.equal(srv.bridgeGateway.getVerifiedLiveBinding(old.externalId), null);
+  await api(
+    "channels/wecom-local/bind",
+    {
+      externalId: old.externalId,
+      displayName: "小甲",
+      disambiguationHint: "一组",
+      replyMode: "auto",
+      autoWhitelist: true,
+    },
+    409,
+  );
+  view.paused = false;
+  ax.chats = [chat("小乙")];
+  await ws.pollOnce();
+  ax.chats = [chat()];
+  const current = (await list()).chats[0];
+  assert.notEqual(current.externalId, old.externalId);
+  assert.equal(current.autoWhitelist, false);
+  const next = await bind(current.externalId, old.id);
+  assert.equal(initial.profileId, next.profileId);
+  assert.equal(srv.repo.getContactById(old.id)?.autoWhitelist, false);
+  assert.equal(next.contact.autoWhitelist, true);
+});
+
+it("a paused window cancels pending countdowns and declines approval without consuming the action", async (t) => {
+  const { srv, ws, ax, view, api, initial, list } = await fixture(t);
+  ax.arrive("你好");
+  assert.equal(await ws.pollOnce(), 1);
+  const [fresh] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(fresh);
+  view.paused = true;
+  await ws.pollOnce();
+  await list();
+  assert.equal(srv.bridgeGateway.getAxHealth()?.continuity?.phase, "paused");
+  assert.equal(srv.repo.getPendingActionById(fresh.id, false)?.status, "pending");
+  const res = await api("actions/" + fresh.id + "/approve", { finalText: "暂未发送" }, 409);
+  assert.equal(res.errorCode, "AX_WINDOW_MINIMIZED");
+  assert.equal(srv.repo.getPendingActionById(fresh.id, false)?.status, "pending");
+  assert.deepEqual(ax.writes, []);
+  view.paused = false;
+  ax.chats[0].unread_count = 0;
+  await ws.pollOnce();
+  await list();
+  // The badge has cleared but no normal read has yet proved the old tail.
+  const waiting = await api("actions/" + fresh.id + "/approve", { finalText: "暂未核对" });
+  assert.equal(waiting.errorCode, "AX_APPROVAL_WAITING");
+  assert.equal(srv.repo.getPendingActionById(fresh.id, false)?.status, "pending");
+  assert.deepEqual(ax.writes, []);
+  ax.chats[0].selected = true;
+  await ws.pollOnce();
+  await list();
+  const approved = await api("actions/" + fresh.id + "/approve", { finalText: "已核对" });
+  assert.equal(approved.action.status, "approved");
+  assert.equal(ax.writes.length, 1);
+  await api("actions/" + fresh.id + "/approve", { finalText: "请勿重复" }, 409);
+  assert.equal(ax.writes.length, 1);
+});

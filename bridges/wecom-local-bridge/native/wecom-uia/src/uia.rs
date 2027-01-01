@@ -8,7 +8,11 @@ mod imp {
         image_bubble_side, inline_time_label, is_main_wecom_title, is_time_like_text,
         is_unread_dot, local_digest, readable_composer, readable_wecom_index, sidebar_row_visible,
         standalone_image_allowed, status_reads_window, unique_main_window_index, AxControls,
-        AxObservation, AxTarget, MessageTail, ParsedMessage, Rect,
+        is_minimized_watch, minimized_watch_snapshot, sidebar_index, watch_anchor_state,
+        watch_header_frame, AxObservation, AxTarget, MessageTail, ParsedMessage, Rect,
+        inline_attachment_marker, recent_window_requested, ObservationScope, SidebarEvidence,
+        valid_send_arguments, verified_option_index, BottomIssue, BottomProof, PassiveReadRequest,
+        WatchComposer, WatchRow,
     };
     use crate::win_guard::{
         capture_only_enabled, check_uipi_accessible, current_tick_ms, parent_connected,
@@ -34,7 +38,11 @@ mod imp {
         UIA_ButtonControlTypeId, UIA_DataGridControlTypeId, UIA_DocumentControlTypeId,
         UIA_EditControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_ListControlTypeId,
         UIA_SelectionItemPatternId, UIA_TextControlTypeId, UIA_TreeControlTypeId,
-        UIA_ValuePatternId,
+        IUIAutomationTextPattern, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+        UIA_TextPatternId, UIA_ValuePatternId,
+        IUIAutomationGridPattern, IUIAutomationScrollPattern, UIA_GridPatternId, UIA_ScrollPatternId,
+        UIA_IsGridPatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
+        UIA_PositionInSetPropertyId, UIA_SizeOfSetPropertyId, UIA_PROPERTY_ID,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
@@ -175,6 +183,7 @@ mod imp {
     fn unique_main_wxwork_window(
         candidates: &[WeComWindowCandidate],
         writing: bool,
+        watch: bool,
     ) -> Option<WeComWindowCandidate> {
         let mut by_pid: BTreeMap<u32, Vec<&WeComWindowCandidate>> = BTreeMap::new();
         for c in candidates {
@@ -200,14 +209,21 @@ mod imp {
         let titles: Vec<String> = wins.iter().map(|w| w.title.clone()).collect();
         let win_idx = unique_main_window_index(&titles)?;
         let chosen = wins[win_idx];
-        if chosen.frame.is_null_or_empty() {
+        if chosen.frame.is_null_or_empty() && !(watch && chosen.minimized) {
             return None;
         }
         Some((*chosen).clone())
     }
 
     fn compute_context_id(win: &WeComWindowCandidate) -> Option<String> {
-        if win.minimized || !is_main_wecom_title(&win.title) {
+        if win.minimized {
+            return None;
+        }
+        probe_context_id(win)
+    }
+
+    fn probe_context_id(win: &WeComWindowCandidate) -> Option<String> {
+        if !is_main_wecom_title(&win.title) {
             return None;
         }
         let digest = local_digest(&[vec![
@@ -221,6 +237,19 @@ mod imp {
         } else {
             Some(digest)
         }
+    }
+
+    fn watch_window_unchanged(win: &WeComWindowCandidate, epoch: &str) -> bool {
+        let live = discover_wxwork();
+        let Some(current) = unique_main_wxwork_window(&live.visible_windows, false, true) else {
+            return false;
+        };
+        current.hwnd == win.hwnd
+            && current.minimized == win.minimized
+            && (current.frame == win.frame
+                || (win.minimized && current.frame.is_null_or_empty() && win.frame.is_null_or_empty()))
+            && probe_context_id(&current).as_deref() == Some(epoch)
+            && live.all_pids.iter().all(|&pid| check_uipi_accessible(pid))
     }
 
     fn rect_of(el: &IUIAutomationElement) -> Option<Rect> {
@@ -268,6 +297,18 @@ mod imp {
         out
     }
 
+    // A failed item lookup may hide a duplicate name or a message between
+    // two visible bubbles. Strict observations require the entire sequence.
+    fn checked_children(
+        uia: &IUIAutomation,
+        el: &IUIAutomationElement,
+    ) -> Option<Vec<IUIAutomationElement>> {
+        let condition = unsafe { uia.CreateTrueCondition() }.ok()?;
+        let children = unsafe { el.FindAll(TreeScope_Children, &condition) }.ok()?;
+        let len = unsafe { children.Length() }.ok()?;
+        (0..len).map(|i| unsafe { children.GetElement(i) }.ok()).collect()
+    }
+
     fn is_list_control(ct: i32) -> bool {
         ct == UIA_ListControlTypeId.0
             || ct == UIA_TreeControlTypeId.0
@@ -309,6 +350,76 @@ mod imp {
         }
     }
 
+    fn row_selection_state(row: &IUIAutomationElement) -> Option<bool> {
+        unsafe {
+            row.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                .ok()
+                .and_then(|p| p.CurrentIsSelected().ok())
+                .map(|b| b.as_bool())
+        }
+    }
+
+    fn row_selected(row: &IUIAutomationElement) -> bool {
+        row_selection_state(row).unwrap_or(false)
+    }
+
+    // Sample only roles and positions, never labels or values, while
+    // distinguishing an icon rail from two-line conversation rows.
+    fn sidebar_evidence(
+        uia: &IUIAutomation,
+        list: &PaneContainer,
+        clip: Rect,
+        right_pane: bool,
+    ) -> SidebarEvidence {
+        fn labels(
+            uia: &IUIAutomation,
+            node: &IUIAutomationElement,
+            depth: usize,
+            row: Rect,
+            positions: &mut Vec<f64>,
+        ) {
+            if depth > 5 {
+                return;
+            }
+            let ct = control_type_of(node);
+            if ct == UIA_TextControlTypeId.0 || ct == UIA_EditControlTypeId.0
+                || ct == UIA_DocumentControlTypeId.0
+            {
+                if let Some(rect) = rect_of(node).filter(|r| row.intersects(*r)) {
+                    positions.push(rect.min_y());
+                }
+                return;
+            }
+            for child in children_of(uia, node) {
+                labels(uia, &child, depth + 1, row, positions);
+            }
+        }
+        let rows = children_of(uia, &list.element);
+        let mut evidence = SidebarEvidence {
+            text_rows: 0,
+            layered_rows: 0,
+            selected_rows: rows.iter().filter(|r| row_selected(r)).count(),
+            right_pane,
+        };
+        for (row, frame) in rows.iter()
+            .filter_map(|r| rect_of(r).map(|frame| (r, frame)))
+            .filter(|(_, frame)| sidebar_row_visible(*frame, clip))
+            .take(8)
+        {
+            let mut positions = Vec::new();
+            labels(uia, row, 0, frame, &mut positions);
+            if !positions.is_empty() {
+                evidence.text_rows += 1;
+                let first = positions.iter().copied().fold(f64::INFINITY, f64::min);
+                let last = positions.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                if last - first > 8.0 {
+                    evidence.layered_rows += 1;
+                }
+            }
+        }
+        evidence
+    }
+
     fn find_chat_list_container(
         uia: &IUIAutomation,
         root: &IUIAutomationElement,
@@ -317,18 +428,25 @@ mod imp {
         let mut lists = Vec::new();
         collect_list_containers(uia, root, 0, 10, &mut lists);
         let left_boundary = win_frame.min_x() + win_frame.width * 0.45;
-        let mut left: Vec<PaneContainer> = lists
-            .into_iter()
-            .filter(|c| c.frame.min_x() < left_boundary && c.frame.width <= win_frame.width * 0.48)
-            .collect();
-        left.sort_by(|a, b| {
-            b.frame
-                .height
-                .partial_cmp(&a.frame.height)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.row_count.cmp(&a.row_count))
-        });
-        left.into_iter().next()
+        let mut left = Vec::new();
+        let mut evidence = Vec::new();
+        for (index, pane) in lists.iter().enumerate() {
+            let clip = pane.frame.intersection(win_frame);
+            if clip.is_null_or_empty() || clip.min_x() >= left_boundary
+                || clip.width > win_frame.width * 0.48
+            {
+                continue;
+            }
+            let right = lists.iter().any(|p| {
+                p.frame.min_x() >= clip.max_x() - 15.0 && p.frame.width >= 240.0
+                    && p.frame.intersects(win_frame) && p.frame.max_y() > clip.min_y()
+                    && p.frame.min_y() < clip.max_y()
+            });
+            left.push(index);
+            evidence.push(sidebar_evidence(uia, pane, clip, right));
+        }
+        let index = left[sidebar_index(&evidence)?];
+        Some(lists.swap_remove(index))
     }
 
     fn find_message_list_container(
@@ -336,6 +454,16 @@ mod imp {
         root: &IUIAutomationElement,
         win_frame: Rect,
         chat_list: Option<&PaneContainer>,
+    ) -> Option<PaneContainer> {
+        message_pane(uia, root, win_frame, chat_list, false)
+    }
+
+    fn message_pane(
+        uia: &IUIAutomation,
+        root: &IUIAutomationElement,
+        win_frame: Rect,
+        chat_list: Option<&PaneContainer>,
+        require_unique: bool,
     ) -> Option<PaneContainer> {
         let mut lists = Vec::new();
         collect_list_containers(uia, root, 0, 10, &mut lists);
@@ -347,6 +475,9 @@ mod imp {
             .into_iter()
             .filter(|c| c.frame.min_x() >= min_right_x && c.frame.width >= 240.0)
             .collect();
+        if require_unique && right.len() != 1 {
+            return None;
+        }
         right.sort_by(|a, b| {
             b.frame
                 .area()
@@ -368,11 +499,15 @@ mod imp {
         depth: usize,
         max_depth: usize,
         out: &mut Vec<TextNode>,
-    ) {
+        strict: bool,
+    ) -> Option<()> {
         if depth > max_depth {
-            return;
+            return (!strict).then_some(());
         }
         let ct = control_type_of(root);
+        if strict && ct == 0 {
+            return None;
+        }
         let frame = rect_of(root).unwrap_or(Rect::NULL);
         if ct == UIA_TextControlTypeId.0
             || ct == UIA_EditControlTypeId.0
@@ -387,6 +522,9 @@ mod imp {
             } else {
                 name_t.to_string()
             };
+            if strict && text.is_empty() {
+                return None;
+            }
             if !text.is_empty() {
                 out.push(TextNode {
                     text,
@@ -405,9 +543,11 @@ mod imp {
                 });
             }
         }
-        for child in children_of(uia, root) {
-            collect_text_nodes(uia, &child, depth + 1, max_depth, out);
+        let children = if strict { checked_children(uia, root)? } else { children_of(uia, root) };
+        for child in children {
+            collect_text_nodes(uia, &child, depth + 1, max_depth, out, strict)?;
         }
+        Some(())
     }
 
     fn parse_unread_badge(s: &str) -> Option<i64> {
@@ -449,6 +589,16 @@ mod imp {
         win_frame: Rect,
         chat_list: Option<&PaneContainer>,
     ) -> String {
+        read_chat_header(uia, root, win_frame, chat_list, false)
+    }
+
+    fn read_chat_header(
+        uia: &IUIAutomation,
+        root: &IUIAutomationElement,
+        win_frame: Rect,
+        chat_list: Option<&PaneContainer>,
+        static_only: bool,
+    ) -> String {
         let min_x = chat_list
             .map(|c| c.frame.max_x())
             .unwrap_or(win_frame.min_x() + win_frame.width * 0.25)
@@ -463,13 +613,16 @@ mod imp {
             min_x: f64,
             win_top: f64,
             max_y: f64,
+            static_only: bool,
             out: &mut Vec<TextNode>,
         ) {
             if depth > 7 {
                 return;
             }
             let ct = control_type_of(el);
-            if is_list_control(ct) {
+            if is_list_control(ct)
+                || (static_only && (ct == UIA_EditControlTypeId.0 || ct == UIA_DocumentControlTypeId.0))
+            {
                 return;
             }
             if ct == UIA_TextControlTypeId.0 || ct == UIA_EditControlTypeId.0 {
@@ -492,11 +645,11 @@ mod imp {
                 }
             }
             for child in children_of(uia, el) {
-                walk(uia, &child, depth + 1, min_x, win_top, max_y, out);
+                walk(uia, &child, depth + 1, min_x, win_top, max_y, static_only, out);
             }
         }
 
-        walk(uia, root, 0, min_x, win_frame.min_y(), max_y, &mut texts);
+        walk(uia, root, 0, min_x, win_frame.min_y(), max_y, static_only, &mut texts);
         texts.sort_by(|a, b| {
             if (a.frame.min_y() - b.frame.min_y()).abs() > 8.0 {
                 a.frame
@@ -513,12 +666,15 @@ mod imp {
         texts.into_iter().next().map(|n| n.text).unwrap_or_default()
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum ComposerMode { Read, Write, Metadata }
+
     fn find_composer(
         uia: &IUIAutomation,
         root: &IUIAutomationElement,
         win_frame: Rect,
         chat_list: Option<&PaneContainer>,
-        for_write: bool,
+        mode: ComposerMode,
     ) -> Option<IUIAutomationElement> {
         let min_x = chat_list
             .map(|c| c.frame.max_x())
@@ -533,7 +689,7 @@ mod imp {
             depth: usize,
             min_x: f64,
             min_y: f64,
-            for_write: bool,
+            mode: ComposerMode,
             out: &mut Vec<IUIAutomationElement>,
         ) {
             if depth > 12 {
@@ -558,7 +714,8 @@ mod imp {
                                     .map(|b| b.as_bool())
                                     .unwrap_or(true)
                             };
-                            let readable = unsafe { pat.CurrentValue().is_ok() };
+                            let for_write = mode == ComposerMode::Write;
+                            let readable = mode == ComposerMode::Metadata || unsafe { pat.CurrentValue().is_ok() };
                             let enabled = is_enabled_of(el);
                             if readable_composer(
                                 enabled,
@@ -575,15 +732,39 @@ mod imp {
                 }
             }
             for child in children_of(uia, el) {
-                walk(uia, &child, depth + 1, min_x, min_y, for_write, out);
+                walk(uia, &child, depth + 1, min_x, min_y, mode, out);
             }
         }
 
-        walk(uia, root, 0, min_x, min_y, for_write, &mut found);
+        walk(uia, root, 0, min_x, min_y, mode, &mut found);
         if found.len() == 1 {
             found.into_iter().next()
         } else {
             None
+        }
+    }
+
+    // Compare endpoints without reading or returning the user's draft.
+    fn watch_composer(
+        uia: &IUIAutomation,
+        root: &IUIAutomationElement,
+        frame: Rect,
+        list: &PaneContainer,
+    ) -> WatchComposer {
+        let Some(field) = find_composer(uia, root, frame, Some(list), ComposerMode::Metadata) else {
+            return WatchComposer::Missing;
+        };
+        let endpoints = unsafe {
+            field.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+                .and_then(|pat| pat.DocumentRange())
+                .and_then(|range| range.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start, &range, TextPatternRangeEndpoint_End,
+                ))
+        };
+        match endpoints {
+            Ok(0) => WatchComposer::Empty,
+            Ok(n) if n < 0 => WatchComposer::Draft,
+            _ => WatchComposer::Unknown,
         }
     }
 
@@ -658,6 +839,124 @@ mod imp {
         selected: bool,
     }
 
+    // Keep this separate from parse_chat_rows: no row name fallback, values,
+    // combined accessibility labels or second-line previews are read here.
+    fn watch_sidebar_rows(
+        uia: &IUIAutomation,
+        list: &PaneContainer,
+        win_frame: Rect,
+        limit: usize,
+    ) -> Vec<WatchRow> {
+        sidebar_metadata(uia, list, win_frame, limit, false).unwrap_or_default()
+    }
+
+    fn sidebar_metadata(
+        uia: &IUIAutomation,
+        list: &PaneContainer,
+        win_frame: Rect,
+        limit: usize,
+        strict: bool,
+    ) -> Option<Vec<WatchRow>> {
+        #[derive(Default)]
+        struct Header {
+            labels: Vec<(Rect, String)>,
+            unread: i64,
+            dot: bool,
+        }
+
+        fn walk(
+            uia: &IUIAutomation,
+            node: &IUIAutomationElement,
+            depth: usize,
+            frame: Rect,
+            header: &mut Header,
+            strict: bool,
+        ) -> Option<()> {
+            if depth > 8 {
+                return (!strict).then_some(());
+            }
+            let ct = control_type_of(node);
+            if strict && ct == 0 {
+                return None;
+            }
+            let is_text = ct == UIA_TextControlTypeId.0;
+            if is_text || ct == UIA_ButtonControlTypeId.0 || ct == UIA_ImageControlTypeId.0 {
+                let Some(b) = rect_of(node) else { return (!strict || !is_text).then_some(()) };
+                if !watch_header_frame(b, frame) || (!is_text && b.width >= 46.0) {
+                    return Some(());
+                }
+                let raw = name_of(node);
+                if raw.contains(['\r', '\n']) || (is_text && raw.trim().is_empty()) {
+                    return (!strict || !is_text).then_some(());
+                }
+                let text = raw.trim();
+                if let Some(count) = parse_unread_badge(text).filter(|_| b.width < 46.0) {
+                    header.unread = header.unread.max(count);
+                } else if ct == UIA_ButtonControlTypeId.0
+                    && is_unread_dot(b.min_x() - frame.min_x(), b.width, b.height, text)
+                {
+                    header.dot = true;
+                } else if is_text && !text.is_empty() && !is_time_like_text(text) {
+                    header.labels.push((b, text.to_string()));
+                }
+                return Some(());
+            }
+            let children = if strict { checked_children(uia, node)? } else { children_of(uia, node) };
+            for child in children {
+                walk(uia, &child, depth + 1, frame, header, strict)?;
+            }
+            Some(())
+        }
+
+        let clip = list.frame.intersection(win_frame);
+        let mut out = Vec::new();
+        let rows = if strict { checked_children(uia, &list.element)? } else { children_of(uia, &list.element) };
+        if strict && rows.len() != list.row_count {
+            return None;
+        }
+        for row in rows {
+            if !strict && out.len() >= limit {
+                break;
+            }
+            let Some(frame) = rect_of(&row) else {
+                if strict { return None; }
+                continue;
+            };
+            if !sidebar_row_visible(frame, clip) {
+                continue;
+            }
+            if out.len() >= limit { return None; }
+            let selected = if strict { row_selection_state(&row)? } else { row_selected(&row) };
+            let children = if strict {
+                checked_children(uia, &row)?
+            } else {
+                children_of(uia, &row)
+            };
+            let mut header = Header::default();
+            for child in children {
+                walk(uia, &child, 0, frame, &mut header, strict)?;
+            }
+            header.labels.sort_by(|a, b| a.0.min_x().total_cmp(&b.0.min_x()));
+            let mut labels = header.labels.into_iter();
+            let Some((rect, name)) = labels.next() else {
+                if strict { return None; }
+                continue;
+            };
+            let subtitle = labels
+                .find(|(r, t)| (r.min_y() - rect.min_y()).abs() <= 8.0 && t.chars().count() <= 24)
+                .map(|(_, t)| t)
+                .unwrap_or_default();
+            out.push(WatchRow {
+                name,
+                subtitle,
+                selected,
+                unread_count: header.unread,
+                has_unread_dot: header.dot,
+            });
+        }
+        Some(out)
+    }
+
     fn parse_chat_rows(
         uia: &IUIAutomation,
         chat_list: &PaneContainer,
@@ -679,18 +978,10 @@ mod imp {
             if !sidebar_row_visible(row_frame, clip) {
                 continue;
             }
-            let selected = unsafe {
-                row.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
-                    UIA_SelectionItemPatternId,
-                )
-                .ok()
-                .and_then(|p| p.CurrentIsSelected().ok())
-                .map(|b| b.as_bool())
-                .unwrap_or(false)
-            };
+            let selected = row_selected(&row);
 
             let mut nodes = Vec::new();
-            collect_text_nodes(uia, &row, 0, 8, &mut nodes);
+            let _ = collect_text_nodes(uia, &row, 0, 8, &mut nodes, false);
             nodes.sort_by(|a, b| {
                 if (a.frame.min_y() - b.frame.min_y()).abs() > 8.0 {
                     a.frame
@@ -835,6 +1126,162 @@ mod imp {
         "text"
     }
 
+    // Ignore provider defaults. A failed COM call, a missing property and a
+    // genuine "unsupported" boolean must not be used interchangeably.
+    fn pattern_available(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<bool> {
+        let value = unsafe { element.GetCurrentPropertyValueEx(id, true) }.ok()?;
+        let raw = unsafe { value.as_raw().Anonymous.Anonymous };
+        if raw.vt != windows::core::imp::VT_BOOL {
+            return None;
+        }
+        match unsafe { raw.Anonymous.boolVal } {
+            -1 => Some(true),
+            0 => Some(false),
+            _ => None,
+        }
+    }
+
+    fn set_property(element: &IUIAutomationElement, id: UIA_PROPERTY_ID) -> Option<i32> {
+        let value = unsafe { element.GetCurrentPropertyValueEx(id, true) }.ok()?;
+        let raw = unsafe { value.as_raw().Anonymous.Anonymous };
+        (raw.vt == windows::core::imp::VT_I4).then(|| unsafe { raw.Anonymous.lVal })
+    }
+
+    fn bottom_proof(
+        pane: &IUIAutomationElement, rows: &[IUIAutomationElement],
+    ) -> Result<BottomProof, BottomIssue> {
+        use BottomIssue::{CountUnverified, InvalidScroll, PatternUnavailable};
+        let scroll_proof = || {
+            let scroll: IUIAutomationScrollPattern = unsafe { pane.GetCurrentPatternAs(UIA_ScrollPatternId) }
+                .map_err(|_| PatternUnavailable)?;
+            let vertical = unsafe { scroll.CurrentVerticallyScrollable() }.map_err(|_| InvalidScroll)?;
+            let position = unsafe { scroll.CurrentVerticalScrollPercent() }.map_err(|_| InvalidScroll)?;
+            let view = unsafe { scroll.CurrentVerticalViewSize() }.map_err(|_| InvalidScroll)?;
+            BottomProof::scroll(rows.len(), vertical.0, position, view)
+        };
+        // Only a definitive absence of ScrollPattern can take this path.
+        // Do not fetch or realize an offscreen cell to discover its position.
+        let set_proof = || {
+            let grid_count = if pattern_available(pane, UIA_IsGridPatternAvailablePropertyId).ok_or(PatternUnavailable)? {
+                let grid: IUIAutomationGridPattern = unsafe { pane.GetCurrentPatternAs(UIA_GridPatternId) }
+                    .map_err(|_| CountUnverified)?;
+                Some(unsafe { grid.CurrentRowCount() }.map_err(|_| CountUnverified)?)
+            } else {
+                None
+            };
+            let positions = rows.iter().map(|row| Some((
+                set_property(row, UIA_PositionInSetPropertyId)?,
+                set_property(row, UIA_SizeOfSetPropertyId)?,
+            )));
+            BottomProof::complete_set(rows.len(), grid_count, positions)
+        };
+        BottomProof::from_provider(
+            pattern_available(pane, UIA_IsScrollPatternAvailablePropertyId), scroll_proof, set_proof,
+        )
+    }
+
+    struct BottomSample {
+        pane: IUIAutomationElement,
+        frame: Rect,
+        last: IUIAutomationElement,
+        end: Rect,
+        proof: BottomProof,
+    }
+
+    #[derive(Default)]
+    struct BottomCheck {
+        previous: Option<BottomSample>,
+        issue: Option<BottomIssue>,
+        passive: bool,
+    }
+
+    impl BottomCheck {
+        fn inspect(
+            &self, uia: &IUIAutomation, pane: &PaneContainer, window: Rect, stable: bool,
+        ) -> Result<(BottomSample, Vec<IUIAutomationElement>), BottomIssue> {
+            use BottomIssue::{BottomChanged, LastRowClipped, RowsUnavailable};
+            let frame = rect_of(&pane.element).ok_or(RowsUnavailable)?;
+            let rows = checked_children(uia, &pane.element).ok_or(RowsUnavailable)?;
+            if frame != pane.frame || rows.len() != pane.row_count {
+                return Err(BottomChanged);
+            }
+            let last = rows.last().ok_or(RowsUnavailable)?;
+            let proof = bottom_proof(&pane.element, &rows)?;
+            let end = rect_of(last).ok_or(LastRowClipped)?;
+            if !frame.intersection(window).contains_rect(end) {
+                return Err(LastRowClipped);
+            }
+            if let Some(prior) = &self.previous {
+                let same_pane = unsafe { uia.CompareElements(&prior.pane, &pane.element) }
+                    .is_ok_and(|b| b.as_bool());
+                let same_end = prior.frame == frame && prior.end == end
+                    && unsafe { uia.CompareElements(&prior.last, last) }.is_ok_and(|b| b.as_bool());
+                prior.proof.recheck(proof, same_pane, same_end, stable || self.passive)?;
+            } else if stable {
+                return Err(BottomChanged);
+            }
+            let snapshot = BottomSample { pane: pane.element.clone(), frame, last: last.clone(), end, proof };
+            Ok((snapshot, rows))
+        }
+
+        fn observe(
+            &mut self, uia: &IUIAutomation, pane: &PaneContainer, window: Rect, stable: bool,
+        ) -> Option<Vec<IUIAutomationElement>> {
+            // A later repaint in the same command cannot erase a failed proof.
+            if self.issue.is_some() {
+                return None;
+            }
+            match self.inspect(uia, pane, window, stable) {
+                Ok((sample, rows)) => {
+                    self.previous = Some(sample);
+                    Some(rows)
+                }
+                Err(reason) => {
+                    self.issue = Some(reason);
+                    None
+                }
+            }
+        }
+
+        fn confirm(
+            &mut self, uia: &IUIAutomation, root: &IUIAutomationElement, frame: Rect, list: &PaneContainer,
+        ) -> bool {
+            let Some(pane) = message_pane(uia, root, frame, Some(list), true) else {
+                self.issue.get_or_insert(BottomIssue::SourceChanged);
+                return false;
+            };
+            self.observe(uia, &pane, frame, true).is_some()
+        }
+
+        fn failure(&self, mut result: (Value, i32)) -> (Value, i32) {
+            if let Some(issue) = self.issue {
+                issue.annotate(&mut result.0);
+            }
+            result
+        }
+    }
+
+    // A lone clock may be wrapped by a row/cell. Any sibling (including an
+    // unlabelled attachment) means the row cannot be treated as a divider.
+    fn single_static_clock(uia: &IUIAutomation, row: &IUIAutomationElement) -> bool {
+        let mut node = row.clone();
+        for _ in 0..=9 {
+            let Some(children) = checked_children(uia, &node) else { return false };
+            let ct = control_type_of(&node);
+            if ct == UIA_TextControlTypeId.0 {
+                return children.is_empty();
+            }
+            if ct == 0 || ct == UIA_EditControlTypeId.0 || ct == UIA_DocumentControlTypeId.0
+                || ct == UIA_ButtonControlTypeId.0 || ct == UIA_ImageControlTypeId.0
+            {
+                return false;
+            }
+            let [child] = children.as_slice() else { return false };
+            node = child.clone();
+        }
+        false
+    }
+
     fn parse_messages(
         uia: &IUIAutomation,
         message_list: &PaneContainer,
@@ -842,28 +1289,30 @@ mod imp {
         chat_name: &str,
         limit: usize,
         allow_partial: bool,
+        recent_window: bool,
+        bottom: &mut BottomCheck,
     ) -> Option<(Vec<ParsedMessage>, bool)> {
         let clip = message_list.frame.intersection(win_frame);
-        if clip.is_null_or_empty() {
-            return None;
-        }
-        let all_rows = children_of(uia, &message_list.element);
-        let last_all = all_rows.last()?;
-        let last_all_frame = rect_of(last_all)?;
-        if !clip.intersects(last_all_frame) || last_all_frame.max_y() > clip.max_y() + 2.0 {
-            return None;
-        }
+        let all_rows = bottom.observe(uia, message_list, win_frame, false)?;
 
         let visible: Vec<&IUIAutomationElement> = all_rows
             .iter()
             .filter(|r| rect_of(r).map(|f| clip.intersects(f)).unwrap_or(false))
             .collect();
+        if visible.is_empty() || !all_rows[all_rows.len() - visible.len()..]
+            .iter()
+            .zip(visible.iter())
+            .all(|(actual, seen)| std::ptr::eq(actual, *seen))
+        {
+            bottom.issue = Some(BottomIssue::RowsUnavailable);
+            return None;
+        }
         let start = visible.len().saturating_sub(limit + 10);
         let mut tail = MessageTail::new();
 
-        for row in &visible[start..] {
+        let accept_row = |row: &IUIAutomationElement, tail: &mut MessageTail, rows_after: usize| -> Option<()> {
             let mut nodes = Vec::new();
-            collect_text_nodes(uia, row, 0, 9, &mut nodes);
+            collect_text_nodes(uia, row, 0, 9, &mut nodes, recent_window)?;
             let mut parts: Vec<TextNode> = nodes
                 .into_iter()
                 .filter(|n| {
@@ -885,6 +1334,12 @@ mod imp {
                     })
             });
 
+            if recent_window {
+                let frame = rect_of(row)?;
+                if !clip.contains_rect(frame) || parts.iter().any(|p| !frame.contains_rect(p.frame)) {
+                    return None;
+                }
+            }
             let clock_only = parts.len() == 1
                 && parts[0].control_type == UIA_TextControlTypeId.0
                 && classify_bubble(parts[0].frame, clip, &parts[0].text) == "divider";
@@ -929,8 +1384,9 @@ mod imp {
                         text: "[图片]".to_string(),
                         msg_type: "image".to_string(),
                         time_text: tail.time.clone(),
+                        inline_marker: None,
                     });
-                    continue;
+                    return Some(());
                 }
             }
 
@@ -962,21 +1418,33 @@ mod imp {
                 let row_name = name_of(row);
                 let desc = row_name.trim();
                 if is_time_like_text(desc) {
+                    if recent_window && !checked_children(uia, row)?.is_empty() {
+                        return None;
+                    }
                     tail.time = desc.to_string();
-                    continue;
+                    return Some(());
                 }
-                if !desc.is_empty() || !tail.cut_before_unreadable(allow_partial) {
+                if !desc.is_empty() || !tail.cut_before_unreadable(allow_partial, rows_after) {
                     return None;
                 }
-                continue;
+                return Some(());
             };
 
             let primary_frame = parts[pidx].frame;
             let primary_text = parts[pidx].text.clone();
+            let inline_marker = inline_attachment_marker(
+                &primary_text,
+                recent_window && parts.len() == 1
+                    && (parts[pidx].control_type == UIA_EditControlTypeId.0
+                        || parts[pidx].control_type == UIA_DocumentControlTypeId.0),
+            );
             let direction = classify_bubble(primary_frame, clip, &primary_text);
             if parts.len() == 1 && direction == "divider" {
+                if recent_window && (!clock_only || !single_static_clock(uia, row)) {
+                    return None;
+                }
                 tail.time = primary_text;
-                continue;
+                return Some(());
             }
             if direction != "inbound" && direction != "outbound" {
                 return None;
@@ -1016,10 +1484,88 @@ mod imp {
                 msg_type: infer_media_type(&norm_text, only_att).to_string(),
                 text: norm_text,
                 time_text: tail.time.clone(),
+                inline_marker,
             });
+            Some(())
+        };
+        for (index, row) in visible[start..].iter().enumerate() {
+            let rows_after = visible.len() - start - index - 1;
+            if accept_row(row, &mut tail, rows_after).is_none()
+                && !tail.cut_before_unreadable(recent_window, rows_after)
+            {
+                return None;
+            }
         }
 
         tail.window(limit)
+    }
+
+    fn read_passive(
+        uia: &IUIAutomation,
+        win: &WeComWindowCandidate,
+        root: &IUIAutomationElement,
+        request: &PassiveReadRequest,
+        bottom: &mut BottomCheck,
+    ) -> Result<Value, &'static str> {
+        request.check_window(win.minimized, probe_context_id(win).as_deref())?;
+        // GetWindowRect may describe only a minimized icon. Require a real,
+        // stable UIA viewport, never an inferred position or restored window.
+        let frame = rect_of(root).ok_or("AX_PASSIVE_SIDEBAR_UNAVAILABLE")?;
+        let unchanged = || {
+            (unsafe { root.CurrentProcessId().ok() }) == Some(win.pid as i32)
+                && (unsafe { root.CurrentNativeWindowHandle().ok() }) == Some(win.hwnd)
+                && rect_of(root) == Some(frame)
+                && watch_window_unchanged(win, &request.target.context)
+        };
+        let confirm_current = || {
+            if !unchanged() {
+                return Err("AX_CONTEXT_CHANGED");
+            }
+            let list = find_chat_list_container(uia, root, frame)
+                .ok_or("AX_PASSIVE_SIDEBAR_UNAVAILABLE")?;
+            let rows = sidebar_metadata(uia, &list, frame, 200, true)
+                .filter(|rows| !rows.is_empty())
+                .ok_or("AX_PASSIVE_SIDEBAR_UNAVAILABLE")?;
+            let header = read_chat_header(uia, root, frame, Some(&list), true);
+            if !request.matches(&rows, &header) {
+                return Err("AX_PASSIVE_SELECTION_UNVERIFIED");
+            }
+            if !unchanged() {
+                return Err("AX_CONTEXT_CHANGED");
+            }
+            Ok(list)
+        };
+        request.verify(|| {
+            let list = confirm_current()?;
+            let Some(pane) = message_pane(uia, root, frame, Some(&list), true) else {
+                bottom.issue = Some(BottomIssue::RowsUnavailable);
+                return Err("AX_PASSIVE_OBSERVATION_INCOMPLETE");
+            };
+            let (messages, partial) = parse_messages(
+                uia, &pane, frame, &request.target.name, request.limit, false, true, bottom,
+            ).ok_or("AX_PASSIVE_OBSERVATION_INCOMPLETE")?;
+            let again = confirm_current()?;
+            if list.frame != again.frame
+                || !unsafe { uia.CompareElements(&list.element, &again.element) }
+                    .is_ok_and(|same| same.as_bool())
+            {
+                return Err("AX_PASSIVE_UNSTABLE");
+            }
+            if !bottom.confirm(uia, root, frame, &again) {
+                return Err("AX_PASSIVE_OBSERVATION_INCOMPLETE");
+            }
+            if !unchanged() {
+                return Err("AX_CONTEXT_CHANGED");
+            }
+            Ok(AxObservation {
+                target: request.target.clone(),
+                header: request.target.name.clone(),
+                at_bottom: true,
+                messages,
+                partial,
+                scope: ObservationScope::Legacy,
+            }.with_recent_window())
+        }, || std::thread::sleep(Duration::from_millis(75)))
     }
 
     struct LiveControls<'a> {
@@ -1032,6 +1578,8 @@ mod imp {
         deadline_ms: Option<f64>,
         archive: bool,
         allow_partial: bool,
+        recent_window: bool,
+        bottom: BottomCheck,
         home: String,
         started_tick: u32,
         field_for_action: Option<IUIAutomationElement>,
@@ -1054,7 +1602,7 @@ mod imp {
             if writing && discovery.all_pids.len() != 1 {
                 return false;
             }
-            let Some(live) = unique_main_wxwork_window(&discovery.visible_windows, writing) else {
+            let Some(live) = unique_main_wxwork_window(&discovery.visible_windows, writing, false) else {
                 return false;
             };
             live.pid == self.win.pid
@@ -1128,14 +1676,14 @@ mod imp {
                     &self.root,
                     self.win.frame,
                     Some(&self.list),
-                    self.deadline_ms.is_some(),
+                    if self.deadline_ms.is_some() { ComposerMode::Write } else { ComposerMode::Read },
                 )
             })?;
             value_of(&field)
         }
 
         fn has_button(&mut self) -> bool {
-            let field = find_composer(self.uia, &self.root, self.win.frame, Some(&self.list), true);
+            let field = find_composer(self.uia, &self.root, self.win.frame, Some(&self.list), ComposerMode::Write);
             let button = field
                 .as_ref()
                 .and_then(rect_of)
@@ -1173,25 +1721,34 @@ mod imp {
                         UIA_SelectionItemPatternId,
                     )
             } {
-                return self.may_act() && unsafe { sel.Select() }.is_ok();
+                let changed = self.may_act() && unsafe { sel.Select() }.is_ok();
+                if changed { self.bottom.previous = None; }
+                return changed;
             }
             if let Ok(inv) = unsafe {
                 row.element
                     .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
             } {
-                return self.may_act() && unsafe { inv.Invoke() }.is_ok();
+                let changed = self.may_act() && unsafe { inv.Invoke() }.is_ok();
+                if changed { self.bottom.previous = None; }
+                return changed;
             }
             false
         }
 
         fn sample(&mut self, target: &AxTarget) -> Option<AxObservation> {
+            if self.bottom.issue.is_some() {
+                return None;
+            }
             let header =
                 find_active_chat_header(self.uia, &self.root, self.win.frame, Some(&self.list));
             if !header_matches_target(&header, &target.name) {
                 return None;
             }
-            let msg_pane =
-                find_message_list_container(self.uia, &self.root, self.win.frame, Some(&self.list))?;
+            let Some(msg_pane) = message_pane(self.uia, &self.root, self.win.frame, Some(&self.list), true) else {
+                self.bottom.issue = Some(BottomIssue::RowsUnavailable);
+                return None;
+            };
             let (rows, partial) = parse_messages(
                 self.uia,
                 &msg_pane,
@@ -1199,19 +1756,23 @@ mod imp {
                 &target.name,
                 self.limit,
                 self.allow_partial,
+                self.recent_window,
+                &mut self.bottom,
             )?;
             let header_after =
                 find_active_chat_header(self.uia, &self.root, self.win.frame, Some(&self.list));
-            if header_after != header {
+            if header_after != header || !self.bottom.confirm(self.uia, &self.root, self.win.frame, &self.list) {
                 return None;
             }
-            Some(AxObservation {
+            let view = AxObservation {
                 target: target.clone(),
                 header,
                 at_bottom: true,
                 messages: rows,
                 partial,
-            })
+                scope: ObservationScope::Legacy,
+            };
+            Some(if self.recent_window { view.with_recent_window() } else { view })
         }
 
         fn write(&mut self, text: &str) -> bool {
@@ -1226,6 +1787,11 @@ mod imp {
             }) else {
                 return false;
             };
+            if !self.bottom.confirm(self.uia, &self.root, self.win.frame, &self.list)
+                || value_of(&field).as_deref() != Some("") || !self.may_act()
+            {
+                return false;
+            }
             self.expected_draft = Some(text.to_string());
             let bstr = BSTR::from(text);
             unsafe { pat.SetValue(&bstr) }.is_ok()
@@ -1249,19 +1815,24 @@ mod imp {
             }) else {
                 return false;
             };
+            if !self.bottom.confirm(self.uia, &self.root, self.win.frame, &self.list)
+                || self.composer().as_deref() != Some(expected.as_str())
+                || is_enabled_of(&btn) != Some(true) || !self.may_act()
+            {
+                return false;
+            }
             unsafe { inv.Invoke() }.is_ok()
         }
     }
 
     fn flag_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-        args.iter()
-            .position(|a| a == name)
+        verified_option_index(args, name)
             .and_then(|i| args.get(i + 1))
             .map(String::as_str)
     }
 
     fn has_flag(args: &[String], name: &str) -> bool {
-        args.iter().any(|a| a == name)
+        verified_option_index(args, name).is_some()
     }
 
     fn fail(code: &str, msg: &str, not_attempted: bool) -> (Value, i32) {
@@ -1296,6 +1867,9 @@ mod imp {
 
     pub fn run_command(cmd: &str, args: &[String], home: &str) -> (Value, i32) {
         let writing = cmd == "send-verified";
+        if writing && !valid_send_arguments(args) {
+            return fail("AX_GUARD_REQUIRED", "发送参数不匹配。", true);
+        }
         let discovery = discover_wxwork();
         let candidates = discovery.visible_windows;
         let unique_pids = discovery.all_pids;
@@ -1343,7 +1917,8 @@ mod imp {
             );
         }
 
-        let chosen = unique_main_wxwork_window(&candidates, writing);
+        let watch = cmd == "chats" && has_flag(args, "--watch");
+        let chosen = unique_main_wxwork_window(&candidates, writing, watch || cmd == "read-passive");
         if !candidates.is_empty() && chosen.is_none() {
             let mut obj = json!({
                 "ok": false,
@@ -1394,7 +1969,7 @@ mod imp {
                 let msg_list =
                     find_message_list_container(&uia, &root_el, win.frame, chat_list.as_ref());
                 let composer =
-                    find_composer(&uia, &root_el, win.frame, chat_list.as_ref(), false);
+                    find_composer(&uia, &root_el, win.frame, chat_list.as_ref(), ComposerMode::Read);
                 let active_chat =
                     find_active_chat_header(&uia, &root_el, win.frame, chat_list.as_ref());
                 let rows = chat_list
@@ -1434,7 +2009,44 @@ mod imp {
                 1,
             );
         }
-        let Ok(root_el) = (unsafe { uia.ElementFromHandle(win.hwnd) }) else {
+        let root = unsafe { uia.ElementFromHandle(win.hwnd) };
+        if cmd == "read-passive" {
+            let Some(request) = PassiveReadRequest::parse(args) else {
+                return fail("AX_PASSIVE_INVALID_REQUEST", "被动读取参数无效。", false);
+            };
+            let Ok(el) = root else {
+                return fail("AX_PASSIVE_SIDEBAR_UNAVAILABLE", "无法核实最小化窗口的会话列表。", false);
+            };
+            let mut bottom = BottomCheck { passive: true, ..BottomCheck::default() };
+            return match read_passive(&uia, &win, &el, &request, &mut bottom) {
+                Ok(snapshot) => (snapshot, 0),
+                Err(code) => bottom.failure(fail(code, "无法核实最小化窗口中的当前会话。", false)),
+            };
+        }
+        if is_minimized_watch(args, win.minimized) {
+            let Some(probe) = probe_context_id(&win) else {
+                return fail("AX_CONTEXT_CHANGED", "企微窗口未就绪。", false);
+            };
+            let limit = flag_value(args, "--limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(40)
+                .clamp(1, 200);
+            let rows = root.ok().and_then(|el| {
+                // GetWindowRect may only describe the icon. UIA sometimes
+                // still exposes an intact, internally consistent sidebar.
+                let frame = rect_of(&el).unwrap_or(win.frame);
+                if frame.is_null_or_empty() {
+                    return None;
+                }
+                let list = find_chat_list_container(&uia, &el, frame)?;
+                Some(watch_sidebar_rows(&uia, &list, frame, limit))
+            });
+            if !watch_window_unchanged(&win, &probe) {
+                return fail("AX_CONTEXT_CHANGED", "企微窗口状态已变化。", false);
+            }
+            return (minimized_watch_snapshot(&probe, rows), 0);
+        }
+        let Ok(root_el) = root else {
             return fail("WINDOW_NOT_FOUND", "无法获取企业微信 UIA 窗口根元素。", writing);
         };
 
@@ -1467,16 +2079,24 @@ mod imp {
                     .collect();
                 let active_chat =
                     find_active_chat_header(&uia, &root_el, win.frame, Some(&chat_list));
-                (
-                    json!({
-                        "ok": true,
-                        "context_id": context,
-                        "active_chat": active_chat,
-                        "count": items.len(),
-                        "chats": items,
-                    }),
-                    0,
-                )
+                let mut payload = json!({
+                    "ok": true,
+                    "context_id": context,
+                    "active_chat": active_chat,
+                    "count": items.len(),
+                    "chats": items,
+                });
+                if watch {
+                    let names: Vec<_> = rows.iter().map(|r| (r.name.as_str(), r.selected)).collect();
+                    let messages = find_message_list_container(&uia, &root_el, win.frame, Some(&chat_list))
+                        .is_some_and(|p| p.row_count > 0);
+                    let composer = watch_composer(&uia, &root_el, win.frame, &chat_list);
+                    payload["anchor_state"] = json!(watch_anchor_state(&names, &active_chat, composer, messages));
+                    if !watch_window_unchanged(&win, &context) {
+                        return fail("AX_CONTEXT_CHANGED", "企微窗口状态已变化。", false);
+                    }
+                }
+                (payload, 0)
             }
             "read-verified" | "send-verified" => {
                 let sending = cmd == "send-verified";
@@ -1517,6 +2137,8 @@ mod imp {
                     deadline_ms: if sending { deadline } else { None },
                     archive,
                     allow_partial: !sending && capture_only_enabled(home),
+                    recent_window: recent_window_requested(args),
+                    bottom: BottomCheck::default(),
                     home: home.to_string(),
                     started_tick: current_tick_ms(),
                     field_for_action: None,
@@ -1543,6 +2165,7 @@ mod imp {
                         expected,
                         &text,
                         has_flag(args, "--dry-run"),
+                        has_flag(args, "--current-only"),
                     );
                     if res.state == "local_visible" {
                         let sent_id = format!(
@@ -1562,14 +2185,14 @@ mod imp {
                             0,
                         );
                     }
-                    return (
+                    return controls.bottom.failure((
                         json!({
                             "ok": false,
                             "delivery_state": res.state,
                             "error_code": res.code,
                         }),
                         0,
-                    );
+                    ));
                 }
 
                 let Some(read) = guarded_read(
@@ -1578,11 +2201,11 @@ mod imp {
                     has_flag(args, "--current-only"),
                     has_flag(args, "--restore"),
                 ) else {
-                    return fail(
+                    return controls.bottom.failure(fail(
                         "AX_OBSERVATION_INCOMPLETE",
                         "用户正在操作或缺少连续的会话证据。",
                         false,
-                    );
+                    ));
                 };
                 let token = read.tail_token();
                 let msgs: Vec<Value> = read
@@ -1598,22 +2221,23 @@ mod imp {
                         })
                     })
                     .collect();
-                (
-                    json!({
-                        "ok": true,
-                        "verified": true,
-                        "at_bottom": read.at_bottom,
-                        "context_id": context,
-                        "chat_name": target.name,
-                        "subtitle": target.subtitle,
-                        "active_header": read.header,
-                        "messages": msgs,
-                        "count": msgs.len(),
-                        "tail_token": token,
-                        "partial_window": read.partial,
-                    }),
-                    0,
-                )
+                let mut response = json!({
+                    "ok": true,
+                    "verified": true,
+                    "at_bottom": read.at_bottom,
+                    "context_id": context,
+                    "chat_name": target.name,
+                    "subtitle": target.subtitle,
+                    "active_header": read.header,
+                    "messages": msgs,
+                    "count": msgs.len(),
+                    "tail_token": token,
+                    "partial_window": read.partial,
+                });
+                if controls.recent_window {
+                    response["recent_window"] = json!(read.scope == ObservationScope::Recent);
+                }
+                (response, 0)
             }
             _ => fail(
                 "AX_GUARD_REQUIRED",

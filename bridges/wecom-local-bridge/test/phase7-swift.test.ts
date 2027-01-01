@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const dir = fileURLToPath(new URL("../native/", import.meta.url));
 const source = readFileSync(join(dir, "wecom-ax.swift"), "utf8");
 
-it("TC-708 the native executable has no synthetic key, focus-stealing or legacy send path", () => {
+it("TC-708 the default AX path has no synthetic key, focus-stealing or legacy send path", () => {
   assert.doesNotMatch(
     source,
     /postKeyCodeToPid|\.activate\(|\.postToPid\(|kAXRaiseAction|findSearchTextField/,
@@ -17,6 +17,21 @@ it("TC-708 the native executable has no synthetic key, focus-stealing or legacy 
   assert.match(source, /"read-verified"/);
   assert.match(source, /"send-verified"/);
   assert.doesNotMatch(source, /case "send":/);
+});
+
+it("opt-in verified Return uses a single-use gate and refuses unsafe focus, input and draft states", {
+  skip: process.platform !== "darwin" || !existsSync("/usr/bin/swiftc"),
+}, () => {
+  const scratch = mkdtempSync(join(tmpdir(), "ax-return-offline-"));
+  try {
+    const out = join(scratch, "guard");
+    execFileSync("swiftc", [
+      "-warnings-as-errors", join(dir,"VerifiedReturn.swift"), join(dir,"tests","VerifiedReturnTests.swift"), "-o",out,
+    ]);
+    assert.equal(execFileSync(out,{encoding:"utf8"}).trim(),"verified return guard checks passed");
+  } finally {
+    rmSync(scratch,{recursive:true,force:true});
+  }
 });
 
 it(

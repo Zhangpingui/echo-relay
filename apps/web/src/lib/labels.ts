@@ -1,4 +1,5 @@
 import { isWeComAxBinding } from "@echo-relay/shared";
+import type { WeComLiveChatsResponse, WeComLocalDiagnosticsResponse } from "./api";
 import type {
   ActionStatus,
   AxHealth,
@@ -199,6 +200,7 @@ export const POLICY_HIT_LABELS: Record<PolicyHitCode, string> = {
   UNSUPPORTED_MEDIA_TYPE: "未解析非文本附件",
   AMBIGUOUS_TARGET: "重名联系人目标歧义",
   SEND_OUTCOME_UNKNOWN: "发送结果待核对，请查看原会话",
+  WECOM_RECOVERED: "中断期间补读，请人工核对",
   NEGATIVE_EMOTION_RISK: "负向情绪冲突风险",
   WORKSPACE_LEAK_RISK: "工作区路径或密钥防泄密熔断",
   GLOBAL_KILL_SWITCH: "全局熔断开关已开启",
@@ -468,6 +470,41 @@ export function channelSendHold(channel: Channel): string | null {
   return null;
 }
 
+export type WeComDeliveryReport = Pick<WeComLocalDiagnosticsResponse,
+  "bridgeOnline" | "bridgeDryRun" | "axGuardNegotiated" | "axHealth" | "approvalCheck">;
+
+export function weComSendHold(
+  report: WeComDeliveryReport | null,
+  action: Pick<PendingAction, "id" | "updatedAt">,
+): string | null {
+  const health = report?.axHealth;
+  const state = health?.continuity;
+  if (!report?.bridgeOnline || !health || health.ownerMode === "conflict") {
+    return "企微连接状态未确认，请恢复连接后重新核对原会话";
+  }
+  if (state?.reason === "minimized") return "企微已最小化，请还原窗口并重新核对原会话";
+  if (report.bridgeDryRun !== false || report.axGuardNegotiated !== true) return "本机桥暂不可发送，请恢复发送条件后重新核对";
+  const waiting = "企微正文尚未重新核验，请在窗口恢复后打开原会话，等待重新核对";
+  if (!state || !state.visible || state.passiveVerifiedAt || state.phase === "paused" || state.phase === "blocked" ||
+      state.reason === "unavailable" || state.reason === "user_draft" || state.reason === "unverified_anchor" ||
+      health.status === "waiting" || health.status === "sidebar_unavailable") return waiting;
+
+  // Only a fresh check of this particular pending action can distinguish its
+  // verified chat from unrelated gaps in the bridge-wide counters.
+  const check = report.approvalCheck;
+  if (check !== undefined) {
+    return check?.ready === true && check.actionId === action.id && check.updatedAt === action.updatedAt
+      ? null : "此待办尚未通过核验，请在企微打开对应会话，刷新状态后重新核对";
+  }
+  // Older servers have no per-action evidence. Keep the conservative gate.
+  if (state.phase !== "watching" || state.reason !== "none" ||
+      health.status !== "observing" || health.pendingReads || state.pendingHints || state.offscreen ||
+      state.unresolved || !state.lastVerifiedAt || !Number.isFinite(Date.parse(state.lastVerifiedAt))) {
+    return waiting;
+  }
+  return null;
+}
+
 export function ambiguousRecipient(contact: Contact, peers: Contact[]): boolean {
   if (isWeComAxBinding(contact.channelId, contact.externalId)) {
     return contactBindingKind(contact, peers) === "history";
@@ -484,11 +521,30 @@ export function ambiguousRecipient(contact: Contact, peers: Contact[]): boolean 
 export function contactBindingKind(
   contact: Contact,
   peers: Contact[],
-  activeExternalIds?: ReadonlySet<string> | null,
-): "history" | "bound" | "stale" | null {
+  evidence?: ReadonlySet<string> | WeComLiveChatsResponse | null,
+): "history" | "bound" | "stale" | "pending" | null {
   if (contact.channelId !== "wecom-local") return null;
   if (!isWeComAxBinding(contact.channelId, contact.externalId)) {
     return contact.displayName === contact.externalId ? "history" : null;
+  }
+  if (evidence && "activeExternalIds" in evidence) {
+    // A hidden row has not been retired. Only the saved profile can tell us
+    // that a different binding replaced it, even when WeCom is offline.
+    const profile = evidence.profileIdByContactId?.[contact.id];
+    const current = profile && evidence.currentContactIdByProfileId?.[profile];
+    if (current && current !== contact.id) return "history";
+    const health = evidence.axHealth;
+    if (!evidence.bridgeOnline || !evidence.ok || !evidence.activeExternalIds?.length ||
+        !evidence.chats.length || health?.ownerMode === "conflict" || health?.status === "sidebar_unavailable" ||
+        health?.continuity?.phase === "paused" || health?.continuity?.phase === "blocked") return "pending";
+    if (profile && !current) return "pending";
+    if (evidence.activeExternalIds.includes(contact.externalId)) {
+      const row = evidence.chats.find((chat) => chat.externalId === contact.externalId);
+      return row && row.displayName === contact.displayName && row.disambiguationHint === contact.disambiguationHint &&
+        row.chatType === contact.chatType && (!row.boundContactId || row.boundContactId === contact.id)
+        ? "bound" : "pending";
+    }
+    return current === contact.id && evidence.staleBoundContactIds.includes(contact.id) ? "stale" : "pending";
   }
   const superseded = peers.some(
     (other) =>
@@ -497,7 +553,7 @@ export function contactBindingKind(
       other.createdAt > contact.createdAt,
   );
   if (superseded) return "history";
-  if (activeExternalIds && !activeExternalIds.has(contact.externalId)) {
+  if (evidence && !evidence.has(contact.externalId)) {
     return "stale";
   }
   return "bound";
@@ -707,6 +763,25 @@ const AX_OBSERVATIONS: Record<AxHealth["status"], string> = {
   read_pending: "正在补读",
 };
 
+export function axObservation(bridgeOnline: boolean, health: AxHealth | null) {
+  if (!bridgeOnline) return "桥未连接，正文读取暂停";
+  if (!health) return "暂无近期报告";
+  if (health.ownerMode === "conflict") return "旧桥未接入或已变更";
+  const state = health.continuity;
+  if (!state) return AX_OBSERVATIONS[health.status];
+  if (state.reason === "minimized") return state.phase === "paused" && state.passiveVerifiedAt
+    ? "窗口已最小化，已核验当前会话正文" : "窗口已最小化，仅观察提示";
+  if (state.phase === "paused" || state.phase === "blocked") {
+    return state.reason === "user_draft" ? "有未发送的草稿，暂停读取" : "正文读取暂停";
+  }
+  if (state.phase === "review") return "需人工核对";
+  if (state.phase === "recovering") return "正文待补读";
+  if (state.unresolved) return "需人工核对";
+  if (health.status !== "observing") return AX_OBSERVATIONS[health.status];
+  if (state.pendingHints || health.pendingReads) return "正文待补读";
+  return state.lastVerifiedAt ? "最近已核验正文" : "观察中，正文尚未核验";
+}
+
 export function weComPickerIssue(code?: string | null) {
   switch (code) {
     case "AX_WINDOW_MINIMIZED":
@@ -759,8 +834,7 @@ export function axDiagnosticLabels(state: {
       : state.axHealth?.ownerMode === "paired" ? "已连接 · 归档已接入"
       : state.axHealth?.ownerMode === "standalone" ? "已连接 · 独立运行" : "已连接",
     permission: !state.axProbed ? "未探明" : state.axAuthorized ? "已授权" : "未授权",
-    observation: state.axHealth?.ownerMode === "conflict" ? "旧桥未接入或已变更"
-      : state.axHealth ? AX_OBSERVATIONS[state.axHealth.status] : "暂无近期报告",
+    observation: axObservation(state.bridgeOnline, state.axHealth),
     mode: !state.bridgeOnline
       ? "桥未连接"
       : state.axHealth?.ownerMode === "conflict" ? "已暂停操作企微"

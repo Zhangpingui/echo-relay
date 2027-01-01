@@ -43,7 +43,6 @@ import {
 import {
   type TestLlmProfileResponse,
   type WeComArchiveImportResponse,
-  type WeComLocalDiagnosticsResponse,
   connectFeishu,
   connectOneBot,
   connectWeComApp,
@@ -51,13 +50,13 @@ import {
   disconnectOneBot,
   disconnectWeComApp,
   getOneBotWsExampleUrl,
-  getWeComLocalDiagnostics,
   importWeComArchiveHistory,
   runReplayEvaluation,
   testLlmProfile,
   updateChannel,
   updateSettings,
 } from "@/lib/api";
+import { useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
 import {
   formatQuickDraftShortcut,
   getClientPlatformInfo,
@@ -465,9 +464,8 @@ export function SettingsAuditView({
   const [importingWeComHistory, setImportingWeComHistory] = useState<boolean>(false);
   const [lastWeComImport, setLastWeComImport] =
     useState<WeComArchiveImportResponse | null>(null);
-  const [wecomDiagnostics, setWecomDiagnostics] =
-    useState<WeComLocalDiagnosticsResponse | null>(null);
-  const [loadingWeComDiagnostics, setLoadingWeComDiagnostics] = useState<boolean>(false);
+  const { diagnostics: wecomDiagnostics, loading: loadingWeComDiagnostics, refresh: loadWeComDiagnostics } =
+    useWeComDiagnostics(subTab === "channels" && expandedChannelId === "wecom-local");
 
   const [wecomAppForm, setWecomAppForm] = useState(() => weComAppFormFromConfig());
   const [wecomAppTouched, setWecomAppTouched] = useState<boolean>(false);
@@ -639,24 +637,10 @@ export function SettingsAuditView({
       .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
   }, [auditLogs, eventFilter, logSearch]);
 
-  const loadWeComDiagnostics = useCallback(async () => {
-    setLoadingWeComDiagnostics(true);
-    try {
-      setWecomDiagnostics(await getWeComLocalDiagnostics());
-    } catch {
-      // non-fatal
-    } finally {
-      setLoadingWeComDiagnostics(false);
-    }
-  }, []);
-
   const handleToggleChannel = (ch: Channel) => {
     const next = expandedChannelId === ch.id ? null : ch.id;
     setExpandedChannelId(next);
     setManualChannelId(null);
-    if (next === "wecom-local") {
-      void loadWeComDiagnostics();
-    }
   };
 
   const handleRunReplay = useCallback(async () => {
@@ -1869,6 +1853,13 @@ export function SettingsAuditView({
                       </button>
                     </div>
 
+                    {wecomDiagnostics?.axHealth?.continuity && (
+                      <WeComContinuity surface="settings" bridgeOnline={wecomDiagnostics.bridgeOnline}
+                        axHealth={wecomDiagnostics.axHealth} refreshing={loadingWeComDiagnostics} />
+                    )}
+                    {!loadingWeComDiagnostics && !wecomDiagnostics && (
+                      <div role="status" className="text-[12px] text-amber-800">暂未取得企微诊断，请稍后刷新。</div>
+                    )}
                     {isWindowsEnv ? (
                       <div className="space-y-2.5 text-[12px] text-neutral-600">
                         <div className="rounded-lg bg-white px-3.5 py-2.5 leading-relaxed ring-1 ring-black/[0.05]">

@@ -46,6 +46,7 @@ import {
   UpdateSettingsRequestSchema,
   UpdateWorkItemRequestSchema,
   WeComAppConnectRequestSchema,
+  WeComReviewRequestSchema,
   isLikelyWeComGroupName,
   isWeComSystemOrOaChat,
   type Channel,
@@ -298,6 +299,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
   const bridgeGateway = new BridgeGateway(repo, eventBus, {
     bridgeToken: sharedBridgeToken,
     sendTimeoutMs: options.bridgeSendTimeoutMs,
+    onAxInterruption: () => orchestratorRef?.interruptWeComBridge(),
     onInboundMessage: async (channelId, frame) => {
       if (!orchestratorRef) return;
       if (frame.direction === "outbound") {
@@ -309,6 +311,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           contactName: frame.contact.display_name,
           disambiguationHint: frame.contact.disambiguation_hint,
           content: frame.content.trim() || `[${frame.msg_type}]`,
+          wecomRecovered: frame.meta.wecom_recovered === true,
           timestamp: frame.timestamp,
         });
         return;
@@ -932,6 +935,35 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         .code(400)
         .send({ error: "Invalid approve payload", details: parsed.error.issues });
     }
+    const action = repo.getPendingActionById(req.params.id, false);
+    if (
+      action?.channelId === "wecom-local" &&
+      (action.status === "pending" || action.status === "buffering") &&
+      isWeComAxBinding(action.channelId, repo.getContactById(action.contactId)?.externalId ?? "")
+    ) {
+      if (!bridgeGateway.isConnected("wecom-local") || !bridgeGateway.hasAxGuard()) {
+        return reply.code(409).send({
+          errorCode: "AX_BRIDGE_OFFLINE",
+          error: "企微本机桥暂未连接，请恢复后重新核对。审批已保留，未发送。",
+        });
+      }
+      const health = bridgeGateway.getAxHealth();
+      if (health?.continuity?.phase === "blocked") {
+        return reply.code(409).send({
+          errorCode: "AX_ANCHOR_UNAVAILABLE",
+          error: "请在企微中核对当前会话并处理未发送的草稿。审批已保留，未发送。",
+        });
+      }
+      if (health?.continuity?.phase === "paused" || health?.ownerMode === "conflict") {
+        const minimized = health.continuity?.reason === "minimized";
+        return reply.code(409).send({
+          errorCode: minimized ? "AX_WINDOW_MINIMIZED" : "AX_SIDEBAR_UNAVAILABLE",
+          error: minimized
+            ? "请先还原企微并核对最新来信。审批已保留，未发送。"
+            : "企微窗口暂不可核对。审批已保留，未发送。",
+        });
+      }
+    }
     const result = await orchestrator.approveAction(req.params.id, parsed.data);
     return result;
   });
@@ -1307,7 +1339,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
     return { ok: true, channel: masked };
   });
 
-  app.get("/api/v1/channels/wecom-local/diagnostics", async () => {
+  app.get<{ Querystring: {approvalActionId?:string} }>("/api/v1/channels/wecom-local/diagnostics", async (req, reply) => {
+    const actionId = req.query.approvalActionId;
+    if (
+      actionId !== undefined &&
+      (typeof actionId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(actionId))
+    ) {
+      return reply.code(400).send({ error: "无效的待办编号。" });
+    }
+    const approvalCheck = actionId ? await bridgeGateway.checkWeComApproval(actionId) : undefined;
     const archivePath =
       options.wecomArchiveDbPath ??
       join(homedir(), ".local/share/wecom-bridge/archive/archive.db");
@@ -1416,6 +1456,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       axProbed,
       axGuardNegotiated: bridgeGateway.hasAxGuard(),
       axHealth,
+      ...(approvalCheck ? {approvalCheck} : {}),
       autoPrefix,
       statusSummary,
       bridgeOnline,
@@ -1451,6 +1492,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
           selected: item.selected,
           unreadCount: item.unreadCount,
           boundContactId: existing?.id ?? null,
+          ...(item.selected && existing ? { hasMessages: repo.contactHasMessages(existing.id) } : {}),
           replyMode: existing?.replyMode ?? null,
           autoWhitelist: existing?.autoWhitelist ?? false,
           hasLegacyHistory: legacyNames.has(item.displayName.trim().toLowerCase()),
@@ -1474,9 +1516,20 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         chats,
         activeExternalIds,
         staleBoundContactIds,
+        axHealth: bridgeGateway.getAxHealth(),
+        ...repo.listWeComLocalProfiles(),
       };
     },
   );
+
+  app.post("/api/v1/channels/wecom-local/review", async (req, reply) => {
+    const parsed = WeComReviewRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ ok: false, errorCode: "INVALID_REVIEW", error: "无效的企微复核请求。" });
+    }
+    const result = await bridgeGateway.reviewWeCom(parsed.data);
+    return reply.code(result.ok ? 200 : 409).send(result);
+  });
 
   app.post("/api/v1/channels/wecom-local/bind", async (req, reply) => {
     const parsed = BindWeComContactRequestSchema.safeParse(req.body ?? {});
@@ -1491,7 +1544,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
         errorCode: "AX_BRIDGE_OFFLINE",
       });
     }
-    const live = bridgeGateway.getVerifiedLiveBinding(parsed.data.externalId.trim());
+    const { rebindFromContactId, replyMode, autoWhitelist } = parsed.data;
+    const externalId = parsed.data.externalId.trim();
+    // New peers must re-attest even a first bind. Old guarded v1 peers can
+    // still use their current picker proof for a non-migrating bind only.
+    const previous = bridgeGateway.getVerifiedLiveBinding(externalId);
+    const snapshot = rebindFromContactId || bridgeGateway.requiresFreshWeComBinding()
+      ? await bridgeGateway.listWeComLiveContacts(true)
+      : null;
+    const live = bridgeGateway.getVerifiedLiveBinding(externalId, snapshot);
     if (!live) {
       return reply.code(409).send({
         error: "该企微会话绑定已失效，请刷新企微列表后重新选择。",
@@ -1499,6 +1560,7 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       });
     }
     if (
+      (previous && previous.chatType !== live.chatType) ||
       live.displayName !== parsed.data.displayName ||
       live.disambiguationHint !== parsed.data.disambiguationHint
     ) {
@@ -1508,37 +1570,15 @@ export async function buildServer(options: BuildServerOptions = {}): Promise<Bui
       });
     }
 
-    let contact = repo.upsertContact({
-      channelId: "wecom-local",
-      externalId: live.externalId,
-      displayName: live.displayName,
-      disambiguationHint: live.disambiguationHint,
-      chatType: live.chatType,
-    });
-
-    if (
-      parsed.data.replyMode !== contact.replyMode ||
-      parsed.data.autoWhitelist !== contact.autoWhitelist
-    ) {
-      contact =
-        repo.updateContact(contact.id, {
-          replyMode: parsed.data.replyMode,
-          autoWhitelist: parsed.data.autoWhitelist,
-        }) ?? contact;
-    }
-
-    repo.createAuditLog({
-      eventType: "wecom_contact_bound",
-      channelId: "wecom-local",
-      detail: {
-        contactId: contact.id,
-        chatType: contact.chatType,
-        replyMode: contact.replyMode,
-        autoWhitelist: contact.autoWhitelist,
-      },
-    });
-
-    return reply.code(200).send({ ok: true, contact });
+    const result = repo.bindWeComLocalContact(
+      { ...live, replyMode, autoWhitelist },
+      rebindFromContactId && snapshot
+        ? { fromContactId: rebindFromContactId, activeIds: new Set(snapshot.contacts.map((c) => c.externalId)) }
+        : undefined,
+    );
+    if (!result.ok) return reply.code(409).send(result);
+    for (const action of result.expired) eventBus.emit({ type: "action.updated", payload: action });
+    return reply.code(200).send({ ok: true, contact: result.contact, profileId: result.profileId });
   });
 
   app.post("/api/v1/channels/wecom-local/import-history", async (req, reply) => {

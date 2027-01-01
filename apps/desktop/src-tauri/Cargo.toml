@@ -1,6 +1,6 @@
 [package]
 name = "echo-relay-desktop"
-version = "0.4.0"
+version = "0.5.0"
 description = "EchoRelay self-hosted multi-IM Agent auto-reply and floating quick-approval desktop app"
 authors = ["Zhangpingui"]
 license = "MIT"

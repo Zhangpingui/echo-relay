@@ -13,6 +13,7 @@ import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { WebSocketServer } from "ws";
+import { exerciseInstalledWeCom } from "./test-installed-wecom.mjs";
 
 const win = process.platform === "win32";
 assert(win || process.platform === "darwin");
@@ -118,10 +119,10 @@ async function stop(child, base, graceful) {
     }, null, 12000);
   }
 }
-async function withSidecar(run) {
+async function withSidecar(run, dbPath = database) {
   const token = secret();
   const child = spawn(node, [server], { ...opts, stdio: ["pipe", "pipe", "inherit"],
-    env: { ...env, ECHORELAY_DESKTOP_TOKEN: token, ECHORELAY_BRIDGE_TOKEN: bridgeKey, ECHORELAY_DESKTOP_MODE: "true" } });
+    env: { ...env, ECHORELAY_DB_PATH: dbPath, ECHORELAY_DESKTOP_TOKEN: token, ECHORELAY_BRIDGE_TOKEN: bridgeKey, ECHORELAY_DESKTOP_MODE: "true" } });
   let output = "", base;
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => { if (!base) output += chunk; });
@@ -213,13 +214,18 @@ async function exercise() {
   const runtime = JSON.parse(probe(node, ["-p", "JSON.stringify([process.versions.node, process.arch])"]));
   assert.equal(runtime[1], process.arch);
   assert.match(runtime[0], /^24\./);
+  model.listen(0, local);
+  await Promise.all([listening, once(model, "listening")]);
+  await withSidecar((request, base) => exerciseInstalledWeCom({
+    request, base, bridge, bridgeKey, until, dir,
+    modelUrl: "http://" + local + ":" + model.address().port + "/v1",
+  }), join(dir, "wecom-install.db"));
+  if (process.argv[3] === "--wecom-only") return;
   const status = JSON.parse(probe(helper, ["status", "--permission-only"]));
   assert.equal(status.ok, true);
   assert.equal(typeof status.running, "boolean");
   assert.equal(typeof status.ax_trusted, "boolean");
   console.log("PASS installed Node " + runtime.join(" ") + ", helper permission-only status OK, WeCom running=" + status.running);
-  model.listen(0, local);
-  await Promise.all([listening, once(model, "listening")]);
   let approvalPath;
   await withSidecar(async (request, base) => {
     assert.deepEqual((await request("GET", "/contacts")).contacts, []);

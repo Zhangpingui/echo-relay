@@ -15,6 +15,122 @@ func statusReadsWindow(_ arguments: [String]) -> Bool {
     !arguments.contains("--prompt") && !arguments.contains("--permission-only")
 }
 
+func isMinimizedWatch(_ arguments: [String], minimized: Bool) -> Bool {
+    minimized && arguments.first == "chats" && arguments.contains("--watch")
+}
+
+// Only interpret options in option positions. A name or an entire subtitle
+// may itself be a literal flag such as "--verified-return".
+private func verifiedOptions(_ arguments: [String]) -> [Int] {
+    var result: [Int] = []
+    var i = 2
+    while i < arguments.count {
+        result.append(i)
+        i += ["--subtitle", "--context-id", "--deadline-ms", "--expected-tail", "--limit"].contains(arguments[i]) ? 2 : 1
+    }
+    return result
+}
+
+func verifiedOptionIndex(_ arguments: [String], _ option: String) -> Int? {
+    guard arguments.first == "read-verified" || arguments.first == "send-verified" else {
+        return arguments.firstIndex(of: option)
+    }
+    return verifiedOptions(arguments).first { arguments[$0] == option }
+}
+
+func recentWindowRequested(_ arguments: [String]) -> Bool {
+    (arguments.first == "read-verified" || arguments.first == "send-verified") &&
+        verifiedOptionIndex(arguments, "--recent-window") != nil
+}
+
+func validSendArguments(_ arguments: [String]) -> Bool {
+    guard arguments.first == "send-verified", arguments.count >= 2, !arguments[1].isEmpty else { return false }
+    let required = ["--subtitle", "--context-id", "--expected-tail", "--deadline-ms"]
+    let positions = verifiedOptions(arguments)
+    let names = positions.map { arguments[$0] }
+    guard Set(names).count == names.count, Set(required).isSubset(of: names) else { return false }
+    for i in positions {
+        let name = arguments[i]
+        switch name {
+        case "--recent-window", "--current-only", "--dry-run", "--verified-return": continue
+        case "--subtitle":
+            guard i + 1 < arguments.count else { return false }
+        case "--context-id", "--expected-tail":
+            guard i + 1 < arguments.count, !arguments[i + 1].isEmpty,
+                  !arguments[i + 1].hasPrefix("--") else { return false }
+        case "--deadline-ms":
+            guard i + 1 < arguments.count, Double(arguments[i + 1])?.isFinite == true else { return false }
+        case "--limit":
+            guard i + 1 < arguments.count, let limit = Int(arguments[i + 1]), (1...20).contains(limit)
+            else { return false }
+        default: return false
+        }
+    }
+    guard names.contains("--verified-return") else { return true }
+    let dispatch = ["--recent-window", "--verified-return"]
+    return names == required + dispatch || names == required + ["--current-only"] + dispatch
+}
+
+struct SidebarEvidence {
+    let textRows: Int
+    let layeredRows: Int
+    let selectedRows: Int
+    let rightPane: Bool
+}
+
+// Navigation rails may be taller than the conversation list. Require
+// text and at least two independent signals. A tied match is unsafe.
+func sidebarIndex(_ candidates: [SidebarEvidence]) -> Int? {
+    var best = 0
+    var result: Int?
+    for (index, c) in candidates.enumerated() {
+        let rank = [c.layeredRows > 0, c.selectedRows == 1, c.rightPane].filter { $0 }.count
+        guard c.textRows > 0, rank >= 2, rank >= best else { continue }
+        result = rank == best ? nil : index
+        best = rank
+    }
+    return result
+}
+
+// Inspect only an independently positioned title line, never a preview,
+// full-row accessibility label or combined title/body control.
+func watchHeaderFrame(_ box: CGRect, row: CGRect) -> Bool {
+    !box.isEmpty && row.contains(box) && box.maxY <= row.midY + 1
+}
+
+struct WatchRow {
+    let name: String
+    let subtitle: String
+    let selected: Bool
+    let unreadCount: Int
+    let hasUnreadDot: Bool
+}
+
+func minimizedWatchSnapshot(probe: String, rows: [WatchRow]?) -> [String: Any] {
+    let items: [[String: Any]] = (rows ?? []).map {
+        ["name": $0.name, "subtitle": $0.subtitle, "selected": $0.selected,
+         "unread_count": $0.unreadCount, "has_unread_dot": $0.hasUnreadDot]
+    }
+    return ["ok": true, "window_minimized": true, "observe_only": true,
+            "probe_context_id": probe, "chat_list_found": rows != nil, "chats": items]
+}
+
+// These hints are never an authorization. guardedRead still checks the
+// original message table, draft, user activity and successful restoration.
+enum WatchComposer { case missing, unknown, draft, empty }
+
+func watchAnchorState(_ rows: [(String, Bool)], header: String, composer: WatchComposer, hasMessages: Bool) -> String {
+    let selected = rows.filter { $0.1 }
+    guard let name = selected.first?.0 else { return "no_selection" }
+    guard selected.count == 1, rows.filter({ $0.0.lowercased() == name.lowercased() }).count == 1
+    else { return "ambiguous" }
+    if composer == .missing { return "no_composer" }
+    guard headerMatchesTarget(header, name) else { return "unverified" }
+    if composer == .draft { return "draft" }
+    guard hasMessages else { return "no_messages" }
+    return composer == .empty ? "ready" : "unverified"
+}
+
 func isTimeLikeText(_ s: String) -> Bool {
     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty || trimmed.count > 24 { return false }
@@ -31,12 +147,23 @@ func isTimeLikeText(_ s: String) -> Bool {
     }
     return false
 }
-struct ParsedMessage {
+struct ParsedMessage: Equatable {
     let direction: String
     let sender: String
     let text: String
     let msgType: String
     let timeText: String
+    // Internal only. A known inline marker does not identify image content.
+    var inlineMarker: String? = nil
+}
+
+func inlineAttachmentMarker(_ raw: String, textArea: Bool) -> String? {
+    guard textArea else { return nil }
+    let label = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    switch label {
+    case "\u{fffc}", "[图片]", "[表情]", "[表情/图片]", "[Image]", "[Sticker]": return label
+    default: return nil
+    }
 }
 
 // Only a continuous, readable suffix can be compared to the next window.
@@ -46,12 +173,13 @@ struct MessageTail {
     var time = ""
     private(set) var partial = false
 
-    mutating func cutBeforeUnreadable(allowPartial: Bool) -> Bool {
-        guard allowPartial else { return false }
+    mutating func cutBeforeUnreadable(allowed: Bool, rowsAfter: Int) -> Bool {
+        // Always discard the prefix and its timestamp, even on failure.
+        // An opaque last row never permits recovery.
         rows.removeAll(keepingCapacity: true)
         time = ""
         partial = true
-        return true
+        return allowed && rowsAfter > 0
     }
 
     func window(limit: Int) -> (rows: [ParsedMessage], partial: Bool)? {
@@ -142,6 +270,30 @@ func readableComposer(enabled: Bool?, textArea: Bool, writable: Bool, readable: 
     return forRead && textArea && writable && readable
 }
 
+func isSendControlLabel(_ label: String) -> Bool {
+    label == "发送" || label.lowercased() == "send" || label.hasPrefix("发送(")
+}
+
+// Diagnostic vocabulary only. A shortcut or a localized menu entry is
+// never a substitute for the verified button and its enabled AXPress.
+func isSendHint(_ label: String) -> Bool {
+    isSendControlLabel(label) || label == "发送消息" || label.lowercased() == "send message"
+}
+
+func sendShortcutKind(character: String, virtualKey: Int?, modifiers: Int?) -> String {
+    guard !character.isEmpty || virtualKey != nil else { return "unknown" }
+    guard ["\r", "\n", "\u{03}"].contains(character) || virtualKey == 0x24 || virtualKey == 0x4c
+    else { return "other" }
+    // AXMenuItemModifiers has an inverted command bit.
+    switch modifiers {
+    case 0: return "command_return"
+    case 8: return "return"
+    case 12: return "control_return"
+    case nil: return "return_modifiers_unknown"
+    default: return "modified_return"
+    }
+}
+
 func localDigest(_ components: [[String]]) -> String {
     guard let data = try? JSONSerialization.data(withJSONObject: components) else { return "" }
     return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -153,20 +305,134 @@ struct AxTarget: Equatable {
     let subtitle: String
 }
 
+enum PassiveReadError: String, Error {
+    case invalid = "AX_PASSIVE_INVALID_REQUEST"
+    case restored = "AX_PASSIVE_NOT_MINIMIZED"
+    case context = "AX_CONTEXT_CHANGED"
+    case sidebar = "AX_PASSIVE_SIDEBAR_UNAVAILABLE"
+    case selection = "AX_PASSIVE_SELECTION_UNVERIFIED"
+    case incomplete = "AX_PASSIVE_OBSERVATION_INCOMPLETE"
+    case unstable = "AX_PASSIVE_UNSTABLE"
+}
+
+// The bridge checks its existing binding first. A window epoch alone is
+// not a binding and this command cannot create or refresh one.
+struct PassiveReadRequest {
+    let target: AxTarget
+    let limit: Int
+
+    init?(_ arguments: [String]) {
+        func validLabel(_ label: String) -> Bool {
+            label.count <= 512 && label == label.trimmingCharacters(in: .whitespacesAndNewlines)
+                && !label.hasPrefix("--") && label.rangeOfCharacter(from: .controlCharacters) == nil
+        }
+        guard arguments.count == 8, arguments[0] == "read-passive",
+              !arguments[1].isEmpty, validLabel(arguments[1]),
+              arguments[2] == "--subtitle", validLabel(arguments[3]),
+              arguments[4] == "--probe-context", arguments[5].utf8.count == 64,
+              arguments[5].utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              arguments[6] == "--limit", let limit = Int(arguments[7]), (1...20).contains(limit)
+        else { return nil }
+        target = AxTarget(context: arguments[5], name: arguments[1], subtitle: arguments[3])
+        self.limit = limit
+    }
+
+    func matches(rows: [WatchRow], header: String) -> Bool {
+        let selected = rows.filter { $0.selected }
+        guard selected.count == 1, let row = selected.first,
+              row.name == target.name, row.subtitle == target.subtitle, header == target.name else { return false }
+        return rows.filter { $0.name.lowercased() == target.name.lowercased() }.count == 1
+    }
+
+    // No AxControls or write operation is available to this verifier.
+    func verify(sample: () throws -> AxObservation, pause: () -> Void) throws -> [String: Any] {
+        func checked() throws -> AxObservation {
+            let view = try sample()
+            guard view.valid(for: target), view.header == target.name, !view.partial,
+                  view.messages.count <= limit, view.scope != .legacy,
+                  view.scope != .recent || (view.messages.count == 3 && view.strictLastThree)
+            else { throw PassiveReadError.incomplete }
+            return view
+        }
+        let first = try checked()
+        pause()
+        let second = try checked()
+        guard first.scope == second.scope, first.messages == second.messages else { throw PassiveReadError.unstable }
+        let rows = second.messages.map { item in
+            ["direction": item.direction, "sender": item.sender, "text": item.text,
+             "msg_type": item.msgType, "time_text": item.timeText]
+        }
+        return [
+            "ok": true, "observe_only": true, "window_minimized": true, "probe_context_id": target.context,
+            "verified": true, "at_bottom": true, "chat_name": target.name, "active_header": second.header,
+            "subtitle": target.subtitle, "messages": rows, "partial_window": false, "recent_window": second.scope == .recent,
+        ]
+    }
+}
+
 struct AxObservation {
+    enum Scope { case legacy, full, recent }
     let target: AxTarget
     let header: String
     let atBottom: Bool
-    let messages: [ParsedMessage]
+    var messages: [ParsedMessage]
     var partial = false
+    var scope: Scope = .legacy
+
+    fileprivate var strictLastThree: Bool {
+        atBottom && messages.count >= 3 && messages.suffix(3).enumerated().allSatisfy { index, item in
+            let typedMarker = index == 0 && item.msgType == "image" && item.inlineMarker != nil
+            return (item.direction == "inbound" || item.direction == "outbound") &&
+                (item.msgType == "text" || typedMarker) && !item.sender.isEmpty &&
+                !item.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    // The parser has already discarded everything before the last opaque
+    // or clipped row. Never construct this window from non-adjacent bubbles.
+    func withRecentWindow() -> AxObservation {
+        var view = self
+        view.scope = .full
+        if partial && strictLastThree {
+            view.messages = Array(messages.suffix(3))
+            view.scope = .recent
+            view.partial = false
+        }
+        return view
+    }
+
+    // Once a short proof was issued, a repaint that exposes older rows
+    // must not change the width of the pre-write or post-press check.
+    func pinned(to required: Scope) -> AxObservation? {
+        guard !partial else { return nil }
+        if required == scope { return self }
+        guard scope == .full, required == .recent, strictLastThree else { return nil }
+        var view = self
+        view.messages = Array(messages.suffix(3))
+        view.scope = .recent
+        return view
+    }
+
+    func matching(token expected: String) -> AxObservation? {
+        guard !expected.isEmpty else { return nil }
+        if token == expected { return self }
+        guard let short = pinned(to: .recent), short.token == expected else { return nil }
+        return short
+    }
 
     var keys: [[String]] {
-        messages.map { [$0.direction, $0.sender, $0.msgType, $0.text] }
+        messages.map { item in
+            var key = [item.direction, item.sender, item.msgType, item.text]
+            if scope == .recent, let marker = item.inlineMarker { key.append(marker) }
+            return key
+        }
     }
 
     var token: String {
         guard !partial, messages.last?.direction == "inbound", messages.last?.msgType == "text" else { return "" }
-        return localDigest([[target.context, target.name, target.subtitle]] + keys)
+        guard scope != .recent || strictLastThree else { return "" }
+        let domain = scope == .recent ? [["recent-window-v1", "3"]] : []
+        return localDigest(domain + [[target.context, target.name, target.subtitle]] + keys)
     }
 
     func valid(for expected: AxTarget) -> Bool {
@@ -180,10 +446,19 @@ struct AxObservation {
     // Require a non-empty continuous prefix of the new view, followed by
     // exactly one new outgoing bubble. A cleared composer proves nothing.
     func confirms(previous: AxObservation, text: String) -> Bool {
-        guard !partial, !previous.partial, let last = messages.last, last.direction == "outbound", last.msgType == "text",
-            last.text == text, keys != previous.keys, messages.count > 1
+        guard !previous.partial, target == previous.target,
+            let current = pinned(to: previous.scope), let last = current.messages.last,
+            last.direction == "outbound", last.msgType == "text", last.text == text,
+            current.keys != previous.keys, current.messages.count >= (previous.scope == .recent ? 3 : 2)
         else { return false }
-        let overlap = keys.dropLast()
+        // If all three prior bubbles are now visible, a change to the
+        // oldest one cannot be hidden by projecting to the final three.
+        if previous.scope == .recent && scope == .full && messages.count > 3 {
+            var beforeEcho = self
+            beforeEcho.messages.removeLast()
+            guard beforeEcho.pinned(to: .recent)?.keys == previous.keys else { return false }
+        }
+        let overlap = current.keys.dropLast()
         return previous.keys.suffix(overlap.count).elementsEqual(overlap)
     }
 }
@@ -200,50 +475,141 @@ protocol AxControls {
     func pause()
 }
 
-private func observe(_ ui: AxControls, _ target: AxTarget) -> AxObservation? {
-    guard ui.selected() == target, let value = ui.sample(target), value.valid(for: target),
-        ui.selected() == target
-    else { return nil }
+// Failures may carry only a closed vocabulary and structural counts. No
+// target, header, draft, token or part of a message belongs in this trace.
+final class ReadDiagnostics {
+    enum Stage: String {
+        case original_selection, original_leave, original_messages, original_recheck
+        case select_target, target_messages, restore
+    }
+    enum Reason: String {
+        case selection_unverified, current_only, activity_or_window_changed, no_composer, draft
+        case select_refused, archive_unread, header_mismatch, no_message_table, no_visible_rows
+        case last_row_clipped, table_rows_unavailable, not_at_bottom, noncontiguous_rows, strict_image, image_layout
+        case ambiguous_divider, opaque_row, unknown_direction, invalid_frame, mixed_direction
+        case empty_body, empty_tail, invalid_observation, stale_table, unstable_table, restore_unverified, incomplete_anchor
+    }
+    struct Failure {
+        let stage: Stage
+        var reason: Reason
+        var visibleRows: Int?
+        var totalRows: Int?
+        var rowsAfterBlocker: Int?
+        var imageCount: Int?
+        var bottomVerified: Bool?
+        var partialAllowed: Bool?
+    }
+    var failure = Failure(stage: .original_selection, reason: .selection_unverified)
+    var restored: Bool?
+    func begin(_ stage: Stage, _ reason: Reason) {
+        failure = Failure(stage: stage, reason: reason)
+    }
+    var payload: [String: Any] {
+        var result: [String: Any] = ["observation_stage": failure.stage.rawValue,
+                                     "observation_reason": failure.reason.rawValue]
+        if let n = failure.visibleRows { result["visible_rows"] = n }
+        if let n = failure.totalRows { result["table_rows"] = n }
+        if let n = failure.rowsAfterBlocker { result["rows_after_blocker"] = n }
+        if let n = failure.imageCount { result["image_count"] = n }
+        if let ok = failure.bottomVerified { result["bottom_verified"] = ok }
+        if let ok = failure.partialAllowed { result["partial_allowed"] = ok }
+        if let restored { result["restore_verified"] = restored }
+        return result
+    }
+}
+
+private func observe(_ ui: AxControls, _ target: AxTarget, trace: ReadDiagnostics? = nil) -> AxObservation? {
+    guard ui.selected() == target else { trace?.failure.reason = .selection_unverified; return nil }
+    trace?.failure.reason = .invalid_observation
+    guard let value = ui.sample(target) else { return nil }
+    guard value.valid(for: target) else {
+        if !value.atBottom { trace?.failure.reason = .not_at_bottom }
+        return nil
+    }
+    guard ui.selected() == target else { trace?.failure.reason = .selection_unverified; return nil }
     return value
 }
 
-private func canLeave(_ ui: AxControls, _ target: AxTarget) -> Bool {
-    ui.mayAct() && ui.selected() == target && ui.composer() == "" && ui.mayAct()
+private func canLeave(_ ui: AxControls, _ target: AxTarget, trace: ReadDiagnostics?) -> Bool {
+    guard ui.mayAct() else { trace?.failure.reason = .activity_or_window_changed; return false }
+    guard ui.selected() == target else { trace?.failure.reason = .selection_unverified; return false }
+    guard let input = ui.composer() else { trace?.failure.reason = .no_composer; return false }
+    guard input.isEmpty else { trace?.failure.reason = .draft; return false }
+    guard ui.mayAct() else { trace?.failure.reason = .activity_or_window_changed; return false }
+    return true
 }
 
-func guardedRead(_ ui: AxControls, _ target: AxTarget, currentOnly: Bool, restore: Bool) -> AxObservation? {
+private func stableObservation(_ ui: AxControls, _ target: AxTarget, trace: ReadDiagnostics?) -> AxObservation? {
+    guard let first = observe(ui, target, trace: trace) else { return nil }
+    guard first.scope == .recent else { return first }
+    ui.pause()
+    guard let sample = observe(ui, target, trace: trace) else { return nil }
+    guard let next = sample.pinned(to: .recent), next.keys == first.keys else {
+        trace?.failure.reason = .unstable_table
+        return nil
+    }
+    return next
+}
+
+func guardedRead(_ ui: AxControls, _ target: AxTarget, currentOnly: Bool, restore: Bool,
+                 trace: ReadDiagnostics? = nil) -> AxObservation? {
+    trace?.restored = nil
+    trace?.begin(.original_selection, .selection_unverified)
     guard let original = ui.selected(), original.context == target.context else { return nil }
-    if original == target { return observe(ui, target) }
-    guard !currentOnly, canLeave(ui, original), let prior = observe(ui, original),
-        canLeave(ui, original), ui.select(target)
-    else { return nil }
+    if original == target {
+        trace?.begin(.target_messages, .selection_unverified)
+        return stableObservation(ui, target, trace: trace)
+    }
+    trace?.begin(.original_leave, .current_only)
+    guard !currentOnly, canLeave(ui, original, trace: trace) else { return nil }
+    trace?.begin(.original_messages, .selection_unverified)
+    guard let prior = stableObservation(ui, original, trace: trace) else { return nil }
+    guard prior.scope == .legacy || !prior.partial else { trace?.failure.reason = .incomplete_anchor; return nil }
+    trace?.begin(.original_recheck, .selection_unverified)
+    guard canLeave(ui, original, trace: trace) else { return nil }
+    trace?.begin(.select_target, .select_refused)
+    guard ui.select(target) else { return nil }
     var verified: AxObservation?
     // The header may change before the message table repaints. Demand two
     // equal reads and refuse the previous table, even when re-labelled.
     var last: AxObservation?
     for _ in 0..<8 {
         ui.pause()
+        trace?.begin(.target_messages, .activity_or_window_changed)
         guard ui.mayAct() else { return nil }
-        guard let next = observe(ui, target),
-            next.keys.map({ $0[3] }) != prior.keys.map({ $0[3] })
-        else {
+        guard let next = observe(ui, target, trace: trace) else { last = nil; continue }
+        // A resize can reveal or hide the first rows before a new table
+        // arrives. A shared suffix alone does not prove a conversation switch.
+        let width = min(next.messages.count, prior.messages.count)
+        guard !next.messages.suffix(width).elementsEqual(prior.messages.suffix(width), by: { $0.text == $1.text }) else {
+            trace?.failure.reason = .stale_table
             last = nil
             continue
         }
-        if last?.keys == next.keys && last?.partial == next.partial {
+        if last?.keys == next.keys && last?.partial == next.partial && last?.scope == next.scope {
             verified = next
             break
         }
+        trace?.failure.reason = .unstable_table
         last = next
     }
     guard restore else { return verified }
     // A successful AX selection request is not evidence that the previous
     // conversation is active again. Never retry a refused selection.
-    guard canLeave(ui, target), ui.select(original) else { return nil }
+    let targetFailure = trace?.failure
+    trace?.begin(.restore, .select_refused)
+    trace?.restored = false
+    guard canLeave(ui, target, trace: trace), ui.select(original) else { return nil }
     for _ in 0..<8 {
         ui.pause()
+        trace?.failure.reason = .activity_or_window_changed
         guard ui.mayAct() else { return nil }
-        if ui.selected() == original { return verified }
+        trace?.failure.reason = .restore_unverified
+        if ui.selected() == original {
+            trace?.restored = true
+            if let targetFailure { trace?.failure = targetFailure }
+            return verified
+        }
     }
     return nil
 }
@@ -253,7 +619,8 @@ struct AxSendResult {
     let code: String
 }
 
-func guardedSend(_ ui: AxControls, _ target: AxTarget, expectedTail: String, text: String, dryRun: Bool)
+func guardedSend(_ ui: AxControls, _ target: AxTarget, expectedTail: String, text: String, dryRun: Bool,
+                 currentOnly: Bool = false)
     -> AxSendResult
 {
     let denied = AxSendResult(state: "not_attempted", code: "AX_RECHECK_FAILED")
@@ -263,13 +630,13 @@ func guardedSend(_ ui: AxControls, _ target: AxTarget, expectedTail: String, tex
     }
     if dryRun { return AxSendResult(state: "dry_run", code: "AX_READ_ONLY") }
     guard ui.mayAct(),
-        let previous = guardedRead(ui, target, currentOnly: false, restore: false),
-        previous.token == expectedTail, ui.hasButton(), ui.mayAct(),
-        let ready = observe(ui, target), ready.token == expectedTail,
+        let observed = guardedRead(ui, target, currentOnly: currentOnly, restore: false),
+        let previous = observed.matching(token: expectedTail), ui.hasButton(), ui.mayAct(),
+        let ready = observe(ui, target)?.pinned(to: previous.scope), ready.token == expectedTail,
         ui.composer() == "", ui.mayAct(), ui.write(text)
     else { return denied }
     // Never clear or restore a draft: the user may have taken over.
-    guard ui.mayAct(), ui.hasButton(), let current = observe(ui, target), current.token == expectedTail,
+    guard ui.mayAct(), ui.hasButton(), let current = observe(ui, target)?.pinned(to: previous.scope), current.token == expectedTail,
         ui.composer() == text,
         ui.mayAct()
     else { return AxSendResult(state: "not_attempted", code: "AX_CHECK_DRAFT") }
@@ -280,7 +647,7 @@ func guardedSend(_ ui: AxControls, _ target: AxTarget, expectedTail: String, tex
         if value.confirms(previous: current, text: text) {
             return AxSendResult(state: "local_visible", code: "")
         }
-        if current.keys != value.keys { return unknown }
+        if current.keys != value.pinned(to: current.scope)?.keys { return unknown }
     }
     return unknown
 }

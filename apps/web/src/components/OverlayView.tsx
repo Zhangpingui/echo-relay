@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
+  PendingAction,
   PolishPreset,
   TraySummary,
   TraySummaryItem,
@@ -23,6 +24,7 @@ import {
   cancelBufferAction,
   getAction,
   getTraySummary,
+  getWeComLocalDiagnostics,
   initializeRuntimeApiConfig,
   polishAction,
   rejectAction,
@@ -36,7 +38,7 @@ import {
   setOverlayExpanded,
 } from "@/lib/desktop-bridge";
 
-import { actionOutcomeLabel, bufferCountdown, channelSendHold, isActiveAction } from "@/lib/labels";
+import { actionOutcomeLabel, bufferCountdown, channelSendHold, isActiveAction, weComSendHold } from "@/lib/labels";
 
 const PLATFORM_META: Record<
   string,
@@ -63,6 +65,14 @@ export function overlayCanApprove(item: TraySummaryItem, now: number) {
     item.status === "pending" ||
     bufferCountdown(item, now).remainingSec > 0
   );
+}
+
+// The tray summary gives only the platform. Use the fetched action to keep
+// the native guard specific to the local bridge, including on keyboard submit.
+export async function overlaySendHold(action: PendingAction) {
+  const hold = action.channel ? channelSendHold(action.channel) : null;
+  if (hold || action.channelId !== "wecom-local") return hold;
+  return weComSendHold(await getWeComLocalDiagnostics(action.id).catch(() => null), action);
 }
 
 export function OverlayView() {
@@ -243,8 +253,10 @@ export function OverlayView() {
       try {
         if (item.platform === "wecom" || item.platform === "wechat") {
           const { action } = await getAction(item.actionId);
-          const hold = action.channel && channelSendHold(action.channel);
-          if (hold || !isActiveAction(action.status) || action.riskLevel === "L3") {
+          const hold = await overlaySendHold(action);
+          if (hold || !isActiveAction(action.status) || action.riskLevel === "L3" ||
+              (action.channelId === "wecom-local" &&
+                (action.id !== item.actionId || !mountedRef.current || !expandedRef.current || visibleAction.current !== item.actionId))) {
             showFlash(hold || "待办已变化，请在工作台复核。", "err");
             await refreshSummary(true);
             return;

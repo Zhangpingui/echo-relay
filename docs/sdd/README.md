@@ -32,6 +32,7 @@
 | **Phase 7** | macOS 企微来信核对、人工接管与发送回执 · [讨论及估算](./phase-7/DECISIONS.md) | [phase-7/PRD.md](./phase-7/PRD.md) | [phase-7/TEST-SPEC.md](./phase-7/TEST-SPEC.md) | [离线验证通过](./phase-7/COMPLETION-AUDIT.md) · [交互回放](./phase-7/企微消息捕捉与发送复核.html) · **实机与机主验收待确认** |
 | **Phase 8** | 统一企微本机桥、旧客户端只读接入与安全回退 · [切换手册](./phase-8/MIGRATION.md) | [phase-8/PRD.md](./phase-8/PRD.md) | [phase-8/TEST-SPEC.md](./phase-8/TEST-SPEC.md) | [离线验收记录](./phase-8/COMPLETION-AUDIT.md) · [接入示意](./phase-8/企微桥统一接入与验收.html) |
 | **Phase 9** | 开源部署、通道恢复与自动回复验收 | [phase-9/PRD.md](./phase-9/PRD.md) | [phase-9/TEST-SPEC.md](./phase-9/TEST-SPEC.md) | [部署与回复流程验收](./phase-9/COMPLETION-AUDIT.md) · [使用说明](../../README.md) |
+| **Phase 10** | 企微身份、最小化接入、审批与发送保护 | [phase-10/PRD.md](./phase-10/PRD.md) | [phase-10/TEST-SPEC.md](./phase-10/TEST-SPEC.md) | 候选版，安装验收与真实会话分开记录 |
 
 ---
 

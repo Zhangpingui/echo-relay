@@ -150,7 +150,7 @@ it("allows the Web workspace build without native compilers and rejects explicit
   mkdirSync(dirname(entry));
   copyFileSync(new URL("../scripts/build-native.mjs", import.meta.url), entry);
   const sources = process.platform === "darwin"
-    ? ["wecom-ax.swift", "AxSafety.swift", "AxLease.swift"]
+    ? ["wecom-ax.swift", "AxSafety.swift", "AxLease.swift", "VerifiedReturn.swift"]
     : ["Cargo.toml", "src/main.rs", "src/safety.rs", "src/lease.rs", "src/win_guard.rs", "src/uia.rs"]
       .map((file) => join("wecom-uia", file));
   for (const source of sources) {

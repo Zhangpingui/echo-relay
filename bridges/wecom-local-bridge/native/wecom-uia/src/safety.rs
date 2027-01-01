@@ -131,10 +131,253 @@ pub fn sidebar_row_visible(frame: Rect, clip: Rect) -> bool {
         && clip.contains_point(frame.mid_x(), frame.mid_y())
 }
 
+/// The final materialized UIA child may be somewhere in the middle of a
+/// virtualized list. Geometry and provider evidence are both required.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BottomIssue {
+    PatternUnavailable,
+    InvalidScroll,
+    ScrolledUp,
+    CountUnverified,
+    RowsUnavailable,
+    LastRowClipped,
+    SourceChanged,
+    BottomChanged,
+}
+
+impl BottomIssue {
+    pub fn annotate(self, failure: &mut serde_json::Value) {
+        let reason = match self {
+            Self::PatternUnavailable => "uia_pattern_unavailable",
+            Self::InvalidScroll => "uia_scroll_invalid",
+            Self::ScrolledUp => "not_at_bottom",
+            Self::CountUnverified => "uia_row_count_unverified",
+            Self::RowsUnavailable => "table_rows_unavailable",
+            Self::LastRowClipped => "last_row_clipped",
+            Self::SourceChanged => "uia_bottom_source_changed",
+            Self::BottomChanged => "uia_bottom_changed",
+        };
+        failure["observation_stage"] = "message_bottom".into();
+        failure["observation_reason"] = reason.into();
+        failure["bottom_verified"] = false.into();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BottomSource { Scroll, Unscrollable, GridAndSet, Set }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BottomProof {
+    source: BottomSource,
+    rows: usize,
+    view_size: f64,
+}
+
+impl BottomProof {
+    pub fn from_provider(
+        scroll_available: Option<bool>,
+        scroll: impl FnOnce() -> Result<Self, BottomIssue>,
+        complete_set: impl FnOnce() -> Result<Self, BottomIssue>,
+    ) -> Result<Self, BottomIssue> {
+        match scroll_available {
+            Some(true) => scroll(),
+            Some(false) => complete_set(),
+            None => Err(BottomIssue::PatternUnavailable),
+        }
+    }
+
+    pub fn scroll(rows: usize, vertical: i32, percent: f64, view_size: f64) -> Result<Self, BottomIssue> {
+        if rows == 0 {
+            return Err(BottomIssue::RowsUnavailable);
+        }
+        let source = match vertical {
+            1 if view_size > 0.0 && view_size < 100.0 && (0.0..=100.0).contains(&percent) => {
+                if percent != 100.0 {
+                    return Err(BottomIssue::ScrolledUp);
+                }
+                BottomSource::Scroll
+            }
+            // UIA_ScrollPatternNoScroll is -1, not a position of zero.
+            0 if percent == -1.0 && view_size == 100.0 => BottomSource::Unscrollable,
+            _ => return Err(BottomIssue::InvalidScroll),
+        };
+        Ok(Self { source, rows, view_size })
+    }
+
+    pub fn complete_set(
+        rows: usize, grid_count: Option<i32>, positions: impl IntoIterator<Item = Option<(i32, i32)>>,
+    ) -> Result<Self, BottomIssue> {
+        // GridPattern can omit unloaded hidden rows. Independently require
+        // one-based positions and matching set sizes for the entire list.
+        let count = i32::try_from(rows).map_err(|_| BottomIssue::CountUnverified)?;
+        if count == 0 || grid_count.is_some_and(|n| n != count)
+            || !positions.into_iter().eq((1..=count).map(|i| Some((i, count))))
+        {
+            return Err(BottomIssue::CountUnverified);
+        }
+        let source = if grid_count.is_some() { BottomSource::GridAndSet } else { BottomSource::Set };
+        Ok(Self { source, rows, view_size: 100.0 })
+    }
+
+    pub fn recheck(
+        self, next: Self, same_pane: bool, same_end: bool, require_unchanged: bool,
+    ) -> Result<(), BottomIssue> {
+        if !same_pane || self.source != next.source {
+            return Err(BottomIssue::SourceChanged);
+        }
+        if require_unchanged && (!same_end || self != next) {
+            return Err(BottomIssue::BottomChanged);
+        }
+        Ok(())
+    }
+}
+
 pub fn status_reads_window(arguments: &[String]) -> bool {
     !arguments
         .iter()
         .any(|a| a == "--prompt" || a == "--permission-only")
+}
+
+pub fn is_minimized_watch(args: &[String], minimized: bool) -> bool {
+    minimized && args.first().map(String::as_str) == Some("chats")
+        && args.iter().any(|arg| arg == "--watch")
+}
+
+// Leave the contact name and option values opaque, even when they look
+// exactly like a flag. Only option positions may choose a dispatch method.
+fn verified_options(args: &[String]) -> Vec<usize> {
+    let mut positions = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        positions.push(i);
+        match args[i].as_str() {
+            "--subtitle" | "--context-id" | "--deadline-ms" | "--expected-tail" | "--limit" => i += 2,
+            _ => i += 1,
+        }
+    }
+    positions
+}
+
+pub fn verified_option_index(args: &[String], name: &str) -> Option<usize> {
+    if !matches!(args.first().map(String::as_str), Some("read-verified" | "send-verified")) {
+        return args.iter().position(|a| a == name);
+    }
+    verified_options(args).into_iter().find(|&i| args[i] == name)
+}
+
+pub fn recent_window_requested(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("read-verified" | "send-verified"))
+        && verified_option_index(args, "--recent-window").is_some()
+}
+
+pub fn valid_send_arguments(args: &[String]) -> bool {
+    if args.first().map(String::as_str) != Some("send-verified") || args.len() < 2 || args[1].is_empty() {
+        return false;
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for i in verified_options(args) {
+        let name = args[i].as_str();
+        if !seen.insert(name) {
+            return false;
+        }
+        let value = args.get(i + 1);
+        let valid = match name {
+            "--current-only" | "--recent-window" | "--dry-run" => true,
+            "--subtitle" => value.is_some(),
+            "--context-id" | "--expected-tail" => value.is_some_and(|s| !s.is_empty() && !s.starts_with("--")),
+            "--deadline-ms" => value.and_then(|v| v.parse::<f64>().ok()).is_some_and(f64::is_finite),
+            "--limit" => value.and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| (1..=20).contains(&n)),
+            // No alternate dispatch on Windows, including --verified-return.
+            _ => false,
+        };
+        if !valid {
+            return false;
+        }
+    }
+    ["--subtitle", "--context-id", "--expected-tail", "--deadline-ms"]
+        .iter().all(|key| seen.contains(key))
+}
+
+#[derive(Clone, Copy)]
+pub struct SidebarEvidence {
+    pub text_rows: usize,
+    pub layered_rows: usize,
+    pub selected_rows: usize,
+    pub right_pane: bool,
+}
+
+/// Ignore icon rails. A tied structural match is unsafe for both observation and actions.
+pub fn sidebar_index(candidates: &[SidebarEvidence]) -> Option<usize> {
+    let mut best = 0;
+    let mut result = None;
+    for (index, c) in candidates.iter().enumerate() {
+        let rank = [c.layered_rows > 0, c.selected_rows == 1, c.right_pane]
+            .into_iter()
+            .filter(|signal| *signal)
+            .count();
+        if c.text_rows == 0 || rank < 2 || rank < best {
+            continue;
+        }
+        result = (rank > best).then_some(index);
+        best = rank;
+    }
+    result
+}
+
+/// Reject preview lines and full-row controls before requesting their labels.
+pub fn watch_header_frame(frame: Rect, row: Rect) -> bool {
+    row.contains_rect(frame) && frame.max_y() <= row.mid_y() + 1.0
+}
+
+#[derive(Serialize)]
+pub struct WatchRow {
+    pub name: String,
+    pub subtitle: String,
+    pub selected: bool,
+    pub unread_count: i64,
+    pub has_unread_dot: bool,
+}
+
+pub fn minimized_watch_snapshot(probe: &str, rows: Option<Vec<WatchRow>>) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "window_minimized": true,
+        "observe_only": true,
+        "probe_context_id": probe,
+        "chat_list_found": rows.is_some(),
+        "chats": rows.unwrap_or_default(),
+    })
+}
+
+#[derive(PartialEq)]
+pub enum WatchComposer { Missing, Unknown, Draft, Empty }
+
+/// Structural hints only. Never substitute these for guarded_read.
+pub fn watch_anchor_state(
+    rows: &[(&str, bool)],
+    header: &str,
+    composer: WatchComposer,
+    has_messages: bool,
+) -> &'static str {
+    let mut selected = rows.iter().filter(|row| row.1);
+    let Some((name, _)) = selected.next() else { return "no_selection" };
+    let key = name.to_lowercase();
+    if selected.next().is_some() || rows.iter().filter(|row| row.0.to_lowercase() == key).count() != 1 {
+        return "ambiguous";
+    }
+    if composer == WatchComposer::Missing {
+        return "no_composer";
+    }
+    if !header_matches_target(header, name) {
+        return "unverified";
+    }
+    if composer == WatchComposer::Draft {
+        return "draft";
+    }
+    if !has_messages {
+        return "no_messages";
+    }
+    if composer == WatchComposer::Empty { "ready" } else { "unverified" }
 }
 
 fn is_hh_mm(s: &str) -> bool {
@@ -235,6 +478,14 @@ pub struct ParsedMessage {
     pub text: String,
     pub msg_type: String,
     pub time_text: String,
+    #[serde(skip)]
+    pub inline_marker: Option<String>,
+}
+
+pub fn inline_attachment_marker(raw: &str, text_area: bool) -> Option<String> {
+    let label = raw.trim();
+    (text_area && matches!(label, "\u{fffc}" | "[图片]" | "[表情]" | "[表情/图片]" | "[Image]" | "[Sticker]"))
+        .then(|| label.to_string())
 }
 
 /// Only a continuous, readable suffix can be compared to the next window.
@@ -256,14 +507,12 @@ impl MessageTail {
         self.partial
     }
 
-    pub fn cut_before_unreadable(&mut self, allow_partial: bool) -> bool {
-        if !allow_partial {
-            return false;
-        }
+    pub fn cut_before_unreadable(&mut self, allowed: bool, rows_after: usize) -> bool {
+        // Never bridge over an opaque row or keep its preceding timestamp.
         self.rows.clear();
         self.time.clear();
         self.partial = true;
-        true
+        allowed && rows_after > 0
     }
 
     pub fn window(&self, limit: usize) -> Option<(Vec<ParsedMessage>, bool)> {
@@ -437,6 +686,99 @@ pub struct AxTarget {
     pub subtitle: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObservationScope {
+    Legacy,
+    Full,
+    Recent,
+}
+
+/// Only the bridge can check an existing binding. The minimized-window
+/// epoch identifies a process and a window and cannot establish a binding.
+pub struct PassiveReadRequest {
+    pub target: AxTarget,
+    pub limit: usize,
+}
+
+impl PassiveReadRequest {
+    pub fn parse(args: &[String]) -> Option<Self> {
+        fn valid_label(s: &str) -> bool {
+            s.chars().count() <= 512 && s == s.trim() && !s.starts_with("--")
+                && !s.chars().any(char::is_control)
+        }
+        let [command, name, sub_flag, subtitle, epoch_flag, epoch, limit_flag, limit] = args else {
+            return None;
+        };
+        if command != "read-passive" || name.is_empty() || !valid_label(name)
+            || sub_flag != "--subtitle" || !valid_label(subtitle)
+            || epoch_flag != "--probe-context" || epoch.len() != 64
+            || !epoch.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || limit_flag != "--limit"
+        {
+            return None;
+        }
+        let limit = limit.parse::<usize>().ok()?;
+        (1..=20).contains(&limit).then(|| Self {
+            target: AxTarget { context: epoch.clone(), name: name.clone(), subtitle: subtitle.clone() },
+            limit,
+        })
+    }
+
+    pub fn check_window(&self, minimized: bool, epoch: Option<&str>) -> Result<(), &'static str> {
+        if !minimized {
+            return Err("AX_PASSIVE_NOT_MINIMIZED");
+        }
+        if epoch != Some(self.target.context.as_str()) {
+            return Err("AX_CONTEXT_CHANGED");
+        }
+        Ok(())
+    }
+
+    pub fn matches(&self, rows: &[WatchRow], header: &str) -> bool {
+        let mut selected = rows.iter().filter(|row| row.selected);
+        let Some(row) = selected.next() else { return false };
+        let key = self.target.name.to_lowercase();
+        selected.next().is_none() && row.name == self.target.name
+            && row.subtitle == self.target.subtitle && header == self.target.name
+            && rows.iter().filter(|r| r.name.to_lowercase() == key).count() == 1
+    }
+
+    /// The sampler has no access to an interactive driver or delivery state.
+    pub fn verify(
+        &self,
+        mut sample: impl FnMut() -> Result<AxObservation, &'static str>,
+        pause: impl FnOnce(),
+    ) -> Result<serde_json::Value, &'static str> {
+        let mut checked = || {
+            let view = sample()?;
+            if !view.valid(&self.target) || view.header != self.target.name || view.partial
+                || view.messages.len() > self.limit || view.scope == ObservationScope::Legacy
+                || (view.scope == ObservationScope::Recent
+                    && (view.messages.len() != 3 || !view.strict_last_three()))
+            {
+                return Err("AX_PASSIVE_OBSERVATION_INCOMPLETE");
+            }
+            Ok(view)
+        };
+        let first = checked()?;
+        pause();
+        let second = checked()?;
+        if first.scope != second.scope || first.messages != second.messages {
+            return Err("AX_PASSIVE_UNSTABLE");
+        }
+        let messages: Vec<_> = second.messages.iter().map(|m| serde_json::json!({
+            "direction": m.direction, "sender": m.sender, "text": m.text,
+            "msg_type": m.msg_type, "time_text": m.time_text,
+        })).collect();
+        Ok(serde_json::json!({
+            "ok": true, "observe_only": true, "window_minimized": true, "probe_context_id": self.target.context,
+            "verified": true, "at_bottom": true, "chat_name": self.target.name, "active_header": second.header,
+            "subtitle": self.target.subtitle, "messages": messages, "partial_window": false,
+            "recent_window": second.scope == ObservationScope::Recent,
+        }))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AxObservation {
     pub target: AxTarget,
@@ -444,19 +786,75 @@ pub struct AxObservation {
     pub at_bottom: bool,
     pub messages: Vec<ParsedMessage>,
     pub partial: bool,
+    pub scope: ObservationScope,
 }
 
 impl AxObservation {
+    fn strict_last_three(&self) -> bool {
+        self.at_bottom && self.messages.len() >= 3
+            && self.messages.iter().rev().take(3).enumerate().all(|(index, m)| {
+                let marker = index == 2 && m.msg_type == "image" && m.inline_marker.is_some();
+                matches!(m.direction.as_str(), "inbound" | "outbound") && (m.msg_type == "text" || marker)
+                    && !m.sender.is_empty() && !m.text.trim().is_empty()
+            })
+    }
+
+    /// Only the uninterrupted suffix after the last opaque row reaches here.
+    pub fn with_recent_window(mut self) -> Self {
+        self.scope = ObservationScope::Full;
+        if self.partial && self.strict_last_three() {
+            self.messages = self.messages.split_off(self.messages.len() - 3);
+            self.scope = ObservationScope::Recent;
+            self.partial = false;
+        }
+        self
+    }
+
+    /// A larger viewport after a repaint does not change the comparison width.
+    fn pinned(&self, required: ObservationScope) -> Option<Self> {
+        if self.partial {
+            return None;
+        }
+        if self.scope == required {
+            return Some(self.clone());
+        }
+        if self.scope != ObservationScope::Full || required != ObservationScope::Recent
+            || !self.strict_last_three()
+        {
+            return None;
+        }
+        let mut view = self.clone();
+        view.messages = view.messages.split_off(view.messages.len() - 3);
+        view.scope = ObservationScope::Recent;
+        Some(view)
+    }
+
+    fn matching(&self, expected: &str) -> Option<Self> {
+        if expected.is_empty() {
+            return None;
+        }
+        if self.tail_token() == expected {
+            return Some(self.clone());
+        }
+        self.pinned(ObservationScope::Recent).filter(|view| view.tail_token() == expected)
+    }
+
     pub fn keys(&self) -> Vec<Vec<String>> {
         self.messages
             .iter()
             .map(|m| {
-                vec![
+                let mut key = vec![
                     m.direction.clone(),
                     m.sender.clone(),
                     m.msg_type.clone(),
                     m.text.clone(),
-                ]
+                ];
+                if self.scope == ObservationScope::Recent {
+                    if let Some(marker) = &m.inline_marker {
+                        key.push(marker.clone());
+                    }
+                }
+                key
             })
             .collect()
     }
@@ -471,7 +869,13 @@ impl AxObservation {
         if last.direction != "inbound" || last.msg_type != "text" {
             return String::new();
         }
+        if self.scope == ObservationScope::Recent && !self.strict_last_three() {
+            return String::new();
+        }
         let mut payload = Vec::with_capacity(self.messages.len() + 1);
+        if self.scope == ObservationScope::Recent {
+            payload.push(vec!["recent-window-v1".into(), "3".into()]);
+        }
         payload.push(vec![
             self.target.context.clone(),
             self.target.name.clone(),
@@ -496,16 +900,28 @@ impl AxObservation {
     /// Require a non-empty continuous prefix of the new view, followed by
     /// exactly one new outgoing bubble. A cleared composer proves nothing.
     pub fn confirms(&self, previous: &AxObservation, text: &str) -> bool {
-        if self.partial || previous.partial || self.messages.len() <= 1 {
+        let Some(current) = self.pinned(previous.scope) else { return false };
+        let minimum = if previous.scope == ObservationScope::Recent { 3 } else { 2 };
+        if previous.partial || self.target != previous.target || current.messages.len() < minimum {
             return false;
         }
-        let Some(last) = self.messages.last() else {
+        let Some(last) = current.messages.last() else {
             return false;
         };
         if last.direction != "outbound" || last.msg_type != "text" || last.text != text {
             return false;
         }
-        let current_keys = self.keys();
+        if previous.scope == ObservationScope::Recent && self.scope == ObservationScope::Full
+            && self.messages.len() > 3
+        {
+            let mut prior = self.clone();
+            prior.messages.pop();
+            let Some(visible) = prior.pinned(ObservationScope::Recent) else { return false };
+            if visible.keys() != previous.keys() {
+                return false;
+            }
+        }
+        let current_keys = current.keys();
         let previous_keys = previous.keys();
         if current_keys == previous_keys {
             return false;
@@ -548,6 +964,16 @@ fn can_leave(ui: &mut dyn AxControls, target: &AxTarget) -> bool {
         && ui.may_act()
 }
 
+fn stable_observation(ui: &mut dyn AxControls, target: &AxTarget) -> Option<AxObservation> {
+    let first = observe(ui, target)?;
+    if first.scope != ObservationScope::Recent {
+        return Some(first);
+    }
+    ui.pause();
+    let next = observe(ui, target)?.pinned(ObservationScope::Recent)?;
+    (next.keys() == first.keys()).then_some(next)
+}
+
 pub fn guarded_read(
     ui: &mut dyn AxControls,
     target: &AxTarget,
@@ -559,16 +985,18 @@ pub fn guarded_read(
         return None;
     }
     if original == *target {
-        return observe(ui, target);
+        return stable_observation(ui, target);
     }
     if current_only || !can_leave(ui, &original) {
         return None;
     }
-    let prior = observe(ui, &original)?;
+    let prior = stable_observation(ui, &original)?;
+    if prior.scope != ObservationScope::Legacy && prior.partial {
+        return None;
+    }
     if !can_leave(ui, &original) || !ui.select(target) {
         return None;
     }
-    let prior_texts: Vec<&str> = prior.messages.iter().map(|m| m.text.as_str()).collect();
     let mut verified: Option<AxObservation> = None;
     // The header may change before the message table repaints. Demand two
     // equal reads and refuse the previous table, even when re-labelled.
@@ -582,13 +1010,18 @@ pub fn guarded_read(
             last = None;
             continue;
         };
-        let next_texts: Vec<&str> = next.messages.iter().map(|m| m.text.as_str()).collect();
-        if next_texts == prior_texts {
+        // Compare the entire shorter suffix. A change in viewport height
+        // can expose or hide earlier rows while the old table is still shown.
+        if next.messages.iter().rev().zip(prior.messages.iter().rev())
+            .all(|(new, old)| new.text == old.text)
+        {
             last = None;
             continue;
         }
         if let Some(prev_sample) = &last {
-            if prev_sample.keys() == next.keys() && prev_sample.partial == next.partial {
+            if prev_sample.keys() == next.keys() && prev_sample.partial == next.partial
+                && prev_sample.scope == next.scope
+            {
                 verified = Some(next);
                 break;
             }
@@ -627,6 +1060,7 @@ pub fn guarded_send(
     expected_tail: &str,
     text: &str,
     dry_run: bool,
+    current_only: bool,
 ) -> AxSendResult {
     let denied = AxSendResult {
         state: "not_attempted",
@@ -648,16 +1082,13 @@ pub fn guarded_send(
     if !ui.may_act() {
         return denied;
     }
-    let Some(previous) = guarded_read(ui, target, false, false) else {
+    let Some(previous) = guarded_read(ui, target, current_only, false).and_then(|o| o.matching(expected_tail)) else {
         return denied;
     };
-    if previous.tail_token() != expected_tail
-        || !ui.has_button()
-        || !ui.may_act()
-    {
+    if !ui.has_button() || !ui.may_act() {
         return denied;
     }
-    let Some(ready) = observe(ui, target) else {
+    let Some(ready) = observe(ui, target).and_then(|o| o.pinned(previous.scope)) else {
         return denied;
     };
     if ready.tail_token() != expected_tail
@@ -674,7 +1105,7 @@ pub fn guarded_send(
             code: "AX_CHECK_DRAFT",
         };
     }
-    let Some(current) = observe(ui, target) else {
+    let Some(current) = observe(ui, target).and_then(|o| o.pinned(previous.scope)) else {
         return AxSendResult {
             state: "not_attempted",
             code: "AX_CHECK_DRAFT",
@@ -706,7 +1137,7 @@ pub fn guarded_send(
                 code: "",
             };
         }
-        if current.keys() != value.keys() {
+        if value.pinned(current.scope).map(|v| v.keys()) != Some(current.keys()) {
             return unknown;
         }
     }
@@ -716,6 +1147,444 @@ pub fn guarded_send(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_bottom_needs_exact_end_or_a_consistent_non_scrollable_view() {
+        use BottomIssue::*;
+        assert!(BottomProof::scroll(8, 1, 100.0, 12.5).is_ok());
+        assert!(BottomProof::scroll(1, 0, -1.0, 100.0).is_ok());
+        for percent in [0.0, 1.0, 99.0, 99.999999] {
+            assert_eq!(BottomProof::scroll(8, 1, percent, 25.0), Err(ScrolledUp));
+        }
+        for percent in [-1.0, -0.1, 100.000001, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(BottomProof::scroll(8, 1, percent, 25.0), Err(InvalidScroll));
+        }
+        for view in [-1.0, 0.0, 100.0, 100.01, f64::NAN, f64::INFINITY] {
+            assert_eq!(BottomProof::scroll(8, 1, 100.0, view), Err(InvalidScroll));
+        }
+        for (flag, percent, view) in [
+            (0, 0.0, 100.0), (0, 100.0, 100.0), (0, -1.0, 99.99),
+            (0, -1.0, f64::NAN), (0, f64::NAN, 100.0), (-1, 100.0, 20.0), (2, 100.0, 20.0),
+        ] {
+            assert_eq!(BottomProof::scroll(8, flag, percent, view), Err(InvalidScroll));
+        }
+        assert_eq!(BottomProof::scroll(0, 1, 100.0, 25.0), Err(RowsUnavailable));
+    }
+
+    #[test]
+    fn unavailable_scroll_or_provider_failure_never_falls_back_to_rows() {
+        use BottomIssue::*;
+        let uncalled = || -> Result<BottomProof, BottomIssue> { panic!("unexpected provider fallback") };
+        assert_eq!(BottomProof::from_provider(None, uncalled, uncalled), Err(PatternUnavailable));
+        for reason in [InvalidScroll, ScrolledUp, PatternUnavailable] {
+            assert_eq!(BottomProof::from_provider(Some(true), || Err(reason), uncalled), Err(reason));
+        }
+        let full = || BottomProof::complete_set(1, Some(1), [Some((1, 1))]);
+        assert_eq!(BottomProof::from_provider(Some(false), uncalled, full), full());
+        assert_eq!(BottomProof::from_provider(Some(false), uncalled, || Err(CountUnverified)), Err(CountUnverified));
+    }
+
+    fn set_proof(rows: usize, grid: Option<i32>, end: i32, size: i32) -> Result<BottomProof, BottomIssue> {
+        let sequence = (1..rows).map(|n| Some((n as i32, size))).chain([Some((end, size))]);
+        BottomProof::complete_set(rows, grid, sequence)
+    }
+
+    #[test]
+    fn a_materialized_subset_never_establishes_the_grid_end() {
+        assert!(set_proof(8, Some(8), 8, 8).is_ok());
+        assert!(set_proof(8, None, 8, 8).is_ok());
+        for (loaded, grid, position, size) in [
+            (8, Some(8), 8, 20), (8, Some(8), 20, 20), (8, Some(20), 8, 8),
+            (8, Some(8), 7, 8), (8, Some(8), 9, 8), (8, Some(-1), 8, 8),
+            (8, Some(0), 8, 8), (8, Some(8), 0, 0), (8, None, -1, -1),
+            (8, None, 0, 8), (8, None, 8, 9), (8, None, 9, 9), (0, Some(0), 0, 0),
+            (usize::MAX, None, -1, -1),
+        ] {
+            assert!(set_proof(loaded, grid, position, size).is_err());
+        }
+        let first = Some((1, 3));
+        let middle = Some((2, 3));
+        let last = Some((3, 3));
+        for invalid in [
+            vec![first, first, last], vec![middle, first, last],
+            vec![first, None, last], vec![first, Some((2, 4)), last],
+            vec![first, last], vec![first, middle, last, last],
+        ] {
+            assert_eq!(BottomProof::complete_set(3, Some(3), invalid), Err(BottomIssue::CountUnverified));
+        }
+    }
+
+    #[test]
+    fn bottom_evidence_is_anchored_to_one_pane_and_provider() {
+        use BottomIssue::*;
+        let first = BottomProof::scroll(8, 1, 100.0, 25.0).unwrap();
+        let resized = BottomProof::scroll(8, 1, 100.0, 27.0).unwrap();
+        let added = BottomProof::scroll(9, 1, 100.0, 25.0).unwrap();
+        let grid = set_proof(8, Some(8), 8, 8).unwrap();
+        let set = set_proof(8, None, 8, 8).unwrap();
+        assert_eq!(first.recheck(first, true, true, true), Ok(()));
+        assert_eq!(first.recheck(first, false, true, false), Err(SourceChanged));
+        assert_eq!(first.recheck(first, true, false, true), Err(BottomChanged));
+        assert_eq!(first.recheck(resized, true, true, true), Err(BottomChanged));
+        assert_eq!(first.recheck(added, true, true, true), Err(BottomChanged));
+        // A new bubble is possible between separate samples, never during a sample.
+        assert_eq!(first.recheck(added, true, false, false), Ok(()));
+        for stable in [true, false] {
+            for (before, after) in [(first, grid), (first, set), (grid, first), (set, grid), (grid, set)] {
+                assert_eq!(before.recheck(after, true, true, stable), Err(SourceChanged));
+            }
+        }
+        for issue in [ScrolledUp, InvalidScroll, RowsUnavailable, PatternUnavailable,
+                      CountUnverified, SourceChanged, BottomChanged, LastRowClipped] {
+            let mut failure = serde_json::json!({"ok": false, "delivery_state": "unknown"});
+            issue.annotate(&mut failure);
+            assert_eq!(failure["observation_stage"], "message_bottom");
+            assert_eq!(failure["bottom_verified"], false);
+            assert_eq!(failure["delivery_state"], "unknown");
+            assert_eq!(failure.as_object().unwrap().len(), 5);
+            assert!(failure["observation_reason"].as_str().unwrap().chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        }
+    }
+
+    #[test]
+    fn unsupported_dispatch_is_rejected_without_mistaking_data_for_flags() {
+        let base = ["send-verified", "甲", "--subtitle", "一组", "--context-id", "epoch",
+            "--expected-tail", "tail", "--deadline-ms", "1000000"].map(String::from);
+        let request = |flags: &[&str]| {
+            let mut args = base.to_vec();
+            args.extend(flags.iter().map(|f| f.to_string()));
+            args
+        };
+        assert!(valid_send_arguments(&base));
+        assert!(valid_send_arguments(&request(&["--current-only", "--recent-window"])));
+        assert!(valid_send_arguments(&request(&["--dry-run", "--limit", "20"])));
+        for flags in [
+            vec!["--verified-return"], vec!["--recent-window", "--verified-return"],
+            vec!["--current-only", "--recent-window", "--verified-return"],
+            vec!["--verified-return", "--current-only"], vec!["--verified-return=true"],
+            vec!["--limit", "--verified-return"], vec!["--current-only", "--current-only"],
+            vec!["--subtitle", "二组"],
+        ] {
+            assert!(!valid_send_arguments(&request(&flags)), "{flags:?}");
+        }
+        for label in ["--verified-return", "--current-only", "--dry-run", "--recent-window", "--subtitle", "--context-id"] {
+            let mut named = base.clone();
+            named[1] = label.into();
+            named[3] = label.into();
+            assert!(valid_send_arguments(&named));
+            assert_eq!(verified_option_index(&named, "--subtitle"), Some(2));
+            assert_eq!(verified_option_index(&named, "--context-id"), Some(4));
+            assert_eq!(verified_option_index(&named, "--verified-return"), None);
+            assert_eq!(verified_option_index(&named, "--current-only"), None);
+            assert_eq!(verified_option_index(&named, "--dry-run"), None);
+            assert!(!recent_window_requested(&named));
+        }
+    }
+
+    #[test]
+    fn passive_read_requires_explicit_epoch_and_unique_selected_title() {
+        let epoch = "a".repeat(64);
+        let args = ["read-passive", "Alice", "--subtitle", "一组", "--probe-context", &epoch, "--limit", "20"].map(String::from);
+        let request = PassiveReadRequest::parse(&args).unwrap();
+        for extra in ["--restore", "--current-only", "--verified-return", "--watch"] {
+            let mut bad = args.to_vec();
+            bad.push(extra.to_string());
+            assert!(PassiveReadRequest::parse(&bad).is_none());
+        }
+        for (index, value) in [
+            (0, "read-verified"), (1, ""), (1, " Alice"), (1, "Alice\nBob"),
+            (2, "--context-id"), (3, "--watch"), (4, "--context-id"), (5, "none"),
+            (6, "--archive"), (7, "0"), (7, "21"),
+        ] {
+            let mut bad = args.clone();
+            bad[index] = value.into();
+            assert!(PassiveReadRequest::parse(&bad).is_none());
+        }
+        assert_eq!(request.check_window(true, Some(&epoch)), Ok(()));
+        assert_eq!(request.check_window(false, Some(&epoch)), Err("AX_PASSIVE_NOT_MINIMIZED"));
+        assert_eq!(request.check_window(true, Some("different")), Err("AX_CONTEXT_CHANGED"));
+        assert_eq!(request.check_window(true, None), Err("AX_CONTEXT_CHANGED"));
+        let row = |name: &str, subtitle: &str, selected| WatchRow {
+            name: name.into(), subtitle: subtitle.into(), selected, unread_count: 0, has_unread_dot: false,
+        };
+        let chosen = || row("Alice", "一组", true);
+        assert!(request.matches(&[chosen()], "Alice"));
+        assert!(!request.matches(&[], "Alice"));
+        assert!(!request.matches(&[chosen()], "Bob"));
+        assert!(!request.matches(&[row("Alice", "二组", true)], "Alice"));
+        assert!(!request.matches(&[row("Alice", "一组", false)], "Alice"));
+        assert!(!request.matches(&[chosen(), row("Bob", "", true)], "Alice"));
+        assert!(!request.matches(&[chosen(), row("ALICE", "二组", false)], "Alice"));
+    }
+
+    #[test]
+    fn passive_read_requires_two_identical_complete_views_without_credentials() {
+        let epoch = "a".repeat(64);
+        let args = ["read-passive", "甲", "--subtitle", "一组", "--probe-context", &epoch, "--limit", "3"].map(String::from);
+        let request = PassiveReadRequest::parse(&args).unwrap();
+        let good = AxObservation {
+            target: request.target.clone(), header: "甲".into(), at_bottom: true,
+            messages: vec![msg_inbound()], partial: false, scope: ObservationScope::Full,
+        };
+        let mut calls = 0;
+        let mut pauses = 0;
+        let payload = request.verify(|| { calls += 1; Ok(good.clone()) }, || pauses += 1).unwrap();
+        assert_eq!((calls, pauses), (2, 1));
+        assert_eq!(payload, serde_json::json!({
+            "ok": true, "observe_only": true, "window_minimized": true, "probe_context_id": epoch,
+            "verified": true, "at_bottom": true, "chat_name": "甲", "active_header": "甲", "subtitle": "一组",
+            "messages": [{"direction": "inbound", "sender": "甲", "text": "好", "msg_type": "text", "time_text": ""}],
+            "partial_window": false, "recent_window": false
+        }));
+        let mut marker = msg_inbound();
+        marker.msg_type = "image".into();
+        marker.text = "[图片]".into();
+        marker.inline_marker = inline_attachment_marker("[图片]", true);
+        let short = AxObservation {
+            messages: vec![marker, msg_old(), msg_inbound()],
+            scope: ObservationScope::Recent, ..good.clone()
+        };
+        let recent = request.verify(|| Ok(short.clone()), || {}).unwrap();
+        assert_eq!(recent["recent_window"], true);
+        assert_eq!(recent["messages"].as_array().unwrap().len(), 3);
+        assert!(recent["messages"][0].get("inline_marker").is_none());
+        for reason in ["scope", "time", "marker", "target", "heading", "partial", "scrolled", "legacy", "gap", "long", "opaque"] {
+            let mut bad = short.clone();
+            match reason {
+                "scope" => bad.scope = ObservationScope::Full,
+                "time" => bad.messages[2].time_text = "09:00".into(),
+                "marker" => bad.messages[0].inline_marker = Some("[表情]".into()),
+                "target" => bad.target.context = "different".into(),
+                "heading" => bad.header = "乙".into(),
+                "partial" => bad.partial = true,
+                "scrolled" => bad.at_bottom = false,
+                "legacy" => bad.scope = ObservationScope::Legacy,
+                "gap" => { bad.messages.remove(0); },
+                "long" => { bad.scope = ObservationScope::Full; bad.messages.push(msg_inbound()); },
+                _ => bad.messages[0].inline_marker = None,
+            }
+            let mut samples = [short.clone(), bad].into_iter();
+            let code = request.verify(|| Ok(samples.next().unwrap()), || {}).unwrap_err();
+            assert_eq!(code, if matches!(reason, "time" | "marker" | "scope") {
+                "AX_PASSIVE_UNSTABLE"
+            } else { "AX_PASSIVE_OBSERVATION_INCOMPLETE" }, "{reason}");
+        }
+        let mut samples = [Ok(good), Err("AX_CONTEXT_CHANGED")].into_iter();
+        assert_eq!(request.verify(|| samples.next().unwrap(), || {}), Err("AX_CONTEXT_CHANGED"));
+    }
+
+    #[test]
+    fn current_only_send_never_selects_another_conversation() {
+        for (current_only, already_selected, expected_log) in [
+            (true, false, vec![]),
+            (true, true, vec!["write", "press"]),
+            (false, false, vec!["select-甲", "write", "press"]),
+        ] {
+            let mut fixture = Fixture::new();
+            if !already_selected {
+                fixture.current = Some(target_second());
+            }
+            fixture.after_press = Some(Box::new(|fx| fx.rows.push(msg_old())));
+            let result = guarded_send(&mut fixture, &target_first(), &baseline_token(), "收到", false, current_only);
+            assert_eq!(result.state, if expected_log.is_empty() { "not_attempted" } else { "local_visible" });
+            assert_eq!(fixture.log, expected_log);
+        }
+    }
+
+    #[test]
+    fn recent_window_requires_three_complete_bubbles_and_two_echo_matches() {
+        for command in ["read-verified", "send-verified"] {
+            assert!(recent_window_requested(&[command, "甲", "--subtitle", "组", "--recent-window"].map(String::from)));
+            assert!(!recent_window_requested(&[command, "--recent-window", "--subtitle", "--recent-window"].map(String::from)));
+        }
+        assert!(!recent_window_requested(&["chats", "--limit", "60", "--recent-window"].map(String::from)));
+        let view = |messages, partial| AxObservation {
+            target: target_first(),
+            header: "甲".into(),
+            at_bottom: true,
+            messages,
+            partial,
+            scope: ObservationScope::Legacy,
+        }.with_recent_window();
+        let rows = vec![msg_old(), msg_inbound(), msg_old(), msg_inbound()];
+        let full = view(rows.clone(), false);
+        let recent = view(rows.clone(), true);
+        assert_eq!(full.scope, ObservationScope::Full);
+        assert_eq!(full.messages.len(), 4);
+        assert_eq!(recent.scope, ObservationScope::Recent);
+        assert_eq!(recent.messages.len(), 3);
+        assert!(!recent.partial && recent.tail_token().len() == 64);
+        assert_ne!(recent.tail_token(), full.tail_token());
+        assert_ne!(recent.tail_token(), view(rows[1..].to_vec(), false).tail_token());
+        assert_eq!(full.matching(&recent.tail_token()), Some(recent.clone()));
+        assert!(recent.matching(&full.tail_token()).is_none());
+        let mut opaque = msg_inbound();
+        opaque.direction = "unknown".into();
+        let mut image = msg_inbound();
+        image.msg_type = "image".into();
+        image.text = "[图片]".into();
+        let mut inline = image.clone();
+        inline.inline_marker = inline_attachment_marker("\u{fffc}", true);
+        assert!(inline.inline_marker.is_some());
+        assert!(inline_attachment_marker("\u{fffc}", false).is_none());
+        assert!(inline_attachment_marker("\u{fffc}\u{fffc}", true).is_none());
+        assert!(inline_attachment_marker("普通文本", true).is_none());
+        let marked = view(vec![msg_old(), inline.clone(), msg_old(), msg_inbound()], true);
+        assert_eq!(marked.scope, ObservationScope::Recent);
+        assert!(!marked.tail_token().is_empty());
+        let mut changed = inline.clone();
+        changed.inline_marker = inline_attachment_marker("[图片]", true);
+        assert!(view(vec![inline.clone(), msg_old(), msg_inbound(), msg_old()], false).confirms(&marked, "收到"));
+        assert!(!view(vec![changed.clone(), msg_old(), msg_inbound(), msg_old()], false).confirms(&marked, "收到"));
+        assert_ne!(marked.tail_token(), view(vec![changed, msg_old(), msg_inbound()], true).tail_token());
+        assert!(view(vec![msg_old(), msg_inbound(), msg_old()], true).confirms(&marked, "收到"));
+        let initial = view(vec![msg_inbound()], false);
+        assert!(!initial.partial && !initial.tail_token().is_empty());
+        assert!(view(vec![msg_inbound(), msg_old()], false).confirms(&initial, "收到"));
+        for incomplete in [
+            vec![msg_old(), msg_inbound()],
+            vec![image.clone(), msg_old(), msg_inbound()],
+            vec![msg_inbound(), inline.clone(), msg_inbound()],
+            vec![msg_old(), msg_inbound(), inline],
+            vec![opaque.clone(), msg_old(), msg_inbound()],
+            vec![msg_old(), image, msg_inbound()],
+            vec![msg_inbound(), msg_old(), opaque],
+        ] {
+            let result = view(incomplete, true);
+            assert!(result.partial && result.tail_token().is_empty());
+        }
+        let mut sent = rows.clone();
+        sent.push(msg_old());
+        for partial in [true, false] {
+            assert!(view(sent.clone(), partial).confirms(&recent, "收到"));
+        }
+        assert!(!view(vec![msg_inbound(), msg_old()], false).confirms(&recent, "收到"));
+        assert!(!view(vec![msg_inbound(), msg_inbound(), msg_old()], false).confirms(&recent, "收到"));
+        assert!(!view(vec![msg_old(), msg_old(), msg_inbound(), msg_old()], false).confirms(&recent, "收到"));
+        let mut f = Fixture::new();
+        f.recent_window = true;
+        f.partial = true;
+        f.rows = rows.clone();
+        f.after_press = Some(Box::new(|fx| {
+            fx.partial = false;
+            fx.rows.push(msg_old());
+        }));
+        assert_eq!(guarded_send(&mut f, &target_first(), &recent.tail_token(), "收到", false, false).state, "local_visible");
+        assert_eq!(f.log, vec!["write", "press"]);
+        let mut unstable = Fixture::new();
+        unstable.recent_window = true;
+        unstable.partial = true;
+        unstable.rows = rows;
+        unstable.on_read = Some(Box::new(|fx| {
+            fx.rows.push(if fx.rows.len() % 2 == 0 { msg_old() } else { msg_inbound() });
+        }));
+        assert!(guarded_read(&mut unstable, &target_first(), true, false).is_none());
+        assert!(guarded_read(&mut unstable, &target_second(), false, true).is_none());
+        assert!(unstable.log.is_empty());
+        let mut partial = Fixture::new();
+        partial.recent_window = true;
+        partial.partial = true;
+        assert!(guarded_read(&mut partial, &target_second(), false, true).is_none());
+        assert!(partial.log.is_empty());
+
+        for current in ["wider", "narrower", "lost_echo", "changed_echo"] {
+            let mut fx = Fixture::new();
+            fx.recent_window = true;
+            fx.rows = full.messages.clone();
+            fx.preparing = Some(Box::new(move |f| {
+                if current == "narrower" { f.partial = true }
+            }));
+            fx.after_press = Some(Box::new(move |f| match current {
+                "lost_echo" => f.rows = vec![msg_inbound(), msg_old()],
+                "changed_echo" => f.rows = vec![msg_old(), msg_old(), msg_inbound(), msg_old()],
+                _ => f.rows.push(msg_old()),
+            }));
+            let expected = if current == "narrower" { full.tail_token() } else { recent.tail_token() };
+            let result = guarded_send(&mut fx, &target_first(), &expected, "收到", false, false);
+            if current == "narrower" {
+                assert_eq!(result.state, "not_attempted");
+                assert!(fx.log.is_empty());
+            } else {
+                assert_eq!(result.state, if current == "wider" { "local_visible" } else { "unknown" });
+                assert_eq!(fx.log, vec!["write", "press"]);
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_uses_structure_instead_of_height() {
+        let nav = SidebarEvidence { text_rows: 0, layered_rows: 0, selected_rows: 0, right_pane: true };
+        let chat = SidebarEvidence { text_rows: 8, layered_rows: 7, selected_rows: 1, right_pane: true };
+        let messages = SidebarEvidence { text_rows: 6, layered_rows: 3, selected_rows: 0, right_pane: false };
+        let offscreen = SidebarEvidence { text_rows: 8, layered_rows: 8, selected_rows: 0, right_pane: true };
+        let selected_only = SidebarEvidence { text_rows: 1, layered_rows: 0, selected_rows: 1, right_pane: false };
+        let single_line = SidebarEvidence { text_rows: 8, layered_rows: 0, selected_rows: 1, right_pane: true };
+        assert_eq!(sidebar_index(&[nav, chat, messages]), Some(1));
+        assert_eq!(sidebar_index(&[offscreen, nav]), Some(0));
+        assert_eq!(sidebar_index(&[chat, chat]), None);
+        assert_eq!(sidebar_index(&[selected_only]), None);
+        assert_eq!(sidebar_index(&[offscreen, single_line]), None);
+        assert_eq!(sidebar_index(&[offscreen, single_line, chat]), Some(2));
+        assert_eq!(sidebar_index(&[nav, messages]), None);
+        assert_eq!(sidebar_index(&[nav]), None);
+        assert_eq!(sidebar_index(&[]), None);
+    }
+
+    #[test]
+    fn minimized_watch_exposes_only_sidebar_metadata() {
+        let args = ["chats", "--limit", "60", "--watch"].map(String::from);
+        assert!(is_minimized_watch(&args, true));
+        assert!(!is_minimized_watch(&args, false));
+        assert!(!is_minimized_watch(&["chats".into()], true));
+        for cmd in ["status", "inspect", "read-verified", "send-verified"] {
+            assert!(!is_minimized_watch(&[cmd.into(), "--watch".into()], true));
+        }
+        let row = Rect::new(8.0, 12.0, 292.0, 60.0);
+        assert!(watch_header_frame(Rect::new(65.0, 20.0, 85.0, 18.0), row));
+        for frame in [Rect::new(65.0, 44.0, 85.0, 18.0), row, Rect::NULL] {
+            assert!(!watch_header_frame(frame, row));
+        }
+        let probe = local_digest(&[vec!["test".into(), "pid".into(), "start".into(), "window".into()]]);
+        let empty = minimized_watch_snapshot(&probe, None);
+        assert_eq!(empty["chat_list_found"], false);
+        assert_eq!(empty["chats"], serde_json::json!([]));
+        let item = WatchRow {
+            name: "甲".into(), subtitle: "一组".into(), selected: true,
+            unread_count: 2, has_unread_dot: false,
+        };
+        assert_eq!(minimized_watch_snapshot(&probe, Some(vec![item])), serde_json::json!({
+            "ok": true, "window_minimized": true, "observe_only": true,
+            "probe_context_id": probe, "chat_list_found": true,
+            "chats": [{"name": "甲", "subtitle": "一组", "selected": true,
+                       "unread_count": 2, "has_unread_dot": false}]
+        }));
+    }
+
+    #[test]
+    fn watch_diagnostics_never_authorize_a_switch() {
+        use WatchComposer::*;
+        let state = |rows: &[(&str, bool)], header: &str, input, messages| {
+            watch_anchor_state(rows, header, input, messages)
+        };
+        let active = &[("甲", true)];
+        assert_eq!(state(&[("甲", false)], "甲", Empty, true), "no_selection");
+        assert_eq!(state(&[("甲", true), ("乙", true)], "甲", Empty, true), "ambiguous");
+        assert_eq!(state(&[("甲", true), ("甲", false)], "甲", Empty, true), "ambiguous");
+        assert_eq!(state(active, "", Empty, true), "unverified");
+        assert_eq!(state(active, "甲", Missing, true), "no_composer");
+        assert_eq!(state(active, "甲", Draft, true), "draft");
+        assert_eq!(state(active, "甲", Unknown, true), "unverified");
+        assert_eq!(state(active, "甲", Empty, false), "no_messages");
+        assert_eq!(state(active, "甲", Empty, true), "ready");
+
+        for draft in [None, Some("合成草稿".into())] {
+            let mut f = Fixture::new();
+            f.draft = draft;
+            assert!(guarded_read(&mut f, &target_second(), false, true).is_none());
+            assert!(guarded_read(&mut f, &target_first(), true, false).is_some());
+            assert!(f.log.is_empty());
+        }
+    }
 
     fn target_first() -> AxTarget {
         AxTarget {
@@ -740,6 +1609,7 @@ mod tests {
             text: "好".into(),
             msg_type: "text".into(),
             time_text: String::new(),
+            inline_marker: None,
         }
     }
 
@@ -750,6 +1620,7 @@ mod tests {
             text: "收到".into(),
             msg_type: "text".into(),
             time_text: String::new(),
+            inline_marker: None,
         }
     }
 
@@ -760,6 +1631,7 @@ mod tests {
             at_bottom: true,
             messages: vec![msg_old(), msg_inbound()],
             partial: false,
+            scope: ObservationScope::Legacy,
         }
         .tail_token()
     }
@@ -770,8 +1642,11 @@ mod tests {
         draft: Option<String>,
         wrong_header: bool,
         at_bottom: bool,
+        recent_window: bool,
+        partial: bool,
         can_send: bool,
         rows: Vec<ParsedMessage>,
+        other_rows: Vec<ParsedMessage>,
         log: Vec<String>,
         block_return: bool,
         ignore_return: bool,
@@ -790,8 +1665,13 @@ mod tests {
                 draft: Some(String::new()),
                 wrong_header: false,
                 at_bottom: true,
+                recent_window: false,
+                partial: false,
                 can_send: true,
                 rows: vec![msg_old(), msg_inbound()],
+                other_rows: vec![ParsedMessage {
+                    sender: "乙".into(), text: "另一条".into(), ..msg_inbound()
+                }],
                 log: Vec::new(),
                 block_return: false,
                 ignore_return: false,
@@ -804,7 +1684,7 @@ mod tests {
         }
 
         fn send(&mut self, dry: bool) -> AxSendResult {
-            guarded_send(self, &target_first(), &baseline_token(), "收到", dry)
+            guarded_send(self, &target_first(), &baseline_token(), "收到", dry, false)
         }
     }
 
@@ -847,24 +1727,17 @@ mod tests {
                 cb(self);
                 self.on_read = Some(cb);
             }
-            let second_rows = vec![ParsedMessage {
-                direction: "inbound".into(),
-                sender: "乙".into(),
-                text: "另一条".into(),
-                msg_type: "text".into(),
-                time_text: String::new(),
-            }];
             let messages = if actual == target_first() {
                 if self.stale_reads_remaining > 0 {
                     self.stale_reads_remaining -= 1;
-                    second_rows
+                    self.other_rows.clone()
                 } else {
                     self.rows.clone()
                 }
             } else {
-                second_rows
+                self.other_rows.clone()
             };
-            Some(AxObservation {
+            let observation = AxObservation {
                 header: if self.wrong_header {
                     "甲@公司".into()
                 } else {
@@ -873,8 +1746,10 @@ mod tests {
                 target: actual,
                 at_bottom: self.at_bottom,
                 messages,
-                partial: false,
-            })
+                partial: self.partial,
+                scope: ObservationScope::Legacy,
+            };
+            Some(if self.recent_window { observation.with_recent_window() } else { observation })
         }
 
         fn write(&mut self, text: &str) -> bool {
@@ -1023,8 +1898,8 @@ mod tests {
         let mut tail = MessageTail::new();
         tail.time = "12:30".into();
         tail.rows.push(msg_old());
-        assert!(!tail.cut_before_unreadable(false));
-        assert!(tail.cut_before_unreadable(true));
+        assert!(!tail.cut_before_unreadable(false, 5));
+        assert!(tail.cut_before_unreadable(true, 5));
         assert!(tail.time.is_empty() && tail.rows.is_empty() && tail.is_partial());
         assert!(tail.window(20).is_none());
         tail.rows.push(msg_inbound());
@@ -1035,15 +1910,75 @@ mod tests {
             at_bottom: true,
             messages: rows,
             partial: is_partial,
+            scope: ObservationScope::Legacy,
         };
         assert!(obs.valid(&target_first()));
         assert_eq!(obs.messages.len(), 1);
         assert!(obs.tail_token().is_empty());
+        tail.rows.push(msg_old());
+        tail.time = "11:30".into();
+        assert!(tail.cut_before_unreadable(true, 2));
+        tail.rows.extend([msg_inbound(), msg_inbound()]);
+        let (suffix, partial) = tail.window(20).unwrap();
+        assert!(partial && suffix.len() == 2 && tail.time.is_empty());
+        assert!(!tail.cut_before_unreadable(true, 0));
+        assert!(tail.window(20).is_none());
 
         let t1 = baseline_token();
         let t2 = baseline_token();
         assert_eq!(t1.len(), 64);
         assert_eq!(t1, t2);
+    }
+
+    #[test]
+    fn resized_prior_table_cannot_authorize_reads_or_writes() {
+        let same_body = || ParsedMessage {
+            sender: "乙".into(), time_text: "10:00".into(), ..msg_inbound()
+        };
+        let three = || vec![same_body(), msg_old(), same_body()];
+        let pair = || vec![msg_old(), msg_inbound()];
+        for (prior, target, short_prior, short_target) in [
+            (three(), pair(), true, false),
+            (three(), pair(), false, false),
+            (vec![same_body()], pair(), false, false),
+            (vec![msg_old(), same_body()], vec![msg_inbound(), msg_old(), msg_inbound()], false, true),
+        ] {
+            let mut f = Fixture::new();
+            f.current = Some(target_second());
+            f.other_rows = prior;
+            f.rows = target.clone();
+            f.recent_window = true;
+            f.on_read = Some(Box::new(move |fx| {
+                fx.partial = if fx.current == Some(target_second()) { short_prior } else { short_target };
+            }));
+            assert!(guarded_read(&mut f, &target_first(), false, true).is_none(),
+                "repainted old table must not authorize a read");
+            assert_eq!(f.current, Some(target_second()));
+            assert_eq!(f.log, vec!["select-甲", "select-乙"]);
+            let proof = AxObservation {
+                target: target_first(), header: "甲".into(), at_bottom: true, messages: target,
+                partial: short_target, scope: ObservationScope::Legacy,
+            }.with_recent_window().tail_token();
+            assert!(!proof.is_empty());
+            f.log.clear();
+            let send = guarded_send(&mut f, &target_first(), &proof, "收到", false, false);
+            assert_eq!(send.state, "not_attempted");
+            assert_eq!(f.log, vec!["select-甲"]);
+        }
+        let mut f = Fixture::new();
+        f.current = Some(target_second());
+        f.other_rows = three();
+        f.recent_window = true;
+        let mut reads = 0;
+        f.on_read = Some(Box::new(move |fx| {
+            if fx.current == Some(target_first()) {
+                reads += 1;
+                if reads > 2 { fx.rows = vec![msg_inbound(), msg_inbound()]; }
+            }
+        }));
+        let read = guarded_read(&mut f, &target_first(), false, true).unwrap();
+        assert_eq!(read.messages, vec![msg_inbound(), msg_inbound()]);
+        assert_eq!(f.current, Some(target_second()));
     }
 
     #[test]
@@ -1093,6 +2028,43 @@ mod tests {
     }
 
     #[test]
+    fn losing_the_bottom_stops_the_next_action_and_never_confirms_a_send() {
+        for recent in [false, true] {
+            let mut read = Fixture::new();
+            read.recent_window = recent;
+            read.at_bottom = false;
+            assert!(guarded_read(&mut read, &target_first(), true, false).is_none());
+            assert!(guarded_read(&mut read, &target_second(), false, true).is_none());
+            assert!(read.log.is_empty());
+            for (stage, state, expected) in [
+                ("preflight", "not_attempted", vec![]),
+                ("before_write", "not_attempted", vec![]),
+                ("after_write", "not_attempted", vec!["write"]),
+                ("after_press", "unknown", vec!["write", "press"]),
+            ] {
+                let mut f = Fixture::new();
+                f.recent_window = recent;
+                f.partial = recent;
+                if recent { f.rows.insert(0, msg_inbound()); }
+                let token = f.sample(&target_first()).unwrap().tail_token();
+                assert!(!token.is_empty());
+                match stage {
+                    "preflight" => f.at_bottom = false,
+                    "before_write" => f.preparing = Some(Box::new(|fx| fx.at_bottom = false)),
+                    "after_write" => f.after_write = Some(Box::new(|fx| fx.at_bottom = false)),
+                    _ => f.after_press = Some(Box::new(|fx| {
+                        fx.rows.push(msg_old());
+                        fx.at_bottom = false;
+                    })),
+                }
+                let result = guarded_send(&mut f, &target_first(), &token, "收到", false, true);
+                assert_eq!(result.state, state, "{stage}");
+                assert_eq!(f.log, expected, "{stage}");
+            }
+        }
+    }
+
+    #[test]
     fn test_guarded_send_invariants() {
         // Pre-write blockers must never touch composer or button
         for reason in [
@@ -1128,6 +2100,7 @@ mod tests {
                     text: "居中".into(),
                     msg_type: "text".into(),
                     time_text: String::new(),
+                    inline_marker: None,
                 }),
             }
             let res = f.send(false);
@@ -1176,6 +2149,7 @@ mod tests {
                     text: "其他".into(),
                     msg_type: "text".into(),
                     time_text: String::new(),
+                    inline_marker: None,
                 }),
                 "old" => fx.rows = vec![msg_old()],
                 "other" => fx.current = Some(target_second()),

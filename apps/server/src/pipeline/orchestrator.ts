@@ -49,6 +49,7 @@ import {
   scanDraftRisks,
   isWithinQuietHours,
   scanQuickPolishRedlines,
+  WECOM_RECOVERED_HIT,
   WORK_PROGRESS_QUERY_REGEX,
 } from "./policy-gate.js";
 import {
@@ -121,6 +122,8 @@ export function shouldTriggerGroupReply(
       const msgTs = Date.parse(message.createdAt);
       const hasRecentOwnerOutbound = recent.some((m) => {
         if (m.id === message.id || m.direction !== "outbound") return false;
+        // Recovered bubbles carry observation time, not the owner's actual reply time.
+        if (channel.id === "wecom-local" && m.rawMeta.wecom_recovered === true) return false;
         const outTs = Date.parse(m.createdAt);
         if (!Number.isFinite(msgTs) || !Number.isFinite(outTs)) return false;
         const delta = msgTs - outTs;
@@ -209,6 +212,18 @@ function summarizeMessages(messages: Message[]): string {
   return messages.map((m) => m.content.trim() || `[${m.msgType} 附件未解析]`).join("\n");
 }
 
+function recoveredReview(action: Pick<PendingAction, "policyHits" | "riskLevel" | "uncertaintyReason">) {
+  const marked = action.policyHits.some((hit) => hit.code === WECOM_RECOVERED_HIT.code);
+  return {
+    status: "pending",
+    bufferSendAt: null,
+    riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
+    policyHits: marked ? action.policyHits : [...action.policyHits, WECOM_RECOVERED_HIT],
+    uncertaintyReason: marked ? action.uncertaintyReason :
+      [action.uncertaintyReason, WECOM_RECOVERED_HIT.reason].filter(Boolean).join("；"),
+  } as const;
+}
+
 function undrafted(reason: string): DraftReplyOutput {
   return {
     executionPath: "workflow",
@@ -268,6 +283,31 @@ export class EchoRelayOrchestrator {
     );
   }
 
+  // A reconnect cannot reauthorize a previous socket's countdown. Model
+  // work and pre-handoff claims recheck the same durable input marker.
+  interruptWeComBridge(): void {
+    const demoted: PendingAction[] = [];
+    this.repo.transaction(() => {
+      this.repo.markInterruptedWeComInputs();
+      for (const action of this.repo.listBufferingActions()) {
+        if (action.channelId !== "wecom-local" ||
+            !this.repo.hasRecoveredWeComInput(action.contactId, action.triggerBatchId, action.triggerExternalMsgId)) continue;
+        const updated = this.repo.updatePendingActionIfStatus(
+          action.id, ["buffering"], recoveredReview(action), action.updatedAt,
+        );
+        if (updated) demoted.push(updated);
+      }
+    });
+    this.publishDemotions(demoted);
+  }
+
+  private publishDemotions(actions: PendingAction[]): void {
+    for (const action of actions) {
+      this.clearBufferTimer(action.id);
+      this.eventBus.emit({ type: "action.updated", payload: action });
+    }
+  }
+
   /**
    * P1-3: Crash-recovery on server startup.
    * - Quarantines interrupted sends and returns unsent buffers to review.
@@ -275,6 +315,7 @@ export class EchoRelayOrchestrator {
    */
   recoverOnStartup(): { downgradedActionCount: number; resetChannelCount: number } {
     this.repo.expireDraftsWithDispatchClaim();
+    this.repo.markInterruptedWeComInputs();
     const staleActions = this.repo.listStaleInflightActions();
     let downgradedActionCount = 0;
 
@@ -294,12 +335,16 @@ export class EchoRelayOrchestrator {
         ? `${act.uncertaintyReason}；${suffix}`
         : suffix;
 
-      const recovered = this.repo.updatePendingActionIfStatus(act.id, [act.status], {
-        status: "pending",
-        bufferSendAt: null,
-        riskLevel: nextRisk,
-        uncertaintyReason: nextReason,
-      }, act.updatedAt);
+      const interrupted = act.channelId === "wecom-local" &&
+        this.repo.hasRecoveredWeComInput(act.contactId, act.triggerBatchId, act.triggerExternalMsgId);
+      const recovered = this.repo.updatePendingActionIfStatus(
+        act.id,
+        [act.status],
+        interrupted
+          ? recoveredReview({ ...act, uncertaintyReason: nextReason })
+          : { status: "pending", bufferSendAt: null, riskLevel: nextRisk, uncertaintyReason: nextReason },
+        act.updatedAt,
+      );
       if (!recovered) continue;
 
       this.repo.createAuditLog({
@@ -417,13 +462,33 @@ export class EchoRelayOrchestrator {
 
     // A callback is acknowledged only after contact, message, indexes and
     // draft intent commit together. A failed insert is safe to replay.
+    const demoted: PendingAction[] = [];
     const { deduplicated, contact, message, skippedReason } = this.repo.transaction(() => {
       const existing = this.repo.getMessageByExternalId(channel.id, externalMsgId);
       if (existing) {
+        const contact = this.repo.getContactById(existing.contactId)!;
+        let message = existing;
+        // The server may have committed before the bridge lost its ACK.
+        // Recovery may only narrow permission on that same input and batch.
+        if (
+          input.meta?.source === "wecom_native_ax" && input.meta.wecom_recovered === true &&
+          isWeComAxBinding(channel.id, contact.externalId) && contact.externalId === input.contactExternalId &&
+          existing.direction === "inbound" && existing.rawMeta.wecom_recovered !== true
+        ) {
+          message = this.repo.mergeMessageRawMeta(existing.id, { wecom_recovered: true })!;
+          for (const action of this.repo.listOpenActionsForContact(contact.id)) {
+            if (action.triggerExternalMsgId !== externalMsgId &&
+                (!existing.batchId || existing.batchId !== action.triggerBatchId)) continue;
+            const updated = this.repo.updatePendingActionIfStatus(
+              action.id, ["buffering", "pending"], recoveredReview(action), action.updatedAt,
+            );
+            if (updated) demoted.push(updated);
+          }
+        }
         return {
           deduplicated: true,
-          message: existing,
-          contact: this.repo.getContactById(existing.contactId)!,
+          message,
+          contact,
           skippedReason: undefined,
         };
       }
@@ -461,6 +526,7 @@ export class EchoRelayOrchestrator {
       return { deduplicated: false, contact, message, skippedReason };
     });
 
+    this.publishDemotions(demoted);
     if (!deduplicated) this.eventBus.emit({ type: "message.created", payload: message });
     if (deduplicated || skippedReason === "group_chatter_archived") {
       return { deduplicated, contact, message, skippedReason, action: null, queued: false };
@@ -574,12 +640,15 @@ export class EchoRelayOrchestrator {
    * Persists the outbound message, cancels active L1 buffers, resolves open pending/buffering
    * actions as `resolved_by_owner`, and records passive `native_human_reply` style feedback.
    */
-  async handleNativeOutbound(input: OutboundSyncRequest): Promise<HandleNativeOutboundResult> {
+  async handleNativeOutbound(
+    input: OutboundSyncRequest & { wecomRecovered?: boolean },
+  ): Promise<HandleNativeOutboundResult> {
     const channel = this.repo.getChannelById(input.channelId);
     if (!channel) {
       throw new HttpStatusError(404, `Channel '${input.channelId}' not found`);
     }
 
+    const recovered = input.wecomRecovered === true && isWeComAxBinding(channel.id, input.contactExternalId);
     const externalMsgId = input.externalMsgId?.trim() || `native_out_${randomUUID().slice(0, 12)}`;
     const existingMsg = this.repo.getMessageByExternalId(channel.id, externalMsgId);
     if (existingMsg) {
@@ -674,7 +743,7 @@ export class EchoRelayOrchestrator {
         senderName: "Me",
         msgType: "text",
         content: input.content,
-        rawMeta: { source: "native_outbound_sync" },
+        rawMeta: { source: "native_outbound_sync", ...(recovered && { wecom_recovered: true }) },
         createdAt: input.timestamp,
       });
       this.repo.finishDraftsThrough(contact.id, message.id);
@@ -688,10 +757,10 @@ export class EchoRelayOrchestrator {
     this.contactInboundEpoch.set(contact.id, nextEpoch);
 
     const cleanHumanFinalText = stripReplyDisclosureTag(input.content, settings.replyDisclosureTag);
-    // A delayed assistant bubble or an unresolved attempt cannot prove that
-    // the owner edited an AI draft. Observe the outbound without learning it.
+    // A recovered outbound may predate the draft. Neither it nor a delayed
+    // assistant bubble proves that the owner edited the draft.
     const uncertainAuthor =
-      this.repo.hasUnresolvedSend(contact.id) ||
+      recovered || this.repo.hasUnresolvedSend(contact.id) ||
       (isWeComAxBinding(channel.id, contact.externalId) &&
         (cleanHumanFinalText !== input.content.trim() || input.content.includes("【AI助手代回】")));
     const openActions = this.repo.listOpenActionsForContact(contact.id);
@@ -1046,22 +1115,17 @@ export class EchoRelayOrchestrator {
       if (decision.riskLevel === "L1") decision.riskLevel = "L2";
       decision.uncertaintyReason = [decision.uncertaintyReason, manualReason].filter(Boolean).join("；");
     }
-    const finalStatus: ActionStatus = isStaleBatch ? "expired" : decision.status;
-    const bufferDelayMs =
-      finalStatus === "buffering"
-        ? (this.l1BufferMsOverride ?? settings.l1BufferSeconds * 1000)
-        : null;
-    const bufferSendAt =
-      finalStatus === "buffering" && bufferDelayMs !== null
-        ? new Date(now.getTime() + bufferDelayMs).toISOString()
-        : null;
-    const finalUncertaintyReason = isStaleBatch
-      ? [decision.uncertaintyReason, "会话或处理状态已变化，该批次草稿已失效。"].filter(Boolean).join("；")
-      : decision.uncertaintyReason;
-
+    const bufferDelayMs = this.l1BufferMsOverride ?? settings.l1BufferSeconds * 1000;
     const action = this.repo.transaction(() => {
       // A delayed, superseded bucket must not steal a manual redraft's evidence.
       this.repo.updateMessagesBatchId(messages.map((m) => m.id), batchId, isStaleBatch);
+      // The in-memory message snapshot can predate a recovered retransmission
+      // during debounce or inference. Recheck under the action's write lock.
+      if (channel.id === "wecom-local" &&
+          this.repo.hasRecoveredWeComInput(contact.id, batchId, trigger?.externalMsgId)) {
+        Object.assign(decision, recoveredReview(decision));
+      }
+      const finalStatus = isStaleBatch ? "expired" : decision.status;
       if (trigger) this.repo.finishDraftsThrough(contact.id, trigger.id);
       return this.repo.createPendingAction({
         channelId: channel.id,
@@ -1073,13 +1137,15 @@ export class EchoRelayOrchestrator {
         toolTrace: draft.toolTrace,
         riskLevel: decision.riskLevel,
         confidence: draft.confidence,
-        uncertaintyReason: finalUncertaintyReason,
+        uncertaintyReason: isStaleBatch
+          ? [decision.uncertaintyReason, "会话或处理状态已变化，该批次草稿已失效。"].filter(Boolean).join("；")
+          : decision.uncertaintyReason,
         policyHits: decision.policyHits,
         citations: draft.citations,
         draftCandidates: candidates,
         selectedDraft: candidates[0] ?? "",
         status: finalStatus,
-        bufferSendAt,
+        bufferSendAt: finalStatus === "buffering" ? new Date(now.getTime() + bufferDelayMs).toISOString() : null,
       });
     });
 
@@ -1116,7 +1182,7 @@ export class EchoRelayOrchestrator {
 
     this.eventBus.emit({ type: "action.created", payload: action });
 
-    if (action.status === "buffering" && bufferDelayMs !== null) {
+    if (action.status === "buffering") {
       this.scheduleBufferTimer(action.id, bufferDelayMs);
     }
 
@@ -1149,6 +1215,7 @@ export class EchoRelayOrchestrator {
     const killGeneration = this.killGeneration;
     const { channel, contact } = params;
     let stale = false;
+    let recovered = false;
     let cancelled = false;
     const cancel = (errorMessage: string): SendMessageResult => {
       cancelled = true;
@@ -1180,6 +1247,16 @@ export class EchoRelayOrchestrator {
           settings.replyDisclosurePosition !== latest.replyDisclosurePosition
         ) {
           return cancel("代回标识设置已变化，请重新确认。");
+        }
+        // A recovery marker can arrive after the claim but before transport
+        // handoff. Only a human who reviewed the marked action can proceed.
+        if (
+          channel.id === "wecom-local" &&
+          (params.mode === "auto_whitelist" || !action.policyHits.some((hit) => hit.code === WECOM_RECOVERED_HIT.code)) &&
+          this.repo.hasRecoveredWeComInput(contact.id, action.triggerBatchId, action.triggerExternalMsgId)
+        ) {
+          recovered = true;
+          return cancel(WECOM_RECOVERED_HIT.reason);
         }
         if (params.mode === "auto_whitelist") {
           if (killGeneration !== this.killGeneration) return cancel("已触发全局熔断，改为人工确认。");
@@ -1214,6 +1291,7 @@ export class EchoRelayOrchestrator {
         riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
         bufferSendAt: null,
         uncertaintyReason: result.errorMessage ?? "本次未发送，请重新核对。",
+        ...(recovered && recoveredReview(action)),
       });
       if (updated) this.repo.releaseUnattemptedClaim(action.id);
       return updated;
@@ -1737,8 +1815,10 @@ export class EchoRelayOrchestrator {
           });
         }
 
+        const awaitingReview = sendRes.errorCode === "AX_APPROVAL_WAITING" &&
+          isWeComAxBinding(channel.id, contact.externalId);
         const failed = this.repo.updatePendingAction(action.id, {
-          status: "failed",
+          status: awaitingReview ? "pending" : "failed",
           bufferSendAt: null,
           riskLevel: sendRes.errorCode === "AMBIGUOUS_TARGET" ? "L3" : action.riskLevel,
           policyHits: nextHits,

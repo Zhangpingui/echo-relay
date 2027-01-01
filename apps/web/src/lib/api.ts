@@ -38,6 +38,7 @@ import type {
   UpdateSettingsRequest,
   UpdateWorkItemRequest,
   WeComAppConnectRequest,
+  WeComReviewRequest,
   WorkBoardTrustHeader,
   WorkDashboardResponse,
   WorkDrift,
@@ -646,6 +647,7 @@ export interface WeComLocalDiagnosticsResponse {
   axProbed: boolean;
   axGuardNegotiated: boolean;
   axHealth: AxHealth | null;
+  approvalCheck?: { actionId: string; updatedAt: string; ready: boolean };
   autoPrefix: string | null;
   statusSummary: string;
   bridgeOnline: boolean;
@@ -655,9 +657,10 @@ export interface WeComLocalDiagnosticsResponse {
   axSettingsCommand: string;
 }
 
-export function getWeComLocalDiagnostics(): Promise<WeComLocalDiagnosticsResponse> {
+export function getWeComLocalDiagnostics(approvalActionId?: string): Promise<WeComLocalDiagnosticsResponse> {
+  const query = approvalActionId ? `?approvalActionId=${encodeURIComponent(approvalActionId)}` : "";
   return apiFetch<WeComLocalDiagnosticsResponse>(
-    "/api/v1/channels/wecom-local/diagnostics",
+    `/api/v1/channels/wecom-local/diagnostics${query}`,
   );
 }
 
@@ -672,6 +675,7 @@ export interface WeComLiveChatItem {
   replyMode: ReplyMode | null;
   autoWhitelist: boolean;
   hasLegacyHistory: boolean;
+  hasMessages?: boolean;
 }
 
 export interface WeComLiveChatsResponse {
@@ -683,6 +687,10 @@ export interface WeComLiveChatsResponse {
   chats: WeComLiveChatItem[];
   activeExternalIds: string[] | null;
   staleBoundContactIds: string[];
+  profileIdByContactId: Record<string, string>;
+  currentContactIdByProfileId: Record<string, string>;
+  suggestedRulesByProfileId?: Record<string, Pick<Contact, "replyMode" | "autoWhitelist">>;
+  axHealth: AxHealth | null;
 }
 
 export function getWeComLiveChats(refresh = true): Promise<WeComLiveChatsResponse> {
@@ -690,10 +698,16 @@ export function getWeComLiveChats(refresh = true): Promise<WeComLiveChatsRespons
   return apiFetch<WeComLiveChatsResponse>(`/api/v1/channels/wecom-local/live-chats${qs}`);
 }
 
+export function reviewWeCom(request: WeComReviewRequest) {
+  return apiFetch<{ ok: boolean }>("/api/v1/channels/wecom-local/review", {
+    method: "POST", body: JSON.stringify(request),
+  });
+}
+
 export function bindWeComContact(
   body: BindWeComContactRequest,
-): Promise<{ ok: boolean; contact: Contact }> {
-  return apiFetch<{ ok: boolean; contact: Contact }>(
+): Promise<{ ok: boolean; contact: Contact; profileId: string }> {
+  return apiFetch<{ ok: boolean; contact: Contact; profileId: string }>(
     "/api/v1/channels/wecom-local/bind",
     {
       method: "POST",

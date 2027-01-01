@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -376,6 +377,7 @@ export function initializeSchema(db: DatabaseSync): void {
       "allowed_project_ids_json",
       "allowed_project_ids_json TEXT NOT NULL DEFAULT '[]'",
     );
+    migrateWeComLocalProfiles(db);
     ensureColumn(
       "style_feedback",
       "work_item_ids_json",
@@ -401,6 +403,53 @@ export function initializeSchema(db: DatabaseSync): void {
   } catch (err) {
     db.exec("ROLLBACK");
     throw err;
+  }
+}
+
+// Only rule suggestions cross a binding boundary. Messages, approvals and
+// permissions continue to reference the original contact, never a profile.
+function migrateWeComLocalProfiles(db: DatabaseSync): void {
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wecom_local_profiles'").get()) return;
+  db.exec(`
+    CREATE TABLE wecom_local_profiles (
+      id                       TEXT PRIMARY KEY,
+      suggested_reply_mode     TEXT NOT NULL,
+      suggested_auto_whitelist INTEGER NOT NULL,
+      created_at               TEXT NOT NULL
+    );
+    CREATE TABLE wecom_local_profile_bindings (
+      contact_id TEXT PRIMARY KEY REFERENCES contacts(id) ON DELETE CASCADE,
+      profile_id TEXT NOT NULL REFERENCES wecom_local_profiles(id) ON DELETE CASCADE,
+      bound_at   TEXT NOT NULL,
+      retired_at TEXT
+    );
+    CREATE UNIQUE INDEX idx_wecom_one_current_binding
+      ON wecom_local_profile_bindings(profile_id) WHERE retired_at IS NULL;
+  `);
+
+  // Before profiles, the only evidence of an explicit default-draft bind
+  // was its audit entry. Leave unconfigured captures available for rebind.
+  const rows = db.prepare(`
+    SELECT id, reply_mode, auto_whitelist, updated_at FROM contacts
+    WHERE channel_id='wecom-local' AND external_id GLOB 'ax2_?*'
+      AND (reply_mode!='draft' OR auto_whitelist!=0 OR relation_tag!='unknown'
+        OR custom_instructions!='' OR tone_preset!='natural' OR allowed_project_ids_json!='[]'
+        OR id IN (
+          SELECT json_extract(detail_json, '$.contactId') FROM audit_logs
+          WHERE channel_id='wecom-local' AND event_type='wecom_contact_bound' AND json_valid(detail_json)
+        ))
+  `).all();
+  const addProfile = db.prepare(`
+    INSERT INTO wecom_local_profiles (id, suggested_reply_mode, suggested_auto_whitelist, created_at)
+    VALUES (?, ?, ?, ?)
+  `);
+  const addBinding = db.prepare(`
+    INSERT INTO wecom_local_profile_bindings (contact_id, profile_id, bound_at) VALUES (?, ?, ?)
+  `);
+  for (const row of rows) {
+    const id = `wcp_${randomUUID()}`;
+    addProfile.run(id, row.reply_mode, row.auto_whitelist, row.updated_at);
+    addBinding.run(row.id, id, row.updated_at);
   }
 }
 

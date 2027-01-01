@@ -1,0 +1,173 @@
+// Exercise the installed JS bridge, packaged server and their actual SQLite /
+// WebSocket protocol. The only replacement is the native UI command boundary.
+// There is no real chat access, credential, permission change or recipient.
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey, until, dir, modelUrl }) {
+  assert.match(base, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.notEqual(process.env.ECHORELAY_RUN_WECOM_BRIDGE_CLI, "true");
+  const { NativeAxWeComTransport, WeComLocalBridge } = await import(pathToFileURL(bridge).href);
+  const name = "安装演练",
+    hint = "本地";
+  let minimized = false,
+    epoch = "fixture-one";
+  const messages = [],
+    sends = [],
+    violations = [];
+  const add = (text, direction = "inbound") => messages.push({ text, direction, msg_type: "text" });
+  add("历史一");
+  add("历史二");
+  const transport = new NativeAxWeComTransport({
+    stateDbPath: join(dir, "continuity.db"),
+    axBinPath: join(dir, "no-native-access"),
+    ownerMode: () => "standalone",
+    dryRun: false,
+    ignoreChats: [],
+    execRunner: async (args, _timeout, input) => {
+      const [op, target] = args;
+      const window = minimized
+        ? { observe_only: true, window_minimized: true, probe_context_id: epoch }
+        : { context_id: epoch, anchor_state: "ready" };
+      const tail = "proof-" + messages.length;
+      const row = { name, subtitle: hint, selected: true, unread_count: 0 };
+      if (op === "status") return { ok: true, running: true, ax_trusted: true };
+      if (op === "chats" && (!minimized || args.includes("--watch"))) {
+        if (!minimized) row.preview = messages.at(-1).text;
+        return { ok: true, ...window, chat_list_found: true, chats: [row] };
+      }
+      if (
+        target === name &&
+        (minimized ? op === "read-passive" : op === "read-verified" && args.includes("--current-only"))
+      ) {
+        return {
+          ok: true,
+          ...window,
+          chat_name: name,
+          active_header: name,
+          subtitle: hint,
+          verified: true,
+          at_bottom: true,
+          partial_window: false,
+          messages: structuredClone(messages),
+          ...(!minimized && { tail_token: tail }),
+        };
+      }
+      if (
+        !minimized &&
+        op === "send-verified" &&
+        target === name &&
+        args[args.indexOf("--expected-tail") + 1] === tail &&
+        input?.isCurrent()
+      ) {
+        sends.push(input.text);
+        add(input.text, "outbound");
+        return {
+          ok: true,
+          delivery_state: "local_visible",
+          external_sent_id: "fixture-echo-" + sends.length,
+        };
+      }
+      violations.push(op);
+      throw Error("Unexpected synthetic UI command");
+    },
+  });
+  const client = new WeComLocalBridge({
+    transport,
+    bridgeToken: bridgeKey,
+    serverUrl: base.replace("http:", "ws:") + "/ws/bridge/wecom-local",
+  });
+  const api = "/channels/wecom-local";
+  const list = async () => (await request("GET", api + "/live-chats")).chats[0];
+  const action = async (status) =>
+    (await request("GET", "/actions?channelId=wecom-local&status=" + status)).actions[0];
+  try {
+    const { settings } = await request("GET", "/settings");
+    await request("PATCH", "/settings", {
+      debounceMs: 0,
+      l1BufferSeconds: 1,
+      quietHoursEnabled: false,
+      presenceMode: "away",
+      replyDisclosureEnabled: true,
+      replyDisclosureMode: "all",
+      llmProfiles: [
+        ...settings.llmProfiles,
+        {
+          id: "fixture-work",
+          name: "Installer work",
+          provider: "ollama",
+          baseUrl: modelUrl,
+          fastModel: "local-test",
+          strongModel: "local-test",
+          allowedDomains: ["work"],
+        },
+      ],
+    });
+    await request("PATCH", api, { llmProfileId: "fixture-work" });
+    await client.connect();
+    const first = await list();
+    const identity = { displayName: name, disambiguationHint: hint, externalId: first.externalId };
+    const bound = await request("POST", api + "/bind", {
+      ...identity,
+      replyMode: "auto",
+      autoWhitelist: true,
+    });
+    assert.ok(bound.profileId);
+    assert.equal(await client.pollOnce(), 0);
+    minimized = true;
+    add("早上好");
+    assert.equal(await client.pollOnce(), 1);
+    assert.equal(await client.pollOnce(), 0);
+    const hold = await until("manual-only minimized WeCom", () => action("pending"));
+    assert.ok(hold.policyHits.some((hit) => hit.code === "WECOM_RECOVERED"));
+    const check = async () =>
+      (await request("GET", api + "/diagnostics?approvalActionId=" + hold.id)).approvalCheck;
+    assert.equal((await check()).ready, false);
+    const approve = "/actions/" + hold.id + "/approve";
+    const edit = { finalText: "已核对。" };
+    assert.equal((await request("POST", approve, edit, 409)).errorCode, "AX_WINDOW_MINIMIZED");
+    assert.deepEqual(sends, []);
+    minimized = false;
+    assert.equal(await client.pollOnce(), 0);
+    assert.equal((await list()).externalId, first.externalId);
+    assert.deepEqual(await check(), { actionId: hold.id, updatedAt: hold.updatedAt, ready: true });
+    assert.equal((await request("POST", approve, edit)).action.status, "approved");
+    assert.equal((await check()).ready, false);
+    await request("POST", approve, edit, 409);
+    await client.pollOnce();
+    add("你好");
+    assert.equal(await client.pollOnce(), 1);
+    const sent = await until("automatic WeCom acknowledgement", () => action("auto_sent"));
+    assert.equal(sent.riskLevel, "L1");
+    await client.pollOnce();
+    assert.equal(await client.pollOnce(), 0);
+    assert.equal(transport.pendingInbound().length, 0);
+    assert.equal(sends.length, 2);
+    assert.match(sends[0], /^【AI助手代回】.*已核对。$/s);
+    assert.match(sends[1], /^【AI助手代回】.*收到，谢谢。$/s);
+    epoch = "fixture-two";
+    const replacement = await list();
+    assert.notEqual(replacement.externalId, first.externalId);
+    const renewed = await request("POST", api + "/bind", {
+      ...identity,
+      externalId: replacement.externalId,
+      replyMode: "draft",
+      autoWhitelist: false,
+      rebindFromContactId: bound.contact.id,
+      confirmIdentity: true,
+    });
+    assert.equal(renewed.profileId, bound.profileId);
+    assert.equal(renewed.contact.autoWhitelist, false);
+    assert.equal(renewed.contact.replyMode, "draft");
+    assert.deepEqual(violations, []);
+    assert.equal(sends.length, 2);
+    console.log(
+      "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist",
+    );
+  } finally {
+    await client.disconnect();
+    await transport.drain();
+    transport.close();
+  }
+}

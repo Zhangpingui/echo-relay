@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  BindWeComContactRequest,
   Channel,
   Contact,
   PendingAction,
@@ -32,11 +33,15 @@ import {
 import {
   bindWeComContact,
   draftLatestForContact,
+  getContacts,
   getWeComLiveChats,
   updateContact,
   type WeComLiveChatItem,
   type WeComLiveChatsResponse,
 } from "@/lib/api";
+import { suggestedRuleLabel, WeComRebindPanel, weComPickerProfile } from "./WeComRebindPanel";
+import { useWeComDiagnostics, WeComContinuity } from "./WeComContinuity";
+import { latestReviewTarget, needsIntakeRefresh, WeComReviewAction } from "./WeComReview";
 import {
   contactBindingKind,
   channelSendHold,
@@ -219,10 +224,13 @@ export function ContactsView({
   const [savedFlashId, setSavedFlashId] = useState<string | null>(null);
   const [liveChats, setLiveChats] = useState<WeComLiveChatsResponse | null>(null);
   const liveChatRequest = useRef(0);
+  const [freshListRevision, setFreshListRevision] = useState<number | null>(null);
   const [liveChatsLoading, setLiveChatsLoading] = useState<boolean>(false);
   const [liveChatsError, setLiveChatsError] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
   const [pickerQuery, setPickerQuery] = useState<string>("");
+  const [rebindFromId, setRebindFromId] = useState<string | null>(null);
+  const rebindFrom = contacts.find((contact) => contact.id === rebindFromId);
   const [bindingExternalId, setBindingExternalId] = useState<string | null>(null);
 
   const channelMap = useMemo(() => {
@@ -233,6 +241,9 @@ export function ContactsView({
 
   const wecomLocalChannel = channelMap.get("wecom-local");
   const wecomLocalOnline = wecomLocalChannel?.status === "online";
+  const hasLocal = Boolean(wecomLocalChannel);
+  const showLocal = hasLocal && (appFilter === "all" || appFilter === "wecom");
+  const { diagnostics } = useWeComDiagnostics(showLocal && wecomLocalOnline && !pickerOpen);
   const wecomBridgeDryRun = useMemo(() => {
     if (liveChats?.bridgeOnline) return liveChats.bridgeDryRun;
     if (!wecomLocalChannel || wecomLocalChannel.status !== "online") return false;
@@ -242,10 +253,15 @@ export function ContactsView({
     return rec.dry_run !== false || rec.send_text !== true;
   }, [liveChats, wecomLocalChannel]);
 
-  const activeWeComExternalIds = useMemo<ReadonlySet<string> | null>(() => {
-    if (!wecomLocalOnline || !liveChats?.ok || !liveChats.activeExternalIds) return null;
-    return new Set(liveChats.activeExternalIds);
-  }, [liveChats, wecomLocalOnline]);
+  const bridgeOnline = wecomLocalOnline && (diagnostics?.bridgeOnline ?? liveChats?.bridgeOnline ?? true);
+  const axHealth = diagnostics ? diagnostics.axHealth : liveChats?.axHealth ?? null;
+  const bindingById = useMemo(() => {
+    const evidence = liveChats && { ...liveChats, bridgeOnline: bridgeOnline && liveChats.bridgeOnline, axHealth };
+    return new Map(contacts.map((contact) => {
+      const kind = contactBindingKind(contact, [], evidence);
+      return [contact.id, !evidence && kind === "bound" ? "pending" : kind] as const;
+    }));
+  }, [bridgeOnline, axHealth, liveChats, contacts]);
 
   const wecomAutoHold = wecomBridgeDryRun
     ? "本机桥只读，暂不代发"
@@ -253,14 +269,20 @@ export function ContactsView({
 
   const loadWeComLiveChats = useCallback(async (refresh = true) => {
     const request = ++liveChatRequest.current;
+    setFreshListRevision(null);
     setLiveChatsLoading(true);
     setLiveChatsError(null);
     try {
       const res = await getWeComLiveChats(refresh);
-      if (request === liveChatRequest.current) setLiveChats(res);
+      if (request === liveChatRequest.current) {
+        setLiveChats(res);
+        if (refresh && res.ok) setFreshListRevision(request);
+      }
     } catch (err) {
       if (request !== liveChatRequest.current) return;
-      setLiveChats(null);
+      // Keep known profile links through a transient failure, never the
+      // permission to treat an older sidebar snapshot as still current.
+      setLiveChats((prev) => prev && { ...prev, ok: false, activeExternalIds: null, chats: [], axHealth: null });
       setLiveChatsError(err instanceof Error ? err.message : "读取企微会话列表失败");
     } finally {
       if (request === liveChatRequest.current) setLiveChatsLoading(false);
@@ -268,14 +290,14 @@ export function ContactsView({
   }, []);
 
   useEffect(() => {
-    if (!wecomLocalOnline) {
+    if (!hasLocal) {
       liveChatRequest.current += 1;
       setLiveChatsLoading(false);
       setLiveChats(null);
       return;
     }
     void loadWeComLiveChats(false);
-  }, [wecomLocalOnline, loadWeComLiveChats]);
+  }, [wecomLocalOnline, hasLocal, loadWeComLiveChats]);
 
   const pickerIssue = liveChats?.bridgeOnline && !liveChats.ok ? weComPickerIssue(liveChats.errorCode) : null;
   useEffect(() => {
@@ -296,34 +318,49 @@ export function ContactsView({
     };
   }, [pickerOpen, pickerIssue?.retryOnFocus, wecomLocalOnline, liveChatsLoading, bindingExternalId, loadWeComLiveChats]);
 
-  const openWeComPicker = (initialQuery = "") => {
-    setPickerQuery(initialQuery);
+  const openWeComPicker = (source?: Contact) => {
+    setRebindFromId(source?.id ?? null);
+    setPickerQuery(source?.displayName ?? "");
     setPickerOpen(true);
     void loadWeComLiveChats(true);
   };
 
-  const handleBindLiveChat = async (
-    item: WeComLiveChatItem,
-    replyMode: ReplyMode,
-    autoWhitelist: boolean,
-  ) => {
-    setBindingExternalId(item.externalId);
+  const handleBindLiveChat = (item: WeComLiveChatItem, replyMode: ReplyMode, autoWhitelist: boolean) =>
+    bindContact({
+      externalId: item.externalId, displayName: item.displayName,
+      disambiguationHint: item.disambiguationHint, replyMode, autoWhitelist,
+    });
+
+  const bindContact = async (request: BindWeComContactRequest) => {
+    setBindingExternalId(request.externalId);
     try {
-      const { contact } = await bindWeComContact({
-        externalId: item.externalId,
-        displayName: item.displayName,
-        disambiguationHint: item.disambiguationHint,
-        replyMode,
-        autoWhitelist,
-      });
+      const { contact, profileId } = await bindWeComContact(request);
       onContactUpdated(contact);
       resetRowDraft(contact.id);
+      if (request.rebindFromContactId) {
+        setPickerOpen(false);
+        resetRowDraft(request.rebindFromContactId);
+        setExpandedId(contact.id);
+        // The server downgrades the previous binding in the same transaction.
+        // Refresh only that record, without probing the desktop again.
+        void getContacts().then(({ contacts: rows }) => {
+          const old = rows.find((row) => row.id === request.rebindFromContactId);
+          if (old) onContactUpdated(old);
+        }).catch(() => onNotify("档案已重新绑定，历史记录待刷新。", "info"));
+      }
       setLiveChats((prev) =>
         prev
           ? {
               ...prev,
+              profileIdByContactId: { ...prev.profileIdByContactId, [contact.id]: profileId },
+              currentContactIdByProfileId: { ...prev.currentContactIdByProfileId, [profileId]: contact.id },
+              suggestedRulesByProfileId: request.rebindFromContactId && !contact.autoWhitelist
+                ? prev.suggestedRulesByProfileId
+                : { ...prev.suggestedRulesByProfileId, [profileId]: {
+                    replyMode: contact.replyMode, autoWhitelist: contact.autoWhitelist,
+                  } },
               chats: prev.chats.map((c) =>
-                c.externalId === item.externalId
+                c.externalId === contact.externalId
                   ? {
                       ...c,
                       boundContactId: contact.id,
@@ -335,10 +372,13 @@ export function ContactsView({
             }
           : prev,
       );
+      if (!request.rebindFromContactId && needsIntakeRefresh(liveChats, contact.externalId)) {
+        void loadWeComLiveChats(true);
+      }
       onNotify(
         contact.replyMode === "auto" && contact.autoWhitelist
           ? `已保存「${contact.displayName}」的托管规则，${wecomAutoHold ?? "仅符合条件的 L1 消息可自动回复"}。`
-          : `已绑定「${contact.displayName}」（${REPLY_MODE_SHORT[contact.replyMode]}）`,
+          : `${request.rebindFromContactId ? "已重新绑定档案" : "已绑定"}「${contact.displayName}」（${REPLY_MODE_SHORT[contact.replyMode]}）`,
         "success",
       );
     } catch (err) {
@@ -360,6 +400,9 @@ export function ContactsView({
         c.disambiguationHint.toLowerCase().includes(q),
     );
   }, [liveChats, pickerQuery]);
+
+  const intake = wecomLocalOnline && pickerOpen && !rebindFromId && !bindingExternalId && !liveChatsLoading
+    ? latestReviewTarget(liveChats, contacts, freshListRevision) : null;
 
   const resolvePlatform = (contact: Contact): Platform =>
     channelMap.get(contact.channelId)?.platform ?? "wecom";
@@ -457,10 +500,10 @@ export function ContactsView({
         );
       })
       .sort((a, b) => {
-        // Keep direct chats and groups cleanly ordered by recent update
-        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+        const historyOrder = Number(bindingById.get(a.id) === "history") - Number(bindingById.get(b.id) === "history");
+        return historyOrder || Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
       });
-  }, [contacts, appFilter, chatTypeFilter, modeFilter, searchText, channelMap]);
+  }, [contacts, appFilter, chatTypeFilter, modeFilter, searchText, channelMap, bindingById]);
 
   // Group filtered contacts by application platform in canonical order
   const groupedSections = useMemo(() => {
@@ -544,11 +587,12 @@ export function ContactsView({
 
   const handleSaveRow = async (contact: Contact) => {
     const draft = getRowDraft(contact);
-    const binding = contactBindingKind(contact, contacts, activeWeComExternalIds);
-    const canManage = binding !== "history" && binding !== "stale";
+    const binding = bindingById.get(contact.id);
+    if (binding && binding !== "bound") return;
+    const modeChanged = draft.replyMode !== contact.replyMode || draft.autoWhitelist !== contact.autoWhitelist;
     const body: UpdateContactRequest = {
       relationTag: draft.relationTag,
-      ...(canManage ? { replyMode: draft.replyMode, autoWhitelist: draft.autoWhitelist } : {}),
+      ...(modeChanged ? { replyMode: draft.replyMode, autoWhitelist: draft.autoWhitelist } : {}),
       tonePreset: draft.tonePreset,
       ...(binding ? {} : { disambiguationHint: draft.disambiguationHint.trim() }),
       customInstructions: draft.customInstructions,
@@ -558,6 +602,14 @@ export function ContactsView({
     try {
       const { contact: updated } = await updateContact(contact.id, body);
       onContactUpdated(updated);
+      if (binding === "bound") {
+        const profile = liveChats?.profileIdByContactId?.[updated.id];
+        if (!profile) void loadWeComLiveChats(false);
+        else if (modeChanged) setLiveChats((prev) => prev && ({
+          ...prev, suggestedRulesByProfileId: { ...prev.suggestedRulesByProfileId,
+            [profile]: { replyMode: updated.replyMode, autoWhitelist: updated.autoWhitelist } },
+        }));
+      }
       resetRowDraft(contact.id);
       setSavedFlashId(contact.id);
       setTimeout(
@@ -567,7 +619,7 @@ export function ContactsView({
       const hold = updated.channelId === "wecom-local"
         ? wecomAutoHold
         : autoReplyHold(channelMap.get(updated.channelId), settings);
-      const detail = updated.replyMode !== "auto" || !canManage ? ""
+      const detail = updated.replyMode !== "auto" ? ""
         : !updated.autoWhitelist ? "，未勾选白名单，仍需人工确认"
         : hold ? `，${hold}` : "，仅符合条件的 L1 消息可自动回复";
       onNotify(`已保存 ${updated.displayName}${detail}`, "success");
@@ -705,6 +757,20 @@ export function ContactsView({
         </div>
       </div>
 
+      {showLocal && (
+        <div className="space-y-1.5">
+          <WeComContinuity bridgeOnline={bridgeOnline} axHealth={axHealth} />
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-neutral-500">
+            <span>{liveChatsError || pickerIssue?.title || "档案与绑定分开保存。会话暂时不可见时，原规则保留待核对。"}</span>
+            <button type="button" className="btn-ghost py-1 text-[12px]"
+              disabled={liveChatsLoading || !!bindingExternalId || !!savingId}
+              onClick={() => void loadWeComLiveChats(true)}>
+              <RefreshCw className={`h-3 w-3 ${liveChatsLoading ? "animate-spin" : ""}`} /> 刷新绑定
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* 3. Per-App Grouped Contact Sections */}
       {groupedSections.length === 0 ? (
         <div className="rounded-xl border border-black/[0.08] bg-white px-6 py-14 text-center">
@@ -719,7 +785,7 @@ export function ContactsView({
               <p className="text-[12.5px] leading-relaxed text-neutral-500">
                 {platformStats.onlineByPlatform[appFilter]
                   ? appFilter === "wecom" && wecomLocalOnline
-                    ? "企微本机桥已在线，可以直接从当前企微会话列表选择联系人绑定，无需等对方先发消息。"
+                    ? "企微窗口可读时，可以从当前会话列表选择联系人绑定。"
                     : "通道已在线，收到消息或导入历史会话后会自动归类到这里。"
                   : PLATFORM_APP_META[appFilter].connectHint}
               </p>
@@ -834,7 +900,7 @@ export function ContactsView({
                 <div className="flex items-center gap-2 border-b border-amber-200/70 bg-amber-50/80 px-4 py-2 text-[12px] text-amber-900">
                   <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
                   <span>
-                    企微本机桥当前处于只读保护模式：可绑定联系人并配置自动托管，但暂不会实际代发消息。
+                    企微本机桥只读。可以绑定联系人并保存托管规则，暂不代发消息。
                   </span>
                 </div>
               )}
@@ -848,9 +914,13 @@ export function ContactsView({
                   const channel = channelMap.get(contact.channelId);
                   const platform = resolvePlatform(contact);
                   const sourceLabel = formatChannelSource(channel);
-                  const binding = contactBindingKind(contact, contacts, activeWeComExternalIds);
+                  const binding = bindingById.get(contact.id);
                   const historical = binding === "history";
                   const staleBinding = binding === "stale";
+                  const pendingBinding = binding === "pending";
+                  const readOnly = historical || staleBinding || pendingBinding;
+                  const suggestion = binding && !historical
+                    ? suggestedRuleLabel(contact, liveChats, staleBinding || pendingBinding) : null;
                   const ambiguityReason = binding ? null : getAmbiguityReason(
                     contact,
                     draft.disambiguationHint,
@@ -859,7 +929,7 @@ export function ContactsView({
                   const justSaved = savedFlashId === contact.id;
                   const isGroup = contact.chatType === "group";
                   const autoHold = contact.channelId === "wecom-local"
-                    ? wecomAutoHold ?? (binding && !activeWeComExternalIds ? "绑定待核对" : null)
+                    ? wecomAutoHold
                     : autoReplyHold(channel, settings);
 
                   return (
@@ -900,21 +970,21 @@ export function ContactsView({
                                   className={
                                     historical
                                       ? "rounded bg-neutral-100 px-1.5 py-px text-[11px] text-neutral-500"
-                                      : staleBinding
+                                      : staleBinding || pendingBinding
                                         ? "rounded bg-amber-50 px-1.5 py-px text-[11px] text-amber-800"
                                         : "rounded bg-sky-50 px-1.5 py-px text-[11px] text-sky-700"
                                   }
                                   title={
                                     staleBinding
-                                      ? "该会话编号已不在当前企微侧栏绑定中，无法代发，请重新绑定"
+                                      ? "原编号暂未出现在会话列表中。请先在企微中打开该会话，再刷新绑定。"
                                       : undefined
                                   }
                                 >
                                   {historical
                                     ? "历史记录"
                                     : staleBinding
-                                      ? "绑定已失效"
-                                      : activeWeComExternalIds ? "本机绑定" : "绑定待核对"}
+                                      ? "原编号暂不可见"
+                                      : pendingBinding ? "绑定待核对" : "本机绑定"}
                                 </span>
                               )}
                               {isGroup && (
@@ -939,17 +1009,18 @@ export function ContactsView({
                               {sourceLabel ? ` · ${sourceLabel}` : ""} ·{" "}
                               {RELATION_LABELS[draft.relationTag]} ·{" "}
                               {TONE_LABELS[draft.tonePreset]}
-                              {staleBinding
-                                ? " · 原编号已失效，需重新绑定"
+                              {readOnly
+                                ? ""
                                 : dirty
                                   ? " · 有改动待保存"
                                 : !historical && draft.replyMode === "auto"
                                   ? !draft.autoWhitelist
                                     ? " · 未勾选白名单，仍需确认"
                                     : ambiguityReason ? " · 重名待核实"
-                                    : autoHold ? ` · ${autoHold}` : " · 已授权白名单 L1 缓冲"
+                                    : autoHold ? ` · ${autoHold}` : " · 白名单规则已保存，仅限符合条件的 L1 消息"
                                   : ""}
                             </div>
+                            {suggestion && <div className="mt-0.5 text-[11.5px] text-neutral-500">{suggestion}</div>}
                           </div>
                         </button>
 
@@ -974,12 +1045,15 @@ export function ContactsView({
                           ) : staleBinding ? (
                             <button
                               type="button"
-                              onClick={() => openWeComPicker(contact.displayName)}
+                              disabled={!!savingId || !!bindingExternalId || liveChatsLoading || dirty}
+                              onClick={() => openWeComPicker(contact)}
                               className="btn-secondary border-amber-300 bg-amber-50/80 py-1 text-[12px] text-amber-900 hover:bg-amber-100/80"
                             >
                               <Link2 className="h-3 w-3" />
                               <span>重新绑定</span>
                             </button>
+                          ) : pendingBinding ? (
+                            <span className="text-xs text-neutral-500">待刷新</span>
                           ) : <select
                             aria-label={`${contact.displayName} 托管模式`}
                             value={draft.replyMode}
@@ -1014,7 +1088,7 @@ export function ContactsView({
                               </button>
                               <button
                                 type="button"
-                                disabled={savingId !== null || bindingExternalId !== null}
+                                disabled={readOnly || savingId !== null || bindingExternalId !== null}
                                 onClick={() => void handleSaveRow(contact)}
                                 className="btn-primary py-1 text-[12px]"
                               >
@@ -1038,14 +1112,15 @@ export function ContactsView({
                       </div>
 
                       {expanded && (
-                        <fieldset disabled={isSaving} className="mt-4 space-y-3 border-t border-black/[0.06] pt-4 pl-7">
+                        <fieldset disabled={isSaving || readOnly} className="mt-4 space-y-3 border-t border-black/[0.06] pt-4 pl-7">
                           {binding && (
                             <p className="text-[12.5px] leading-5 text-neutral-600">
                               {historical
                                 ? "旧历史可查看、拟稿。原有托管设置不会转给新会话，请在新的本机绑定上授权。"
                                 : staleBinding
-                                  ? "该会话编号已不在当前企微侧栏绑定中（会话滚出可见列表或重启企微后会触发安全换号），请点「重新绑定」建立新绑定。"
-                                  : "本机会话默认只拟草稿。要自动回复，请先核对姓名和部门，选择自动托管并勾选白名单，再保存。建议在企微中置顶长期托管的联系人。"}
+                                  ? "请在企微中打开原会话，刷新绑定。如果编号已变，请点「重新绑定」核对新旧会话。"
+                                  : pendingBinding ? "暂时无法核对原会话。还原企微窗口并打开目标会话后，请刷新绑定。"
+                                  : "本机会话默认只拟草稿。要自动回复，请先核对姓名和部门，选择自动托管并勾选白名单，再保存。"}
                             </p>
                           )}
                           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -1136,7 +1211,7 @@ export function ContactsView({
                             />
                           </div>
 
-                          {!historical && !staleBinding && draft.replyMode === "auto" && <div className="space-y-1">
+                          {!readOnly && draft.replyMode === "auto" && <div className="space-y-1">
                           <label className="inline-flex cursor-pointer items-center gap-2 text-[12.5px] text-neutral-700">
                             <input
                               type="checkbox"
@@ -1252,19 +1327,20 @@ export function ContactsView({
       {pickerOpen && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px]"
-          onClick={() => setPickerOpen(false)}
+          onClick={() => { if (!bindingExternalId) setPickerOpen(false); }}
         >
           <div
             className="flex max-h-[82vh] w-full max-w-[640px] flex-col overflow-hidden rounded-2xl border border-black/[0.08] bg-white shadow-2xl"
+            role="dialog" aria-modal="true" aria-labelledby="wecom-picker-title"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3 border-b border-black/[0.06] px-5 py-4">
               <div>
-                <h3 className="text-[15px] font-semibold text-neutral-950">
-                  从企业微信列表绑定联系人
+                <h3 id="wecom-picker-title" className="text-[15px] font-semibold text-neutral-950">
+                  {rebindFromId ? "重新绑定企微档案" : "从企业微信列表绑定联系人"}
                 </h3>
                 <p className="mt-0.5 text-[12px] text-neutral-500">
-                  直接选择企微当前可见会话进行绑定或开启自动托管，无需等对方先发消息
+                  {rebindFromId ? "核对新旧会话后，重新选择回复方式。" : "当前打开的私聊绑定后如暂无记录，可手动补入最新文字来信。"}
                 </p>
               </div>
               <div className="flex items-center gap-1.5">
@@ -1282,6 +1358,7 @@ export function ContactsView({
                 <button
                   type="button"
                   onClick={() => setPickerOpen(false)}
+                  disabled={!!bindingExternalId}
                   aria-label="关闭弹窗"
                   className="rounded-lg p-1.5 text-neutral-400 hover:bg-neutral-100 hover:text-neutral-800"
                 >
@@ -1291,7 +1368,7 @@ export function ContactsView({
             </div>
 
             <div className="space-y-2.5 border-b border-black/[0.06] bg-[#fafaf9] px-5 py-3">
-              <div className="relative">
+              {!rebindFromId && <div className="relative">
                 <Search
                   className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-neutral-400"
                   strokeWidth={1.75}
@@ -1303,9 +1380,9 @@ export function ContactsView({
                   placeholder="按姓名或部门筛选企微会话..."
                   className="workbench-input bg-white py-1.5 pl-8 text-[13px]"
                 />
-              </div>
+              </div>}
               <p className="text-[11.5px] leading-relaxed text-neutral-500">
-                仅列出企业微信左侧当前可见、无同名冲突的会话。若未看到目标联系人，请先在企微中滚动或打开该会话后再点「刷新列表」；长期自动托管的联系人建议在企微中置顶，避免滚出列表触发安全换号。
+                仅显示企微列表中可见、无同名冲突的会话。找不到时，请先在企微中打开目标会话，再点「刷新列表」。
               </p>
               {liveChats?.bridgeOnline && liveChats.bridgeDryRun && (
                 <div className="flex items-center gap-1.5 rounded-lg border border-amber-200/80 bg-amber-50 px-3 py-1.5 text-[11.5px] text-amber-900">
@@ -1349,6 +1426,10 @@ export function ContactsView({
                   <p className="text-[12px] text-neutral-600">{pickerIssue.hint}</p>
                   {liveChats.errorCode && <p className="font-mono text-[11px] text-neutral-500">{liveChats.errorCode}</p>}
                 </div>
+              ) : rebindFromId ? (
+                rebindFrom ? <WeComRebindPanel contact={rebindFrom} snapshot={liveChats}
+                  busy={!!bindingExternalId} onBind={bindContact} onIndependent={() => setRebindFromId(null)} />
+                  : <p role="alert" className="text-[13px] text-amber-900">未找到原档案，请关闭后重新选择。</p>
               ) : filteredLiveChats.length === 0 ? (
                 <div className="py-10 text-center text-[13px] text-neutral-500">
                   {pickerQuery.trim()
@@ -1358,6 +1439,7 @@ export function ContactsView({
               ) : (
                 <div className="divide-y divide-black/[0.06] rounded-xl border border-black/[0.08]">
                   {filteredLiveChats.map((item) => {
+                    const profile = weComPickerProfile(item, liveChats, contacts);
                     const isBusy = bindingExternalId === item.externalId;
                     const isAutoBound =
                       Boolean(item.boundContactId) &&
@@ -1400,7 +1482,9 @@ export function ContactsView({
                               )}
                             </div>
                             <div className="mt-0.5 text-[11.5px] text-neutral-400">
-                              {isAutoBound
+                              {profile === "history" ? "原编号已被替换，请查看档案当前绑定"
+                                : profile === "namesake" ? "已有同名档案。这里会独立绑定，如需沿用档案，请在原记录点「重新绑定」。"
+                                : isAutoBound
                                 ? `白名单规则已保存 · ${wecomAutoHold ?? "仅限符合条件的 L1 消息"}`
                                 : isBound
                                   ? `已建立本机绑定 · 当前模式：${item.replyMode ? REPLY_MODE_SHORT[item.replyMode] : "仅草稿"}`
@@ -1412,7 +1496,9 @@ export function ContactsView({
                         </div>
 
                         <div className="flex shrink-0 items-center gap-1.5">
-                          {isAutoBound ? (
+                          {profile === "history" ? (
+                            <span className="text-xs text-neutral-500">历史记录 · 仅供参考</span>
+                          ) : isAutoBound ? (
                             <>
                               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11.5px] font-medium text-emerald-700">
                                 <Check className="h-3 w-3" />
@@ -1471,6 +1557,11 @@ export function ContactsView({
                             </>
                           )}
                         </div>
+                        {item.selected && intake && (
+                          <div className="w-full rounded-lg bg-[#fafaf9] px-3 py-2 text-neutral-700">
+                            <WeComReviewAction target={intake} />
+                          </div>
+                        )}
                       </div>
                     );
                   })}

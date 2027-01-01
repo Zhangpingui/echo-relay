@@ -90,6 +90,7 @@ export const PolicyHitCodeSchema = z.enum([
   "PROMPT_INJECTION_DETECTED",
   "UNSUPPORTED_MEDIA_TYPE",
   "AMBIGUOUS_TARGET",
+  "WECOM_RECOVERED",
   "SEND_OUTCOME_UNKNOWN",
   "NEGATIVE_EMOTION_RISK",
   "WORKSPACE_LEAK_RISK",
@@ -953,11 +954,40 @@ export const BridgeHelloFrameSchema = z.object({
     max_rate_per_minute: z.number().int().min(1).default(10),
     dry_run: z.boolean().optional(),
     ax_guard: z.boolean().optional(),
+    ax_approval_check: z.boolean().optional(),
   }),
 });
 export type BridgeHelloFrame = z.infer<typeof BridgeHelloFrameSchema>;
 
 // Send only aggregate health. No native identifiers, tokens or text on this path.
+export const AxContinuitySchema = z.object({
+  phase: z.enum(["watching", "paused", "recovering", "review", "blocked"]),
+  reason: z.enum([
+    "minimized",
+    "unavailable",
+    "context_changed",
+    "observation_incomplete",
+    "window_gap",
+    "offscreen",
+    "unverified_anchor",
+    "user_draft",
+    "none",
+  ]),
+  pendingHints: z.number().int().nonnegative().safe(),
+  offscreen: z.number().int().nonnegative().safe(),
+  unresolved: z.number().int().nonnegative().safe(),
+  visible: z.number().int().nonnegative().safe(),
+  since: z.string().datetime().nullable(),
+  lastVerifiedAt: z.string().datetime().nullable(),
+  passiveVerifiedAt: z.string().datetime().optional(),
+  // Opaque revision of just the alerts displayed to the operator. Grants no send rights.
+  reviewId: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+});
+export type AxContinuity = z.infer<typeof AxContinuitySchema>;
+
 export const AxHealthSchema = z.object({
   status: z.enum(["waiting", "observing", "sidebar_unavailable", "identity_conflict",
     "gap", "observation_incomplete", "read_pending"]),
@@ -965,6 +995,7 @@ export const AxHealthSchema = z.object({
   probe: z.object({ running: z.boolean(), trusted: z.boolean() }).optional(),
   pendingReads: z.number().int().nonnegative().safe(),
   pendingAck: z.number().int().nonnegative().safe(),
+  continuity: AxContinuitySchema.optional(),
 });
 export type AxHealth = z.infer<typeof AxHealthSchema>;
 
@@ -1027,12 +1058,45 @@ export const BridgeContactsSnapshotFrameSchema = z.object({
 });
 export type BridgeContactsSnapshotFrame = z.infer<typeof BridgeContactsSnapshotFrameSchema>;
 
+export const WeComReviewRequestSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("latest"), externalId: z.string().regex(/^ax2_[a-zA-Z0-9_-]{1,128}$/) }).strict(),
+  z.object({ kind: z.literal("acknowledge"), reviewId: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+]);
+export type WeComReviewRequest = z.infer<typeof WeComReviewRequestSchema>;
+
+export const ServerWeComReviewFrameSchema = z.object({
+  type: z.literal("wecom.review"),
+  command_id: z.string().min(1),
+  // Only the authenticated server derives these IDs from a pending action.
+  // The public review endpoint never accepts arbitrary trigger lookups.
+  request: z.union([
+    WeComReviewRequestSchema,
+    z
+      .object({
+        kind: z.literal("check_approval"),
+        externalId: z.string().regex(/^ax2_[a-zA-Z0-9_-]{1,128}$/),
+        trigger: z.string().regex(/^axm_[a-zA-Z0-9_-]{1,128}_[1-9][0-9]{0,20}$/),
+      })
+      .strict(),
+  ]),
+});
+export type ServerWeComReviewFrame = z.infer<typeof ServerWeComReviewFrameSchema>;
+
+export const BridgeWeComReviewResultFrameSchema = z.object({
+  type: z.literal("wecom.review.result"),
+  command_id: z.string().min(1),
+  ok: z.boolean(),
+  error_code: z.string().nullable().optional(),
+});
+export type BridgeWeComReviewResultFrame = z.infer<typeof BridgeWeComReviewResultFrameSchema>;
+
 export const BridgeInboundFrameSchema = z.discriminatedUnion("type", [
   BridgeHelloFrameSchema,
   BridgeHeartbeatFrameSchema,
   BridgeMessageReceivedFrameSchema,
   BridgeDeliveryReceiptFrameSchema,
   BridgeContactsSnapshotFrameSchema,
+  BridgeWeComReviewResultFrameSchema,
 ]);
 export type BridgeInboundFrame = z.infer<typeof BridgeInboundFrameSchema>;
 
@@ -1089,6 +1153,7 @@ export const ServerOutboundFrameSchema = z.discriminatedUnion("type", [
   ServerMessageSendFrameSchema,
   ServerHistoryFetchFrameSchema,
   ServerContactsListFrameSchema,
+  ServerWeComReviewFrameSchema,
   ServerAckFrameSchema,
 ]);
 export type ServerOutboundFrame = z.infer<typeof ServerOutboundFrameSchema>;
@@ -1099,6 +1164,10 @@ export const BindWeComContactRequestSchema = z.object({
   disambiguationHint: z.string().default(""),
   replyMode: ReplyModeSchema.default("draft"),
   autoWhitelist: z.boolean().default(false),
+  rebindFromContactId: z.string().trim().min(1).max(256).optional(),
+  confirmIdentity: z.literal(true).optional(),
+}).refine((request) => !request.rebindFromContactId || request.confirmIdentity === true, {
+  path: ["confirmIdentity"], message: "重新绑定前请核对并确认企微身份。",
 });
 export type BindWeComContactRequest = z.infer<typeof BindWeComContactRequestSchema>;
 
