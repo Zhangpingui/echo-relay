@@ -366,6 +366,7 @@ struct SafetyTests {
         precondition(sidebarIndex([]) == nil)
         let args = ["chats", "--limit", "60", "--watch"]
         precondition(isMinimizedWatch(args, minimized: true))
+        precondition(!isMinimizedWatch(["chats", "--limit", "60", "--check-button"], minimized: true))
         precondition(!isMinimizedWatch(args, minimized: false))
         precondition(!isMinimizedWatch(["chats"], minimized: true))
         for other in ["status", "inspect", "read-verified", "send-verified"] {
@@ -431,6 +432,31 @@ struct SafetyTests {
         for unknown in [CGRect.zero, .null, .infinite, CGRect(x: 100, y: 100, width: 60, height: -1)] {
             precondition(!watchTailBelowViewport(last, in: unknown))
         }
+        let bounds = CGRect(x: 235, y: 400, width: 500, height: 130)
+        var buttonScans = 0
+        func unavailable(_ anchor: String, _ composer: WatchComposer, _ strict: CGRect?, matches: Bool = false) -> Bool {
+            watchButtonUnavailable(anchor: anchor, composer: composer, strictBounds: strict) { frame in
+                precondition(frame == bounds)
+                buttonScans += 1
+                return matches
+            }
+        }
+        for anchor in ["no_selection", "ambiguous", "no_composer", "draft", "unverified", "no_messages", ""] {
+            precondition(!unavailable(anchor, .empty, bounds) && !unavailable(anchor, .empty, nil))
+        }
+        for anchor in ["ready", "not_at_bottom"] {
+            for other in [WatchComposer.missing, .draft, .unknown] {
+                precondition(!unavailable(anchor, other, bounds) && !unavailable(anchor, other, nil))
+            }
+            // An empty field with missing AXEnabled is readable only.
+            precondition(unavailable(anchor, .empty, nil))
+        }
+        precondition(buttonScans == 0)
+        for anchor in ["ready", "not_at_bottom"] {
+            precondition(unavailable(anchor, .empty, bounds))
+            precondition(!unavailable(anchor, .empty, bounds, matches: true))
+        }
+        precondition(buttonScans == 4)
         for draft in [nil, "合成草稿"] as [String?] {
             let f = Fixture()
             f.draft = draft

@@ -4,7 +4,9 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AxContinuity, AxHealth, Contact } from "@echo-relay/shared";
 import { bindWeComContact, type WeComLiveChatsResponse } from "../src/lib/api";
-import { axDiagnosticLabels, contactBindingKind } from "../src/lib/labels";
+import {
+  axDiagnosticLabels, contactBindingKind, weComMacButtonHint, WECOM_WINDOWS_BRIDGE_GUIDE, weComSendHold,
+} from "../src/lib/labels";
 import { ContactsView, discardWeComRows } from "../src/components/ContactsView";
 import { notifyWeComWindow, observeWeComWindow, WeComContinuity } from "../src/components/WeComContinuity";
 import {
@@ -273,6 +275,55 @@ it("diagnostics show the actual Mac dispatch method only for a writable verified
   assert.match(mode("verified_return"), /定向 Return/);
   assert.match(mode("verified_return", true), /只读/);
   assert.doesNotMatch(mode("verified_return", false, false), /Return/);
+});
+
+it("a missing Mac button is a current-chat hint, never a restriction on another verified action", () => {
+  const axHealth: AxHealth = { ...health("watching", "none"), macSendAction: "button", macButtonUnavailable: true };
+  const live = {
+    hostPlatform: "darwin", bridgeOnline: true, bridgeDryRun: false, axGuardNegotiated: true, axHealth,
+  };
+  const picker = { ...snapshot, bridgeDryRun: false, axHealth };
+  const hint = weComMacButtonHint(live);
+  assert.ok(hint);
+  assert.match(hint, /当前.*会话.*按钮.*暂不能/);
+  assert.match(hint, /保留.*绑定.*草稿/);
+  assert.match(hint, /确认.*单按 Return.*发送.*托盘.*停止.*本次允许定向 Return.*启动/);
+  assert.doesNotMatch(hint, /所有会话|自动切换|已允许|已启用/);
+  assert.equal(weComMacButtonHint(picker), hint);
+  for (const report of [
+    null, { ...picker, ok: false }, { ...picker, bridgeDryRun: true }, { ...picker, bridgeOnline: false },
+    { ...live, bridgeOnline: false }, { ...live, bridgeDryRun: true }, { ...live, axGuardNegotiated: false },
+    { ...live, hostPlatform: "win32" }, { ...live, axHealth: null },
+    { ...live, axHealth: { ...axHealth, ownerMode: "conflict" as const } },
+    { ...live, axHealth: { ...axHealth, status: "identity_conflict" as const } },
+    { ...live, axHealth: { ...axHealth, macSendAction: "verified_return" as const } },
+    { ...live, axHealth: { ...axHealth, macSendAction: undefined } },
+    { ...live, axHealth: { ...axHealth, macButtonUnavailable: undefined } },
+    { ...live, axHealth: { ...axHealth, continuity: health("paused", "minimized").continuity } },
+  ]) assert.equal(weComMacButtonHint(report), null);
+  const action = { id: "another_action", updatedAt: other.updatedAt };
+  assert.equal(weComSendHold({
+    ...live, approvalCheck: { actionId: action.id, updatedAt: action.updatedAt, ready: true },
+  }, action), null);
+});
+
+it("Windows UIA guidance and diagnostics distinguish read-only defaults, explicit opt-in and per-message checks", () => {
+  assert.match(WECOM_WINDOWS_BRIDGE_GUIDE, /默认只读.*手动开启受控发送.*逐条核验/);
+  const report = {
+    bridgeOnline: true, bridgeDryRun: false, axGuardNegotiated: true,
+    axProbed: true, axAuthorized: true, hostPlatform: "win32",
+    axHealth: health("watching", "none"),
+  };
+  assert.match(axDiagnosticLabels(report).mode, /逐条核验/);
+  assert.match(axDiagnosticLabels({ ...report, bridgeDryRun: true }).mode, /只读/);
+  assert.match(axDiagnosticLabels({ ...report, bridgeOnline: false }).mode, /未连接/);
+  assert.match(axDiagnosticLabels({ ...report, axGuardNegotiated: false }).mode, /未协商/);
+  assert.match(axDiagnosticLabels({
+    ...report, axHealth: { ...report.axHealth, ownerMode: "conflict" },
+  }).mode, /暂停/);
+  assert.doesNotMatch(axDiagnosticLabels({ ...report, axHealth: {
+    ...report.axHealth, macSendAction: "verified_return",
+  } }).mode, /允许发送|已授权发送|Return/);
 });
 
 it("diagnostics distinguish readable content, background hints, recovery and manual review", () => {

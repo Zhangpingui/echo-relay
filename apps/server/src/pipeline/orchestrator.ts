@@ -9,6 +9,7 @@ import {
   type PolishDraftOutput,
 } from "@echo-relay/agent-runtime";
 import {
+  AX_BUTTON_UNAVAILABLE,
   formatReplyWithDisclosure,
   isWeComAxBinding,
   stripReplyDisclosureTag,
@@ -1282,18 +1283,40 @@ export class EchoRelayOrchestrator {
     if (channel.platform !== "simulator" && result.ok && !result.externalSentId?.trim()) {
       return unknownSendOutcome();
     }
-    if (!cancelled || result.errorCode !== "DISPATCH_CANCELLED") return result;
+    const missingButton =
+      result.errorCode === AX_BUTTON_UNAVAILABLE.code && isWeComAxBinding(channel.id, contact.externalId);
+    if (missingButton && (result.verifiedAxNotAttempted !== true || result.ok || result.externalSentId !== null)) {
+      return unknownSendOutcome();
+    }
+    if (!missingButton && (!cancelled || result.errorCode !== "DISPATCH_CANCELLED")) return result;
 
-    // Only our own pre-handoff refusal can safely return to manual review.
+    // Only a local cancellation or a verified pre-attempt refusal can release
+    // the claim here. This never schedules a replacement countdown.
     const stopped = this.repo.transaction(() => {
       const updated = this.repo.updatePendingActionIfStatus(action.id, ["sending"], {
         status: stale ? "expired" : "pending",
         riskLevel: action.riskLevel === "L3" ? "L3" : "L2",
         bufferSendAt: null,
         uncertaintyReason: result.errorMessage ?? "本次未发送，请重新核对。",
+        ...(missingButton && params.mode === "human_approved" && {
+          selectedDraft: stripReplyDisclosureTag(params.text, settings.replyDisclosureTag),
+        }),
         ...(recovered && recoveredReview(action)),
       });
       if (updated) this.repo.releaseUnattemptedClaim(action.id);
+      if (updated && missingButton) {
+        this.repo.createAuditLog({
+          eventType: "bridge_error",
+          channelId: channel.id,
+          actionId: action.id,
+          detail: {
+            mode: params.mode,
+            contactId: contact.id,
+            errorCode: result.errorCode,
+            errorMessage: result.errorMessage,
+          },
+        });
+      }
       return updated;
     });
     if (!stopped) throw new HttpStatusError(409, "待办已变化，请重新核对。");
@@ -1894,6 +1917,8 @@ export class EchoRelayOrchestrator {
         const approved = this.repo.updatePendingAction(action.id, {
           status: "approved",
           bufferSendAt: null,
+          ...(isWeComAxBinding(channel.id, contact.externalId) &&
+            action.uncertaintyReason === AX_BUTTON_UNAVAILABLE.message && { uncertaintyReason: "" }),
           selectedDraft: cleanHumanFinalText,
           finalSentText: formatted.text,
           externalSentId: sendRes.externalSentId,

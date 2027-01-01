@@ -17,6 +17,8 @@ export interface SendMessageResult {
   externalSentId: string | null;
   errorCode: string | null;
   errorMessage: string | null;
+  /** The guarded AX socket explicitly refused the matching command before any attempt. */
+  verifiedAxNotAttempted?: true;
 }
 
 /** A command was handed to the transport, but we cannot prove acceptance or rejection. */

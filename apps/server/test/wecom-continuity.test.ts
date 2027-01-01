@@ -34,7 +34,7 @@ async function fixture(t: TestContext, approvalIdle?: () => boolean) {
     delivery_state: "local_visible",
     external_sent_id: "fixture-" + randomUUID(),
   });
-  const view = { paused: false, anchor: "ready" };
+  const view = { paused: false, anchor: "ready", buttonMissing: false };
   const transport = new NativeAxWeComTransport({
     stateDbPath: ":memory:",
     dryRun: false,
@@ -66,7 +66,11 @@ async function fixture(t: TestContext, approvalIdle?: () => boolean) {
             }
           : { ok: false };
       const result = await ax.runner(args, ms, stdin);
-      return args[0] === "chats" ? { ...result, anchor_state: view.anchor } : result;
+      return args[0] === "chats" ? {
+        ...result,
+        anchor_state: view.anchor,
+        ...(view.buttonMissing ? { button_unavailable: true } : {}),
+      } : result;
     },
   });
   const ws = new WeComLocalBridge({
@@ -107,6 +111,35 @@ async function fixture(t: TestContext, approvalIdle?: () => boolean) {
   const initial = await bind((await list()).chats[0].externalId);
   return { srv, ws, ax, view, api, list, bind, initial, transport };
 }
+
+it("the picker and approval refusal reflect a fresh selected-chat button probe without another poll", async (t) => {
+  const { srv, ws, ax, api, initial, view, list } = await fixture(t);
+  ax.chats[0].selected = true;
+  view.buttonMissing = true;
+  const snapshot = await list();
+  assert.equal(snapshot.chats[0].externalId, initial.contact.externalId);
+  assert.equal(snapshot.axHealth?.macButtonUnavailable, process.platform === "darwin" ? true : undefined);
+  view.buttonMissing = false;
+  assert.equal((await list()).axHealth?.macButtonUnavailable, undefined);
+  if (process.platform !== "darwin") return;
+  assert.equal(await ws.pollOnce(), 0); // Establish the selected chat's baseline.
+  ax.arrive("你好");
+  assert.equal(await ws.pollOnce(), 1);
+  const [action] = srv.repo.listBufferingActions(initial.contact.id);
+  assert.ok(action);
+  view.buttonMissing = true;
+  const path = "actions/" + action.id + "/approve";
+  const held = await api(path, { finalText: "等我确认" });
+  assert.equal(held.errorCode, "AX_BUTTON_UNAVAILABLE");
+  assert.equal(held.action.status, "pending");
+  assert.equal(held.action.selectedDraft, "等我确认");
+  assert.equal((await api("channels/wecom-local/diagnostics")).axHealth?.macButtonUnavailable, true);
+  assert.deepEqual(ax.writes, []);
+  view.buttonMissing = false;
+  assert.equal((await api(path, { finalText: "已确认" })).action.status, "approved");
+  assert.equal(ax.writes.length, 1);
+  assert.match(ax.writes[0], /已确认/);
+});
 
 it("manual Return checks recent input before reserving and preserves the approval on takeover", async (t) => {
   let idle = false, probes = 0;

@@ -12,6 +12,7 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
   const name = "安装演练",
     hint = "本地";
   let minimized = false,
+    buttonMissing = false,
     epoch = "fixture-one";
   const messages = [],
     sends = [],
@@ -35,7 +36,11 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
       if (op === "status") return { ok: true, running: true, ax_trusted: true };
       if (op === "chats" && (!minimized || args.includes("--watch"))) {
         if (!minimized) row.preview = messages.at(-1).text;
-        return { ok: true, ...window, chat_list_found: true, chats: [row] };
+        const checkButton = args.includes("--watch") || args.includes("--check-button");
+        return {
+          ok: true, ...window, chat_list_found: true, chats: [row],
+          ...(!minimized && checkButton && buttonMissing ? { button_unavailable: true } : {}),
+        };
       }
       if (
         target === name &&
@@ -56,6 +61,7 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
       }
       if (
         !minimized &&
+        !buttonMissing &&
         op === "send-verified" &&
         target === name &&
         args[args.indexOf("--expected-tail") + 1] === tail &&
@@ -132,6 +138,19 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.equal(await client.pollOnce(), 0);
     assert.equal((await list()).externalId, first.externalId);
     assert.deepEqual(await check(), { actionId: hold.id, updatedAt: hold.updatedAt, ready: true });
+    if (process.platform === "darwin") {
+      // Change the selected chat's controls after the last heartbeat. No write
+      // or idempotency reservation may occur before a new human decision.
+      buttonMissing = true;
+      const deferred = await request("POST", approve, { finalText: "先保留这条改稿。" });
+      assert.equal(deferred.errorCode, "AX_BUTTON_UNAVAILABLE");
+      assert.equal(deferred.action.status, "pending");
+      assert.deepEqual(sends, []);
+      assert.deepEqual(violations, []);
+      buttonMissing = false;
+      assert.equal(await client.pollOnce(), 0);
+      assert.equal((await check()).ready, true);
+    }
     assert.equal((await request("POST", approve, edit)).action.status, "approved");
     assert.equal((await check()).ready, false);
     await request("POST", approve, edit, 409);
@@ -163,7 +182,8 @@ export async function exerciseInstalledWeCom({ request, base, bridge, bridgeKey,
     assert.deepEqual(violations, []);
     assert.equal(sends.length, 2);
     console.log(
-      "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist",
+      "PASS packaged WeCom loopback (synthetic UI): minimized manual hold, one approval, duplicate 409, one L1 reply, rebind without whitelist" +
+        (process.platform === "darwin" ? ", missing button held before write" : ""),
     );
   } finally {
     await client.disconnect();

@@ -19,7 +19,9 @@ import {
   getClientPlatformInfo,
   type ClientOs,
 } from "@/lib/desktop-bridge";
-import { CHANNEL_STATUS_META, PRIVACY_DOMAIN_LABELS, hasRealModelBinding, weComCallbackConfigured } from "@/lib/labels";
+import {
+  CHANNEL_STATUS_META, PRIVACY_DOMAIN_LABELS, hasRealModelBinding, weComCallbackConfigured, WECOM_WINDOWS_BRIDGE_GUIDE,
+} from "@/lib/labels";
 
 interface SetupWizardModalProps {
   open: boolean;
@@ -282,9 +284,9 @@ export function SetupWizardModal({
                 {clientPlatform.os === "windows" ? (
                   <>
                     <span className="font-medium text-zinc-950">
-                      检测到 Windows 环境：
+                      Windows 接入方式
                     </span>
-                    推荐优先使用「快捷拟稿（{formatQuickDraftShortcut("windows")}）」粘贴起草、飞书官方长连接、企微官方应用；本机企微支持 Windows UIA 只读桥同步来信。
+                    <p>可用「快捷拟稿（{formatQuickDraftShortcut("windows")}）」粘贴来信，也可连接飞书、企微官方应用或企微本机桥。</p>
                   </>
                 ) : clientPlatform.os === "macos" ? (
                   <>
@@ -315,12 +317,12 @@ export function SetupWizardModal({
                   {
                     title:
                       clientPlatform.os === "windows"
-                        ? "企业微信本机只读桥"
+                        ? "企业微信本机桥（UIA）"
                         : "企业微信本机桥",
                     channel: wecomCh,
                     desc:
                       clientPlatform.os === "windows"
-                        ? "Windows 端提供 UIA 只读来信同步；自动外发请配置「企微官方应用」或使用快捷拟稿一键复制。"
+                        ? WECOM_WINDOWS_BRIDGE_GUIDE
                         : "连接后在联系人页绑定企微会话。只读模式可拟稿，无法直接代发。",
                     endpoint: getBridgeWsExampleUrl(wecomCh?.id ?? "wecom-local"),
                     isolated: false,

@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import WebSocket from "ws";
 import {
+  AX_BUTTON_UNAVAILABLE,
   ServerOutboundFrameSchema,
   axRequestMaterial,
   isLikelyWeComGroupName,
@@ -1105,6 +1106,9 @@ export class WeComLocalBridge {
         }
       }
       if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
+        // Send the updated observation on the same ordered socket before the
+        // server combines the picker snapshot with its latest bridge health.
+        if (origin === this.guardedSocket) this.sendHeartbeat(true);
         origin.send(JSON.stringify(snapshot));
       }
       return;
@@ -1160,6 +1164,9 @@ export class WeComLocalBridge {
         };
       }
       if (origin && this.ws === origin && origin.readyState === WebSocket.OPEN) {
+        if (origin === this.guardedSocket && receipt.error_code === AX_BUTTON_UNAVAILABLE.code) {
+          this.sendHeartbeat(true);
+        }
         origin.send(JSON.stringify(receipt));
       }
     }

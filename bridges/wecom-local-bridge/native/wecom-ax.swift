@@ -317,10 +317,10 @@ func visitComposerFields(win: WindowInfo, chatList: PaneContainer?,
     walk(win.element, depth: 0)
 }
 
-func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bool = false,
-                          metadataOnly: Bool = false) -> AXUIElement? {
-    var found: [AXUIElement] = []
-    visitComposerFields(win: win, chatList: chatList) { el, role, _ in
+private func uniqueComposer(win: WindowInfo, chatList: PaneContainer?, forRead: Bool,
+                            metadataOnly: Bool) -> (field: AXUIElement, strictBounds: CGRect?)? {
+    var found: [(field: AXUIElement, strictBounds: CGRect?)] = []
+    visitComposerFields(win: win, chatList: chatList) { el, role, bounds in
         let enabled = axBool(el, kAXEnabledAttribute as String)
         var settable: DarwinBoolean = false
         let check = enabled == nil && forRead
@@ -328,12 +328,22 @@ func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bo
         let readable = check && (metadataOnly
             ? axCopyValue(el, kAXNumberOfCharactersAttribute as String) is NSNumber
             : axCopyValue(el, kAXValueAttribute as String) is String)
-        if readableComposer(enabled: enabled, textArea: role == (kAXTextAreaRole as String),
+        let textArea = role == (kAXTextAreaRole as String)
+        if readableComposer(enabled: enabled, textArea: textArea,
                             writable: writable, readable: readable, forRead: forRead) {
-            found.append(el)
+            // Every strict candidate also qualifies for the metadata pass.
+            // Retain its bounds without walking the window a second time.
+            let strict = readableComposer(enabled: enabled, textArea: textArea,
+                                          writable: writable, readable: readable, forRead: false)
+            found.append((el, strict ? bounds : nil))
         }
     }
     return found.count == 1 ? found.first : nil
+}
+
+func findComposerTextArea(win: WindowInfo, chatList: PaneContainer?, forRead: Bool = false,
+                          metadataOnly: Bool = false) -> AXUIElement? {
+    uniqueComposer(win: win, chatList: chatList, forRead: forRead, metadataOnly: metadataOnly)?.field
 }
 
 func visitComposerButtons(win: WindowInfo, bounds: CGRect, visit: (AXUIElement, CGRect, Bool) -> Void) {
@@ -351,6 +361,16 @@ func visitComposerButtons(win: WindowInfo, bounds: CGRect, visit: (AXUIElement, 
         for child in axChildren(element) { walk(child, depth: depth + 1) }
     }
     walk(win.element, depth: 0)
+}
+
+// A button may be disabled until text is present. Its enabled state is
+// checked by press() after the independently guarded write.
+private func uniqueSendButton(win: WindowInfo, bounds: CGRect) -> AXUIElement? {
+    var candidates: [AXUIElement] = []
+    visitComposerButtons(win: win, bounds: bounds) { element, _, matches in
+        if matches && axActions(element).contains(kAXPressAction as String) { candidates.append(element) }
+    }
+    return candidates.count == 1 ? candidates.first : nil
 }
 
 func findActiveChatHeader(win: WindowInfo, chatList: PaneContainer?, staticOnly: Bool = false) -> String {
@@ -461,12 +481,13 @@ func watchSidebarRows(_ list: PaneContainer, window: WindowInfo, limit: Int) -> 
     return result
 }
 
-func watchComposer(win: WindowInfo, list: PaneContainer) -> WatchComposer {
-    guard let field = findComposerTextArea(win: win, chatList: list, forRead: true, metadataOnly: true)
-    else { return .missing }
-    guard let count = axCopyValue(field, kAXNumberOfCharactersAttribute as String) as? NSNumber,
-          count.intValue >= 0 else { return .unknown }
-    return count.intValue == 0 ? .empty : .draft
+func watchComposer(win: WindowInfo, list: PaneContainer) -> (state: WatchComposer, strictBounds: CGRect?) {
+    guard let match = uniqueComposer(win: win, chatList: list, forRead: true, metadataOnly: true)
+    else { return (.missing, nil) }
+    guard let count = axCopyValue(match.field, kAXNumberOfCharactersAttribute as String) as? NSNumber,
+          CFGetTypeID(count) == CFNumberGetTypeID(), count.doubleValue.isFinite, count.doubleValue >= 0
+    else { return (.unknown, nil) }
+    return count.doubleValue == 0 ? (.empty, match.strictBounds) : (.draft, nil)
 }
 
 func parseChatRows(chatList: PaneContainer, window: WindowInfo, limit: Int) -> [ChatRowInfo] {
@@ -930,11 +951,7 @@ final class LiveControls: AxControls {
 
     private func button() -> AXUIElement? {
         guard let field = input(), let bounds = axFrame(field) else { return nil }
-        var candidates: [AXUIElement] = []
-        visitComposerButtons(win: window, bounds: bounds) { element, _, matches in
-            if matches && axActions(element).contains(kAXPressAction as String) { candidates.append(element) }
-        }
-        return candidates.count == 1 ? candidates.first : nil
+        return uniqueSendButton(win: window, bounds: bounds)
     }
 
     func hasButton() -> Bool {
@@ -1364,12 +1381,20 @@ struct WeComAx {
                 "count": items.count,
                 "chats": items,
             ]
-            if watch {
+            if watch || hasFlag("--check-button") {
                 let pane = findMessageListContainer(win: win, chatList: chatList)
-                payload["anchor_state"] = watchAnchorState(rows.map { ($0.name, $0.selected) }, header: header,
-                    composer: watchComposer(win: win, list: chatList), hasMessages: (pane?.rowCount ?? 0) > 0) {
+                let composer = watchComposer(win: win, list: chatList)
+                let anchor = watchAnchorState(rows.map { ($0.name, $0.selected) }, header: header,
+                    composer: composer.state, hasMessages: (pane?.rowCount ?? 0) > 0) {
                     guard let pane else { return false }
                     return watchTailObstructed(pane, window: win)
+                }
+                payload["anchor_state"] = anchor
+                // A truncated sidebar may hide a second selection or namesake.
+                if (rows.count < limit || chatList.rowCount == rows.count) &&
+                    watchButtonUnavailable(anchor: anchor, composer: composer.state, strictBounds: composer.strictBounds,
+                                            hasButton: { uniqueSendButton(win: win, bounds: $0) != nil }) {
+                    payload["button_unavailable"] = true
                 }
                 guard watchWindowUnchanged(app, win, context) else { failJSON("AX_CONTEXT_CHANGED", "企微窗口状态已变化。") }
             }

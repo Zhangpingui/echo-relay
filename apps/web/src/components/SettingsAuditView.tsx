@@ -72,6 +72,8 @@ import {
   REPLY_MODE_SHORT,
   formatDateTime,
   weComCallbackConfigured,
+  weComMacButtonHint,
+  WECOM_WINDOWS_BRIDGE_GUIDE,
 } from "@/lib/labels";
 
 interface SettingsAuditViewProps {
@@ -466,6 +468,9 @@ export function SettingsAuditView({
     useState<WeComArchiveImportResponse | null>(null);
   const { diagnostics: wecomDiagnostics, loading: loadingWeComDiagnostics, refresh: loadWeComDiagnostics } =
     useWeComDiagnostics(subTab === "channels" && expandedChannelId === "wecom-local");
+  const isWindowsEnv = wecomDiagnostics?.hostPlatform
+    ? wecomDiagnostics.hostPlatform === "win32"
+    : clientPlatform.os === "windows";
 
   const [wecomAppForm, setWecomAppForm] = useState(() => weComAppFormFromConfig());
   const [wecomAppTouched, setWecomAppTouched] = useState<boolean>(false);
@@ -1686,8 +1691,7 @@ export function SettingsAuditView({
       {/* TAB 2: CHANNELS (Unified macOS List, Real Channels First, Simulator Hidden by Default) */}
       {subTab === "channels" && (
         <div className="space-y-3">
-          {(clientPlatform.os === "windows" ||
-            wecomDiagnostics?.hostPlatform === "win32") && (
+          {isWindowsEnv && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-black/[0.08] bg-[#fafaf9] px-4 py-3 text-[12px] text-neutral-700">
               <div className="space-y-0.5">
                 <div className="font-medium text-neutral-900">
@@ -1699,9 +1703,7 @@ export function SettingsAuditView({
                     快捷拟稿（{formatQuickDraftShortcut("windows")}）
                   </strong>{" "}
                   粘贴来信并一键复制，或接入 <strong>飞书长连接</strong>、
-                  <strong>企微官方应用</strong>；本机企微支持 Windows UIA 只读同步桥（
-                  <code className="font-mono text-neutral-800">wecom-uia.exe</code>
-                  ），无需 macOS 辅助功能授权。
+                  <strong>企微官方应用</strong>。{WECOM_WINDOWS_BRIDGE_GUIDE}
                 </div>
               </div>
               {onOpenQuickDraft && (
@@ -1825,9 +1827,10 @@ export function SettingsAuditView({
 
                 {/* Expanded Clean Inline Drawer */}
                 {expanded && formKind === "wecom_local" && (() => {
-                  const isWindowsEnv =
-                    clientPlatform.os === "windows" ||
-                    wecomDiagnostics?.hostPlatform === "win32";
+                  const windowsInfo = isWindowsEnv && wecomDiagnostics
+                    ? axDiagnosticLabels({ ...wecomDiagnostics, hostPlatform: "win32" }) : null;
+                  const macButtonHint = !isWindowsEnv && ch.status === "online"
+                    ? weComMacButtonHint(wecomDiagnostics) : null;
                   const isMacEnv =
                     !isWindowsEnv &&
                     (clientPlatform.os === "macos" ||
@@ -1837,7 +1840,7 @@ export function SettingsAuditView({
                     <div className="flex items-center justify-between">
                       <span className="text-[12.5px] font-medium text-neutral-900">
                         {isWindowsEnv
-                          ? "本机企业微信状态（Windows UIA 只读桥）"
+                          ? "本机企业微信状态（Windows UIA）"
                           : "本机企业微信状态"}
                       </span>
                       <button
@@ -1860,56 +1863,44 @@ export function SettingsAuditView({
                     {!loadingWeComDiagnostics && !wecomDiagnostics && (
                       <div role="status" className="text-[12px] text-amber-800">暂未取得企微诊断，请稍后刷新。</div>
                     )}
+                    {macButtonHint && (
+                      <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-5 text-amber-900">
+                        {macButtonHint}
+                      </p>
+                    )}
                     {isWindowsEnv ? (
                       <div className="space-y-2.5 text-[12px] text-neutral-600">
                         <div className="rounded-lg bg-white px-3.5 py-2.5 leading-relaxed ring-1 ring-black/[0.05]">
                           <div className="font-medium text-neutral-900">
-                            Windows 端支持 UIA 只读同步 + 快捷拟稿复制
+                            Windows UIA 本机桥默认只读
                           </div>
                           <div className="mt-1">
-                            • 本机企业微信在 Windows 端通过{" "}
-                            <code className="font-mono text-neutral-800">
-                              wecom-uia.exe
-                            </code>{" "}
-                            提供只读来信监听，不执行桌面自动键鼠发送。
+                            桌面安装版如需受控发送，须在启动前显式设置{" "}
+                            <code className="break-all font-mono text-neutral-800">ECHORELAY_WECOM_WIN_ALLOW_SEND=true</code>。
+                            发送前仍需逐条核验，自动回复另需授权。
                           </div>
                           <div>
-                            • 如需快速回复任意企微/微信来信，可随时按{" "}
+                            也可按{" "}
                             <kbd className="rounded border border-black/[0.1] bg-[#fafaf9] px-1 py-0.5 font-mono text-[11px] text-neutral-800">
                               {formatQuickDraftShortcut("windows")}
                             </kbd>{" "}
-                            打开「快捷拟稿」；如需自动回复与移动端卡片审批，推荐在上方接入「飞书」或「企微官方应用」。
+                            打开「快捷拟稿」，复制后自行发送。
                           </div>
                         </div>
-                        {wecomDiagnostics && (
+                        {wecomDiagnostics && windowsInfo && (
                           <div className="space-y-2.5">
-                            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                              <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                                <div className="text-[11px] text-neutral-400">UIA 桥接状态</div>
-                                <div className="mt-0.5 font-medium text-neutral-900">
-                                  {!wecomDiagnostics.bridgeOnline
-                                    ? "未连接"
-                                    : wecomDiagnostics.bridgeDryRun
-                                      ? "已连接（只读）"
-                                      : "已连接（允许发送）"}
+                            <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                              {[
+                                ["UIA 桥接状态", windowsInfo.connection],
+                                ["本地组件", wecomDiagnostics.cliExists ? "已就绪 (wecom-uia.exe)" : "未检测到"],
+                                ["UIA 权限探测", windowsInfo.permission],
+                                ["本机发送条件", windowsInfo.mode],
+                              ].map(([label, value]) => (
+                                <div key={label} className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
+                                  <div className="text-[11px] text-neutral-400">{label}</div>
+                                  <div className="mt-0.5 font-medium text-neutral-900">{value}</div>
                                 </div>
-                              </div>
-                              <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                                <div className="text-[11px] text-neutral-400">本地组件</div>
-                                <div className="mt-0.5 font-medium text-neutral-900">
-                                  {wecomDiagnostics.cliExists ? "已就绪 (wecom-uia.exe)" : "未检测到"}
-                                </div>
-                              </div>
-                              <div className="rounded-lg bg-white px-3 py-2 ring-1 ring-black/[0.05]">
-                                <div className="text-[11px] text-neutral-400">UIA 权限探测</div>
-                                <div className="mt-0.5 font-medium text-neutral-900">
-                                  {!wecomDiagnostics.axProbed
-                                    ? "未探明"
-                                    : wecomDiagnostics.axAuthorized
-                                      ? "已就绪"
-                                      : "权限不匹配 (UIPI)"}
-                                </div>
-                              </div>
+                              ))}
                             </div>
                             {wecomDiagnostics.axHealth?.ownerMode === "conflict" && (
                               <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] text-amber-900">
@@ -1959,14 +1950,9 @@ export function SettingsAuditView({
                                 新会话默认只生成草稿。要自动回复，请核对联系人，加入白名单并重新开启托管。
                               </div>
                               {wecomDiagnostics.bridgeOnline && !wecomDiagnostics.bridgeDryRun &&
-                                wecomDiagnostics.axGuardNegotiated && health?.macSendAction && (
-                                <div>
-                                  {health.macSendAction === "verified_return"
-                                    ? "人工批准后请保持键鼠静止约两秒。定向 Return 仍会核对输入框、会话和最新来信。"
-                                    : clientPlatform.isDesktop
-                                      ? "企微没有发送按钮时，请先确认单按 Return 能发送。可从托盘停止本机桥，选择本次允许定向 Return 后再启动。"
-                                      : "企微没有发送按钮时，请在本机核对发送快捷键，按部署说明选择发送方式。"}
-                                </div>
+                                wecomDiagnostics.axGuardNegotiated && health?.ownerMode !== "conflict" &&
+                                health?.macSendAction === "verified_return" && (
+                                <div>人工批准后请保持键鼠静止约两秒。定向 Return 仍会核对输入框、会话和最新来信。</div>
                               )}
                               {health?.ownerMode === "conflict" ? (
                                 <div className="text-amber-800" role="alert">

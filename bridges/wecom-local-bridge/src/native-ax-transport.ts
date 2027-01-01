@@ -8,6 +8,7 @@ import { AxState, blocked, digest, nameKey, unknown, type AxBinding, type ReadJo
 import { anchorState, type AnchorState } from "./ax-recovery.js";
 import { resolveDefaultWeComNativeBinPath } from "./native-driver.js";
 import {
+  AX_BUTTON_UNAVAILABLE,
   isLikelyWeComGroupName,
   isWeComSystemOrOaChat,
   type AxHealth,
@@ -38,6 +39,7 @@ interface Sidebar {
   context: string;
   rows: SidebarRow[];
   anchor?: AnchorState;
+  buttonUnavailable?: true;
 }
 
 export interface WeComAxMessageItem {
@@ -259,6 +261,8 @@ export class NativeAxWeComTransport implements WeComTransport {
   readonly isDryRun: boolean;
   private readonly archiveCurrentOnly: boolean;
   private readonly verifiedReturn: boolean;
+  private readonly checkMacButton: boolean;
+  private missingButtonAt?: number;
   private readonly selectedChat?: { name: string; hint: string };
   private connectionGeneration = 0;
   private passiveBadge?: { id: string; seq: number; at: number };
@@ -307,6 +311,7 @@ export class NativeAxWeComTransport implements WeComTransport {
     this.isDryRun = this.archiveCurrentOnly || options.captureOnly === true;
     this.verifiedReturn =
       !this.isDryRun && process.platform === "darwin" && options.macSendAction === "verified_return";
+    this.checkMacButton = process.platform === "darwin" && !this.isDryRun && !this.verifiedReturn;
     if (options.selectedChat) this.selectedChat = { ...options.selectedChat };
     this.restoreActiveChat = options.restoreActiveChat ?? true;
     this.maxChatsPerPoll = Math.max(1, Math.min(options.maxChatsPerPoll ?? 5, 15));
@@ -336,6 +341,7 @@ export class NativeAxWeComTransport implements WeComTransport {
   interruptConnection() {
     this.connectionGeneration += 1;
     this.passiveBadge = undefined;
+    this.missingButtonAt = undefined;
     this.state.interrupt("unavailable");
   }
   private conflict() {
@@ -350,6 +356,7 @@ export class NativeAxWeComTransport implements WeComTransport {
     const ownerMode = this.ownerMode();
     if (ownerMode === "conflict") return { ...health, ownerMode, status: "waiting" };
     const probe = Date.now() - this.lastProbeAt <= 60_000 ? this.lastProbe : undefined;
+    const noticeAge = this.missingButtonAt === undefined ? Infinity : Date.now() - this.missingButtonAt;
     return {
       ...health,
       ownerMode,
@@ -357,6 +364,9 @@ export class NativeAxWeComTransport implements WeComTransport {
       ...(probe ? { probe } : {}),
       ...(process.platform === "darwin" && !this.isDryRun
         ? { macSendAction: this.verifiedReturn ? "verified_return" : "button" }
+        : {}),
+      ...(this.checkMacButton && noticeAge >= 0 && noticeAge <= 15_000 && !this.state.recovery.paused
+        ? { macButtonUnavailable: true as const }
         : {}),
     };
   }
@@ -388,10 +398,15 @@ export class NativeAxWeComTransport implements WeComTransport {
 
   private async sampleSidebar(
     timeout: number,
-    watch: boolean,
+    mode: "lookup" | "watch" | "check-button",
   ): Promise<(Sidebar & { passive: boolean }) | null> {
+    const watch = mode === "watch";
+    const generation = this.connectionGeneration;
     try {
-      const res = await this.execRunner(["chats", "--limit", "60", ...(watch ? ["--watch"] : [])], timeout);
+      const args = ["chats", "--limit", "60"];
+      if (mode !== "lookup") args.push("--" + mode);
+      const res = await this.execRunner(args, timeout);
+      if (generation !== this.connectionGeneration) return null;
       const passive = res.observe_only === true || res.window_minimized === true;
       if (
         passive &&
@@ -404,7 +419,7 @@ export class NativeAxWeComTransport implements WeComTransport {
         return null;
       const view = visibleRows(passive ? { ...res, context_id: res.probe_context_id } : res);
       if (!view || view.rows.length > 60 || this.conflict()) return null;
-      const rows: SidebarRow[] = [];
+      let rows: SidebarRow[] = [];
       for (const row of view.rows) {
         if (passive && res.chat_list_found !== true) break;
         const name = row.name.trim();
@@ -435,17 +450,29 @@ export class NativeAxWeComTransport implements WeComTransport {
           if (prior) this.state.retire(prior.id);
           return null;
         }
-        return { context: view.context, rows: [match], passive, anchor: anchorState(res.anchor_state) };
+        rows = [match];
       }
-      return { context: view.context, rows, passive, anchor: anchorState(res.anchor_state) };
+      const sample: Sidebar & { passive: boolean } = {
+        context: view.context, rows, passive, anchor: anchorState(res.anchor_state),
+      };
+      if (mode !== "lookup" && this.checkMacButton) {
+        // Only report a negative observation for one selected, non-filtered row.
+        // Cached diagnostics are never consulted to authorize or refuse a send.
+        const missing = !passive && res.button_unavailable === true &&
+          (sample.anchor === "ready" || sample.anchor === "not_at_bottom") &&
+          view.rows.filter((r) => r.selected).length === 1 && rows.some((r) => r.selected);
+        if (missing) sample.buttonUnavailable = true;
+        this.missingButtonAt = missing ? Date.now() : undefined;
+      }
+      return sample;
     } catch {
       return null;
     }
   }
 
   // Lookups and dispatch never request, accept or persist a passive view.
-  private async sidebar(timeout = 12_000): Promise<Sidebar | null> {
-    const sample = await this.sampleSidebar(timeout, false);
+  private async sidebar(timeout = 12_000, mode: "lookup" | "check-button" = "lookup"): Promise<Sidebar | null> {
+    const sample = await this.sampleSidebar(timeout, mode);
     return sample && !sample.passive ? sample : null;
   }
 
@@ -459,7 +486,7 @@ export class NativeAxWeComTransport implements WeComTransport {
     if (!this.state.recovery.paused && this.state.recovery.stale()) this.state.interrupt("unavailable");
     const deadline = Date.now() + timeout;
     const sample = async () => {
-      const view = await this.sampleSidebar(Math.max(1, deadline - Date.now()), true);
+      const view = await this.sampleSidebar(Math.max(1, deadline - Date.now()), "watch");
       if (generation !== this.connectionGeneration) return null;
       if (!view) this.state.interrupt("unavailable");
       else if (view.passive) {
@@ -761,7 +788,10 @@ export class NativeAxWeComTransport implements WeComTransport {
         if (!current()) return blocked("AX_EXPIRED");
         if (idle?.ok !== true || idle.approval_idle !== true) return blocked("AX_APPROVAL_BUSY");
       }
-      const visible = await this.sidebar(Math.max(1, Math.min(6000, guard.deadlineMs - Date.now())));
+      const visible = await this.sidebar(
+        Math.max(1, Math.min(6000, guard.deadlineMs - Date.now())),
+        this.checkMacButton ? "check-button" : "lookup",
+      );
       if (!visible || !current()) return blocked();
       const matches = visible.rows.filter((row) => nameKey(row.name) === nameKey(binding.name));
       if (
@@ -775,6 +805,11 @@ export class NativeAxWeComTransport implements WeComTransport {
       }
       if (digest(matches[0].preview) !== binding.preview || matches[0].unread > binding.unread)
         return blocked();
+      // Refuse before reserving an idempotency key or passing any text to the helper.
+      // A different target still needs its own native checks after selection.
+      if (matches[0].selected && visible.buttonUnavailable) {
+        return { ...blocked(AX_BUTTON_UNAVAILABLE.code), errorMessage: AX_BUTTON_UNAVAILABLE.message };
+      }
       const args = [
         "send-verified",
         binding.name,
@@ -986,7 +1021,7 @@ export class NativeAxWeComTransport implements WeComTransport {
         previous.some((_, i) => keys.every((k, n) => previous[i + n] === k)))
     )
       return [];
-    const again = await this.sampleSidebar(3000, true);
+    const again = await this.sampleSidebar(3000, "watch");
     if (!current() || !again) return [];
     this.state.interrupt(again.passive ? "minimized" : "unavailable", again.context, again.rows);
     if (

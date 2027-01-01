@@ -235,6 +235,18 @@ it("a read-only bridge offers a draft copy without consuming the approval", () =
   assert.match(button(highRisk, "复制草稿"), / disabled=""/);
 });
 
+it("the collapsed WeCom headline explains a preserved draft even at high confidence, below L3 warnings", () => {
+  const reason = "企微当前会话未检测到可核验的发送按钮，未发送，待人工确认";
+  const held = { ...realPending, uncertaintyReason: reason, confidence: 0.98 };
+  const html = renderWorkbench(held);
+  assert.ok(button(html, "未检测到企微发送按钮，草稿已保留"));
+  assert.doesNotMatch(html, /AI 建议人工确认/);
+  const highRisk = renderWorkbench({ ...held, riskLevel: "L3" });
+  assert.ok(button(highRisk, "已拦截自动外发"));
+  assert.equal(button(highRisk, "未检测到企微发送按钮"), "");
+  assert.equal(button(renderWorkbench({ ...pending, uncertaintyReason: reason }), "未检测到企微发送按钮"), "");
+});
+
 it("the inbox flags recovered WeCom content before opening details and preserves stronger risk warnings", () => {
   const recovered = {
     ...realPending,

@@ -993,6 +993,11 @@ export const AxContinuitySchema = z.object({
 });
 export type AxContinuity = z.infer<typeof AxContinuitySchema>;
 
+export const AX_BUTTON_UNAVAILABLE = {
+  code: "AX_BUTTON_UNAVAILABLE",
+  message: "企微当前会话未检测到可核验的发送按钮，未发送，待人工确认",
+} as const;
+
 export const AxHealthSchema = z.object({
   status: z.enum(["waiting", "observing", "sidebar_unavailable", "identity_conflict",
     "gap", "observation_incomplete", "read_pending"]),
@@ -1002,6 +1007,8 @@ export const AxHealthSchema = z.object({
   pendingAck: z.number().int().nonnegative().safe(),
   // Describes a configured command path, never a grant or a current send proof.
   macSendAction: z.enum(["button", "verified_return"]).optional(),
+  // Negative evidence for the currently selected Mac chat only. Absence is unknown.
+  macButtonUnavailable: z.literal(true).optional(),
   continuity: AxContinuitySchema.optional(),
 });
 export type AxHealth = z.infer<typeof AxHealthSchema>;

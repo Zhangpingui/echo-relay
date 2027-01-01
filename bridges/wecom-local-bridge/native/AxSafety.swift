@@ -146,6 +146,15 @@ func watchAnchorState(_ rows: [(String, Bool)], header: String, composer: WatchC
     return tailBelowViewport() ? "not_at_bottom" : "ready"
 }
 
+// Report only a known obstacle to the normal button path. Absence of this
+// hint never confirms sendability or authorizes an alternate action.
+func watchButtonUnavailable(anchor: String, composer: WatchComposer, strictBounds: CGRect?,
+                            hasButton: (CGRect) -> Bool) -> Bool {
+    guard composer == .empty, anchor == "ready" || anchor == "not_at_bottom" else { return false }
+    guard let bounds = strictBounds else { return true }
+    return !hasButton(bounds)
+}
+
 func isTimeLikeText(_ s: String) -> Bool {
     let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
     if trimmed.isEmpty || trimmed.count > 24 { return false }

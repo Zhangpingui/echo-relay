@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  AX_BUTTON_UNAVAILABLE,
   formatReplyWithDisclosure,
   type Channel,
   type Contact,
@@ -913,6 +914,10 @@ export function WorkbenchView({
       const firstHit = selectedAction.policyHits.find((hit) => hit.severity === "L3");
       const label = firstHit ? POLICY_HIT_LABELS[firstHit.code] ?? firstHit.reason : "触发高危安全规则";
       return `已拦截自动外发 · ${label}`;
+    }
+    if (selectedAction.status === "pending" && selectedAction.channelId === "wecom-local" &&
+        selectedAction.uncertaintyReason === AX_BUTTON_UNAVAILABLE.message) {
+      return "未检测到企微发送按钮，草稿已保留，请核对后重新确认";
     }
     if (evidenceCount > 0) {
       return `已查证 ${evidenceCount} 项记录与规则 · 置信度 ${Math.round(selectedAction.confidence * 100)}%`;

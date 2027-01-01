@@ -50,6 +50,7 @@ import {
   REPLY_MODE_SHORT,
   TONE_LABELS,
   weComPickerIssue,
+  weComMacButtonHint,
   WECOM_SCROLL_HINT,
 } from "@/lib/labels";
 
@@ -273,6 +274,9 @@ export function ContactsView({
 
   const bridgeOnline = wecomLocalOnline && (diagnostics?.bridgeOnline ?? liveChats?.bridgeOnline ?? true);
   const axHealth = diagnostics ? diagnostics.axHealth : liveChats?.axHealth ?? null;
+  const macButtonHint = wecomLocalOnline && !wecomBridgeDryRun
+    ? weComMacButtonHint(pickerOpen ? (liveChatsLoading ? null : liveChats) : diagnostics)
+    : null;
   const bindingById = useMemo(() => {
     const evidence = liveChats && { ...liveChats, bridgeOnline: bridgeOnline && liveChats.bridgeOnline, axHealth };
     return new Map(contacts.map((contact) => {
@@ -803,6 +807,11 @@ export function ContactsView({
       {showLocal && (
         <div className="space-y-1.5">
           <WeComContinuity bridgeOnline={bridgeOnline} axHealth={axHealth} />
+          {!pickerOpen && macButtonHint && (
+            <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-5 text-amber-900">
+              {macButtonHint}
+            </p>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-neutral-500">
             <span>{liveChatsError || pickerIssue?.title || "档案与绑定分开保存。会话暂时不可见时，原规则保留待核对。"}</span>
             <button type="button" className="btn-ghost py-1 text-[12px]"
@@ -1430,6 +1439,11 @@ export function ContactsView({
               {readingHistory && wecomLocalOnline && liveChats?.ok && liveChats.bridgeOnline && (
                 <p role="status" className="text-[11.5px] leading-relaxed text-amber-900">
                   仍可查找和绑定联系人。{WECOM_SCROLL_HINT}，再核对来信。
+                </p>
+              )}
+              {macButtonHint && (
+                <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11.5px] leading-5 text-amber-900">
+                  {macButtonHint}
                 </p>
               )}
               {liveChats?.bridgeOnline && liveChats.bridgeDryRun && (

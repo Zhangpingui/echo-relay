@@ -62,3 +62,11 @@ cargo test --locked --manifest-path bridges/wecom-local-bridge/native/wecom-uia/
 正常窗口的末行被底边裁切或已滚离最新消息时，只用控件位置和滚动状态判断，返回 `blocked / not_at_bottom`。列表仍可用，保留未读提示，禁止切换和读取正文，旧的发送依据失效。缺失或变化中的几何证据不能赋予发送权限，原有严格核验继续执行。
 
 在 Windows 自建窗口中改变消息区高度，验证提示出现与解除。桥和服务器用例同时验证停留期间出现未读、手机已读、重启、联系人刷新先于轮询、重复预览和旧倒计时。恢复时侧栏须复核一致，首轮即可重读当前会话，补入的消息须人工确认；原待办只在重新核对后允许人工批准。
+
+## Mac 当前会话的发送按钮
+
+在按钮模式下，普通窗口的 `chats --watch` 可根据输入框和按钮元数据报告 `button_unavailable`。只在核对选中行、标题及空输入框后报告，最小化时不探测。桥的 `macButtonUnavailable` 只用于页面提示。缺少该字段不能作为可以发送的证据，当前选中行的提示不能替代其他目标的独立复核。
+
+让按钮在最近一次轮询后消失。发前的 `chats --check-button` 不能进入最小化被动读取。若身份及最新来信一致且缺少按钮，原生发送调用、正文写入和发送预留均应为零。只有通过认证且与原请求匹配的 `AX_BUTTON_UNAVAILABLE` 和 `not_attempted` 回执才能恢复待审批状态。保留手工编辑，停止自动倒计时，不改用 Return。回执矛盾或结果未知时不得再次派发。
+
+用例见桥的 `mac-button.test.ts`、服务端 `wecom-button-unavailable.test.ts` 及安装验收的 `scripts/test-installed-wecom.mjs`。在 Mac 安装包演练中，按钮恢复后重新批准只出现一次回显。Windows 的权限说明须区分默认只读与显式启用的受控发送。

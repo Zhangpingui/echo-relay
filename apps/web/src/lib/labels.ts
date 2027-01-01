@@ -828,6 +828,24 @@ export function weComPickerIssue(code?: string | null) {
   }
 }
 
+export const WECOM_WINDOWS_BRIDGE_GUIDE =
+  "Windows 本机桥默认只读，可同步来信和拟稿。手动开启受控发送后，仍需逐条核验会话和最新来信。";
+
+// This describes the open conversation only. It cannot decide whether a
+// selected contact, a pending action or another chat has a working button.
+export function weComMacButtonHint(
+  state: (Pick<WeComLocalDiagnosticsResponse, "bridgeOnline" | "bridgeDryRun" | "axHealth"> &
+    (Pick<WeComLocalDiagnosticsResponse, "hostPlatform" | "axGuardNegotiated"> | Pick<WeComLiveChatsResponse, "ok">)) | null,
+): string | null {
+  const health = state?.axHealth;
+  if (!state?.bridgeOnline || state.bridgeDryRun !== false || !health ||
+      health.macSendAction !== "button" || health.macButtonUnavailable !== true ||
+      health.ownerMode === "conflict" || health.status === "identity_conflict" ||
+      health.status === "sidebar_unavailable" || health.continuity?.phase === "paused") return null;
+  if ("ok" in state ? !state.ok : !state.axGuardNegotiated || state.hostPlatform === "win32") return null;
+  return "企微当前会话的发送按钮无法核验，暂不能用按钮发送。可保留绑定和草稿。确认单按 Return 会发送后，可在 Mac 托盘停止本机桥，选择「本次允许定向 Return」，再启动本机桥。";
+}
+
 export function axDiagnosticLabels(state: {
   bridgeOnline: boolean;
   bridgeDryRun: boolean;
@@ -835,6 +853,7 @@ export function axDiagnosticLabels(state: {
   axAuthorized: boolean;
   axGuardNegotiated: boolean;
   axHealth: AxHealth | null;
+  hostPlatform?: string;
 }) {
   return {
     connection: !state.bridgeOnline ? "未连接"
@@ -849,6 +868,7 @@ export function axDiagnosticLabels(state: {
         ? "只读试运行"
         : !state.axGuardNegotiated
           ? "未协商本机复核"
+          : state.hostPlatform === "win32" ? "受控发送，须逐条核验"
           : state.axHealth?.macSendAction === "verified_return" ? "逐条复核 · 定向 Return"
           : state.axHealth?.macSendAction === "button" ? "逐条复核 · 仅用发送按钮"
           : "逐条复核，自动回复另需授权",
